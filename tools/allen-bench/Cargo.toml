@@ -1,0 +1,31 @@
+[package]
+name = "allen-bench"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Reproducible release and profiling benchmark harness for the Allen runtime and policy stack"
+
+[workspace]
+
+[dependencies]
+allen-model = { path = "../../crates/allen-model" }
+allen-policy = { path = "../../crates/allen-policy" }
+allen-runtime = { path = "../../crates/allen-runtime" }
+allen-store = { path = "../../crates/allen-store" }
+allen-store-sqlite = { path = "../../crates/allen-store-sqlite" }
+allen-types = { path = "../../crates/allen-types" }
+futures-util = "0.3"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1.48", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+
+[profile.profiling]
+inherits = "release"
+debug = "line-tables-only"
+strip = false
+
+[lints.rust]
+unsafe_code = "forbid"
+warnings = "deny"

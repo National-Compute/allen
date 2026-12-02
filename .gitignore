@@ -1,4 +1,5 @@
 /target/
+/tools/allen-bench/target/
 **/*.rs.bk
 .DS_Store
 .env
