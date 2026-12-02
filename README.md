@@ -1,10 +1,10 @@
 <p align="center">
-  <img src="docs/assets/allen-banner.png" alt="Allen — Zero-unsafe Rust runtime and policy stack for durable AI agents" width="100%" />
+  <img src="docs/assets/allen-banner.png" alt="Allen — Lightweight, durable Rust agent harness" width="100%" />
 </p>
 
 <h1 align="center">Allen 1.0</h1>
 <p align="center">
-  Zero-<code>unsafe</code> Rust runtime, policy, and persistence stack for durable, policy-gated AI agents.<br />
+  Lightweight, durable Rust agent harness for production AI workflows.<br />
   Dual-licensed under <code>MIT OR Apache-2.0</code> · Rust 2024 · MSRV <code>1.94</code> · Built by <a href="https://nationalcompute.io">National Compute</a>
 </p>
 
@@ -18,9 +18,9 @@
   <a href="#license">License</a>
 </p>
 
-Production agents fail in the surrounding harness, not in the model weights: authorization checks written in prompts break, floating-point spend counters drift, crashed workers replay live HTTP or repository mutations, and unguarded fetchers follow redirects to internal metadata hosts.
+Most AI agent frameworks break down once you run them in production: prompt rules slip under untrusted tool output, floating-point spend counters drift, crashed workers replay live HTTP or repository mutations, and unguarded fetchers follow redirects to internal metadata hosts.
 
-**Allen 1.0** is a modular 10-crate Rust library workspace across Layers 0–3 for teams building agent runtimes, backend services, and custom harnesses. Adopt an individual crate—such as DNS-pinned HTTP egress or integer policy math—or embed the full turn loop. Each of the 10 Allen crates enforces `#![forbid(unsafe_code)]`, `#![warn(missing_docs)]`, `warnings = "deny"`, Rust edition `2024`, and MSRV `1.94`.
+**Allen 1.0** is an open-source Rust agent harness engineered for lightweight memory use, compiled state-machine policy guards, durable append-only execution, single-owner Tokio actors, and DNS-pinned HTTP egress. Every crate enforces `#![forbid(unsafe_code)]`, `#![warn(missing_docs)]`, `warnings = "deny"`, Rust edition `2024`, and MSRV `1.94`.
 
 ## Why Allen
 
@@ -31,7 +31,7 @@ Production agents fail in the surrounding harness, not in the model weights: aut
 
 ## Layered Architecture
 
-Dependencies flow strictly downward from Layer 3 to Layer 0 so host applications can adopt pure policy, wire contracts, persistence, or headless runtime orchestration independently:
+Dependencies flow strictly downward from Layer 3 to Layer 0 so agent orchestration, model transports, persistence, HTTP egress, and pure policy stay cleanly separated:
 
 <p align="center">
   <img src="docs/assets/allen-architecture.png" alt="Allen 4-layer crate architecture flowing downward from Runtime & Harness (Layer 3) to Core & Policy (Layer 0)" width="100%" />
