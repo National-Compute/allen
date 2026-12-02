@@ -1,0 +1,45 @@
+[package]
+name = "allen-model"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish = true
+readme = "README.md"
+keywords = ["llm", "sse", "residency", "catalog", "allen"]
+categories = ["network-programming", "asynchronous"]
+description = "Headless LLM wire protocols, provider transports, residency/ZDR/caching contracts, and ModelCatalog"
+
+[features]
+default = ["http"]
+http = [
+    "dep:allen-http",
+    "dep:futures-util",
+    "dep:rust-fsm",
+    "dep:tokio",
+]
+
+[dependencies]
+allen-http = { version = "0.1.0", path = "../allen-http", optional = true }
+allen-types = { version = "0.1.0", path = "../allen-types" }
+futures-util = { version = "0.3", optional = true }
+rust-fsm = { version = "0.8", default-features = false, features = ["std"], optional = true }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["float_roundtrip"] }
+tokio = { version = "1.48", features = ["rt-multi-thread", "macros", "sync", "time"], optional = true }
+
+[dev-dependencies]
+tokio = { version = "1.48", features = ["net", "io-util"] }
+
+[[test]]
+name = "adversarial_parsing"
+required-features = ["http"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[lints]
+workspace = true

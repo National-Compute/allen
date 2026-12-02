@@ -1,0 +1,22 @@
+# Gitleaks runs its default rules here. A configuration without
+# `useDefault = true` replaces the default rules with its own, and one with
+# only an allowlist detects nothing. scripts/gitleaks-canary.sh fails the
+# build if this file holds a key the canary does not accept, allowlists a
+# tracked file, or stops detecting planted secrets. The security workflow
+# scans a pull request with the base branch's copy of this file.
+[extend]
+useDefault = true
+
+# Path patterns start with `(^|/)` so they match both relative and absolute
+# scan paths. Only uncommitted build/dependency directories belong here.
+[allowlist]
+paths = [
+    '''(^|/)target/''',
+    '''(^|/)\.next/''',
+    '''(^|/)web/node_modules/''',
+    '''(^|/)reference/build/''',
+    '''^dist/''',
+    '''(^|/)\.terraform/''',
+    '''^vendor/''',
+    '''^design-captures/''',
+]

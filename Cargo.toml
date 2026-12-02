@@ -1,0 +1,26 @@
+[workspace]
+members = [
+    "crates/allen-types",
+    "crates/allen-policy",
+    "crates/allen-store",
+    "crates/allen-store-sqlite",
+    "crates/allen-http",
+    "crates/allen-protocol",
+    "crates/allen-model",
+    "crates/allen-credentials",
+    "crates/allen-runtime",
+    "crates/allen-harness",
+]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/National-Compute/allen"
+homepage = "https://github.com/National-Compute/allen"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+warnings = "deny"

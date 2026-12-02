@@ -1,0 +1,39 @@
+[package]
+name = "allen-store-sqlite"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish = true
+readme = "README.md"
+keywords = ["agent", "sqlite", "persistence", "store", "migrations"]
+categories = ["database", "asynchronous"]
+description = "SQLite single-owner Tokio actor backend for allen-store (BEGIN IMMEDIATE, FULL sync, SHA-256 migrations)"
+
+[dependencies]
+allen-protocol = { version = "0.1.0", path = "../allen-protocol", optional = true }
+allen-store = { version = "0.1.0", path = "../allen-store" }
+allen-types = { version = "0.1.0", path = "../allen-types" }
+futures-util = "0.3"
+getrandom = "0.4"
+serde = { version = "1.0", features = ["derive"], optional = true }
+serde_json = "1.0"
+sha2 = "0.11"
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite"] }
+tokio = { version = "1.48", features = ["rt-multi-thread", "macros", "sync", "time"] }
+
+[features]
+default = []
+durable = ["dep:allen-protocol", "dep:serde"]
+
+[dev-dependencies]
+allen-store = { version = "0.1.0", path = "../allen-store", features = ["conformance"] }
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[lints]
+workspace = true

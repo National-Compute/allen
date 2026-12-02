@@ -1,0 +1,2267 @@
+//! Streaming multi-protocol LLM wire transports and prompt-cache warming decisions.
+//!
+//! [`MultiProtocolHttpProvider`] implements [`crate::provider::ModelProvider`] over
+//! HTTP/1.1 + `rustls` for all five [`crate::provider::WireProtocol`] variants
+//! (`OpenAiCompletions`, `OpenAiResponses`, `OpenAiCodexResponses`, `AnthropicMessages`,
+//! and `GoogleGenerativeAi`). It decodes chunked UTF-8 Server-Sent Events (SSE)
+//! incrementally, rejects truncated streams that close before their protocol completion
+//! sentinel, classifies HTTP and inline SSE errors into retryable vs fatal
+//! [`crate::provider::ProviderErrorKind`] variants, and buffers deltas until answering-provider
+//! residency is verified when [`crate::provider::ResidencyPolicy::Enforced`] is active.
+//!
+//! [`evaluate_cache_warm`] computes deterministic prompt-cache warming decisions against
+//! provider prefix TTLs without touching a clock or network socket.
+
+#![forbid(unsafe_code)]
+
+mod anthropic;
+mod google;
+mod openai_completions;
+mod openai_responses;
+
+use crate::provider::{
+    ActiveCacheRetention, CachePolicy, CacheWarmingMode, CompletionRequest, CredentialProvider,
+    HeaderPair, HttpTimeouts, HttpUrl, ModelProvider, ProviderError, ProviderErrorKind,
+    ProviderRegistry, StreamEvent, WireProtocol,
+};
+use allen_http::{HttpResponseStream, open_http_stream_with_timeouts};
+use anthropic::{build_anthropic_messages_body, parse_anthropic_sse, stream_anthropic_live};
+use futures_util::stream::{self, BoxStream};
+use google::{build_google_genai_body, parse_google_genai_json};
+#[cfg(test)]
+use openai_completions::{build_openai_completions_body, parse_openai_completions_sse};
+use openai_completions::{
+    build_openai_completions_body_for_provider, parse_openai_completions_json,
+    stream_openai_completions_live,
+};
+use openai_responses::{
+    build_openai_codex_responses_body, build_openai_responses_body, extract_jwt_chatgpt_account_id,
+    parse_openai_responses_sse, stream_openai_responses_live,
+};
+use rust_fsm::{StateMachine, StateMachineImpl};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::mpsc;
+
+const MAX_PRE_RESIDENCY_BUFFER_BYTES: usize = 1_048_576;
+
+fn parse_tool_arguments_json(raw: &str) -> serde_json::Value {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return serde_json::Value::Object(serde_json::Map::new());
+    }
+    match serde_json::from_str::<serde_json::Value>(trimmed) {
+        Ok(val) => val,
+        Err(_) => serde_json::Value::String(trimmed.to_owned()),
+    }
+}
+
+/// Normalizes persisted `ToolCall.arguments` into a valid JSON object when replaying
+/// conversation history to providers (Anthropic/Google reject non-object tool inputs with HTTP 400).
+fn replay_tool_arguments_object(arguments: &serde_json::Value) -> serde_json::Value {
+    if arguments.is_object() {
+        arguments.clone()
+    } else {
+        serde_json::Value::Object(serde_json::Map::new())
+    }
+}
+
+/// Normalizes persisted `ToolCall.arguments` into a valid JSON object string for OpenAI replay
+/// (avoiding double-JSON-encoding truncated raw strings from `StopReason::Length`).
+fn replay_tool_arguments_string(arguments: &serde_json::Value) -> String {
+    if arguments.is_object() {
+        arguments.to_string()
+    } else {
+        "{}".to_owned()
+    }
+}
+
+fn classify_inline_sse_error(provider: &str, err_obj: &serde_json::Value) -> ProviderError {
+    let err_type = err_obj
+        .get("type")
+        .or_else(|| err_obj.get("status"))
+        .or_else(|| err_obj.get("code"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let numeric_code = err_obj.get("code").and_then(|v| v.as_u64());
+    let raw_msg = err_obj
+        .get("message")
+        .and_then(|v| v.as_str())
+        .or_else(|| err_obj.as_str())
+        .unwrap_or("upstream stream failed");
+    let lower_type = err_type.to_ascii_lowercase();
+    let lower_msg = raw_msg.to_ascii_lowercase();
+    let is_context_overflow = lower_msg.contains("context length")
+        || lower_msg.contains("too many tokens")
+        || lower_msg.contains("prompt is too long")
+        || lower_msg.contains("exceeds the maximum number of tokens");
+    let kind = match lower_type.as_str() {
+        "overloaded_error"
+        | "api_error"
+        | "server_error"
+        | "internal_error"
+        | "service_unavailable"
+        | "unavailable"
+        | "internal"
+        | "deadline_exceeded" => ProviderErrorKind::TransientUpstream,
+        "rate_limit_error" | "rate_limit_exceeded" | "too_many_requests" | "resource_exhausted" => {
+            ProviderErrorKind::TransientRateLimit
+        }
+        "context_length_exceeded" | "max_tokens_exceeded" => {
+            ProviderErrorKind::ContextLengthExceeded
+        }
+        "budget_exhausted" | "payment_required" | "insufficient_quota" => {
+            ProviderErrorKind::BudgetExhausted
+        }
+        "authentication_error"
+        | "invalid_api_key"
+        | "permission_error"
+        | "unauthenticated"
+        | "permission_denied" => ProviderErrorKind::FatalAuthOrCredit,
+        "invalid_request_error"
+        | "bad_request_error"
+        | "invalid_argument"
+        | "failed_precondition" => {
+            if is_context_overflow {
+                ProviderErrorKind::ContextLengthExceeded
+            } else {
+                ProviderErrorKind::MalformedResponse
+            }
+        }
+        _ => match numeric_code {
+            Some(402) => ProviderErrorKind::BudgetExhausted,
+            Some(401 | 403) => ProviderErrorKind::FatalAuthOrCredit,
+            Some(429) => ProviderErrorKind::TransientRateLimit,
+            Some(400) => {
+                if is_context_overflow {
+                    ProviderErrorKind::ContextLengthExceeded
+                } else {
+                    ProviderErrorKind::MalformedResponse
+                }
+            }
+            Some(500..=599) => ProviderErrorKind::TransientUpstream,
+            _ => {
+                if is_context_overflow {
+                    ProviderErrorKind::ContextLengthExceeded
+                } else if lower_msg.contains("rate limit")
+                    || lower_msg.contains("too many requests")
+                {
+                    ProviderErrorKind::TransientRateLimit
+                } else if lower_msg.contains("overloaded")
+                    || lower_msg.contains("temporarily unavailable")
+                    || lower_msg.contains("server error")
+                    || err_type.is_empty()
+                {
+                    ProviderErrorKind::TransientUpstream
+                } else {
+                    ProviderErrorKind::MalformedResponse
+                }
+            }
+        },
+    };
+    let clipped_msg: String = raw_msg.chars().take(400).collect();
+    let safe_message = if !err_type.is_empty() {
+        format!("{provider} stream error ({err_type}): {clipped_msg}")
+    } else if let Some(code) = numeric_code {
+        format!("{provider} stream error ({code}): {clipped_msg}")
+    } else {
+        format!("{provider} stream error: {clipped_msg}")
+    };
+    ProviderError {
+        kind,
+        http_status: numeric_code.and_then(|c| u16::try_from(c).ok()),
+        retry_after: None,
+        safe_message,
+    }
+}
+
+// ---------------------------------------------------------------- stream FSM
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProviderStreamState {
+    Idle,
+    Streaming,
+    Completed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProviderStreamEvent {
+    Begin,
+    Chunk,
+    Complete,
+}
+
+pub(crate) struct ProviderStreamMachine;
+
+impl StateMachineImpl for ProviderStreamMachine {
+    type State = ProviderStreamState;
+    type Input = ProviderStreamEvent;
+    type Output = ();
+    const INITIAL_STATE: ProviderStreamState = ProviderStreamState::Idle;
+
+    fn transition(
+        state: &ProviderStreamState,
+        event: &ProviderStreamEvent,
+    ) -> Option<ProviderStreamState> {
+        use ProviderStreamEvent as E;
+        use ProviderStreamState as S;
+        match (state, event) {
+            (S::Idle, E::Begin) => Some(S::Streaming),
+            (S::Streaming, E::Chunk) => Some(S::Streaming),
+            (S::Streaming, E::Complete) => Some(S::Completed),
+            _ => None,
+        }
+    }
+
+    fn output(_: &ProviderStreamState, _: &ProviderStreamEvent) -> Option<()> {
+        None
+    }
+}
+
+/// Validates that an SSE stream reached its explicit completion sentinel (`[DONE]`,
+/// `message_stop`, or `response.completed`) rather than truncating on premature EOF.
+pub(crate) fn validate_stream_completion(
+    machine: &StateMachine<ProviderStreamMachine>,
+) -> Result<(), ProviderError> {
+    if *machine.state() == ProviderStreamState::Completed {
+        Ok(())
+    } else {
+        Err(ProviderError {
+            kind: ProviderErrorKind::MalformedResponse,
+            http_status: None,
+            retry_after: None,
+            safe_message: format!(
+                "provider stream ended prematurely in state {:?}",
+                machine.state()
+            ),
+        })
+    }
+}
+
+// ---------------------------------------------------------------- HTTP error classification
+
+/// Classifies non-2xx provider HTTP responses into typed retryable vs fatal errors,
+/// parsing `Retry-After` seconds and detecting context-length overflow responses.
+pub(crate) fn classify_http_error(
+    status: u16,
+    headers: &[(String, String)],
+    body: &[u8],
+) -> ProviderError {
+    let retry_after = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("retry-after"))
+        .and_then(|(_, v)| v.trim().parse::<u64>().ok())
+        .map(Duration::from_secs);
+
+    let body_lower = String::from_utf8_lossy(body).to_ascii_lowercase();
+    if (status == 403 || status == 502)
+        && let Ok(err_json) = serde_json::from_slice::<serde_json::Value>(body)
+        && err_json.get("error").and_then(|v| v.as_str())
+            == Some("policy_violation_outside_residency")
+    {
+        let msg = err_json
+            .get("message")
+            .and_then(|v| v.as_str())
+            .unwrap_or("upstream gateway refused response outside residency policy")
+            .to_owned();
+        return ProviderError {
+            kind: ProviderErrorKind::PolicyViolationOutsideResidency {
+                provider: "<gateway>".to_owned(),
+            },
+            http_status: Some(status),
+            retry_after: None,
+            safe_message: msg,
+        };
+    }
+    if status == 402 {
+        return ProviderError {
+            kind: ProviderErrorKind::BudgetExhausted,
+            http_status: Some(status),
+            retry_after: None,
+            safe_message: "upstream or gateway budget exhausted (HTTP 402)".to_owned(),
+        };
+    }
+    if status == 401 || status == 403 {
+        return ProviderError {
+            kind: ProviderErrorKind::FatalAuthOrCredit,
+            http_status: Some(status),
+            retry_after: None,
+            safe_message: format!("upstream rejected request with HTTP {status}"),
+        };
+    }
+    if status == 429 {
+        return ProviderError {
+            kind: ProviderErrorKind::TransientRateLimit,
+            http_status: Some(status),
+            retry_after: Some(retry_after.unwrap_or(Duration::from_secs(2))),
+            safe_message: "upstream rate limit (HTTP 429)".to_owned(),
+        };
+    }
+    if (status == 400 || status == 413 || status == 422)
+        && (body_lower.contains("context_length")
+            || body_lower.contains("context length")
+            || body_lower.contains("maximum context")
+            || body_lower.contains("prompt is too long")
+            || body_lower.contains("too many tokens"))
+    {
+        return ProviderError {
+            kind: ProviderErrorKind::ContextLengthExceeded,
+            http_status: Some(status),
+            retry_after: None,
+            safe_message: format!("context length exceeded (HTTP {status})"),
+        };
+    }
+    if status >= 500 || status == 408 {
+        return ProviderError {
+            kind: ProviderErrorKind::TransientUpstream,
+            http_status: Some(status),
+            retry_after,
+            safe_message: format!("transient upstream error (HTTP {status})"),
+        };
+    }
+    ProviderError {
+        kind: ProviderErrorKind::MalformedResponse,
+        http_status: Some(status),
+        retry_after: None,
+        safe_message: format!("upstream rejected request with HTTP {status}"),
+    }
+}
+
+// ---------------------------------------------------------------- prompt cache warming
+
+/// Outcome returned by [`evaluate_cache_warm`] indicating whether a caller should
+/// send a prompt-cache keepalive turn now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CacheWarmDecision {
+    /// No keepalive turn is needed yet, or cache warming is disabled for the current state.
+    Skip,
+    /// The idle duration has reached the pre-expiry warming threshold for the configured TTL.
+    WarmNow,
+}
+
+/// Evaluates whether a prompt cache should be warmed based on `policy`, `idle_for`, and `active_turn`.
+///
+/// Thresholds fire ahead of provider prefix TTL expiry:
+/// - [`ActiveCacheRetention::Short`] (5-minute TTL) warms once `idle_for >= 4 minutes` (240 s).
+/// - [`ActiveCacheRetention::Long`] (60-minute TTL) warms once `idle_for >= 50 minutes` (3,000 s).
+///
+/// Returns [`CacheWarmDecision::Skip`] when caching is disabled, warming is
+/// [`CacheWarmingMode::Off`], or warming is [`CacheWarmingMode::Streaming`] while
+/// `active_turn` is `false`.
+///
+/// # Examples
+///
+/// ```rust
+/// use allen_model::provider::{ActiveCacheRetention, CachePolicy, CacheWarmingMode};
+/// use allen_model::transports::{CacheWarmDecision, evaluate_cache_warm};
+/// use std::time::Duration;
+///
+/// let policy = CachePolicy::Enabled {
+///     retention: ActiveCacheRetention::Short,
+///     warming: CacheWarmingMode::Streaming,
+/// };
+/// assert_eq!(
+///     evaluate_cache_warm(policy, Duration::from_secs(240), true),
+///     CacheWarmDecision::WarmNow
+/// );
+/// assert_eq!(
+///     evaluate_cache_warm(policy, Duration::from_secs(240), false),
+///     CacheWarmDecision::Skip
+/// );
+/// ```
+#[must_use]
+pub fn evaluate_cache_warm(
+    policy: CachePolicy,
+    idle_for: Duration,
+    active_turn: bool,
+) -> CacheWarmDecision {
+    let CachePolicy::Enabled { retention, warming } = policy else {
+        return CacheWarmDecision::Skip;
+    };
+    if warming == CacheWarmingMode::Off {
+        return CacheWarmDecision::Skip;
+    }
+    if warming == CacheWarmingMode::Streaming && !active_turn {
+        return CacheWarmDecision::Skip;
+    }
+    let threshold = match retention {
+        ActiveCacheRetention::Short => Duration::from_secs(240),
+        ActiveCacheRetention::Long => Duration::from_secs(3_000),
+    };
+    if idle_for >= threshold {
+        CacheWarmDecision::WarmNow
+    } else {
+        CacheWarmDecision::Skip
+    }
+}
+
+// ---------------------------------------------------------------- MultiProtocolHttpProvider
+
+/// Streaming multi-protocol HTTP/1.1 + TLS [`ModelProvider`] supporting
+/// [`WireProtocol::OpenAiCompletions`], [`WireProtocol::OpenAiResponses`],
+/// [`WireProtocol::OpenAiCodexResponses`], [`WireProtocol::AnthropicMessages`], and
+/// [`WireProtocol::GoogleGenerativeAi`].
+///
+/// When `buffer_until_verified` is enabled (the default) and a request carries
+/// [`crate::provider::ResidencyPolicy::Enforced`], `MultiProtocolHttpProvider` buffers
+/// streaming deltas (up to 1 MiB) until the answering provider metadata is verified
+/// against the configured [`ProviderRegistry`]. Any residency refusal, missing provider,
+/// or buffer overflow discards all buffered chunks, emits a [`StreamEvent::Error`], and
+/// permanently halts this provider instance.
+///
+/// # Examples
+///
+/// ```rust
+/// use allen_model::provider::{
+///     HttpTimeouts, HttpUrl, ProviderRegistry, SecretString, StaticKeyProvider,
+/// };
+/// use allen_model::transports::MultiProtocolHttpProvider;
+/// use std::sync::Arc;
+///
+/// let base_url = HttpUrl::try_new("https://api.anthropic.com").unwrap();
+/// let key = SecretString::try_new("sk-ant-example").unwrap();
+/// let provider = MultiProtocolHttpProvider::new(
+///     "anthropic",
+///     base_url,
+///     Arc::new(StaticKeyProvider::new(key)),
+/// )
+/// .with_timeouts(HttpTimeouts::default())
+/// .with_residency_registry(Arc::new(ProviderRegistry::default()));
+///
+/// assert!(provider.residency_refusal().is_none());
+/// ```
+pub struct MultiProtocolHttpProvider {
+    base_url: HttpUrl,
+    provider_name: String,
+    credentials: Arc<dyn CredentialProvider>,
+    timeouts: HttpTimeouts,
+    residency_registry: Arc<ProviderRegistry>,
+    buffer_until_verified: bool,
+    residency_halt: Arc<Mutex<Option<String>>>,
+}
+
+impl MultiProtocolHttpProvider {
+    /// Creates a streaming provider targeting `base_url` with default [`HttpTimeouts`],
+    /// the built-in [`ProviderRegistry`], and `buffer_until_verified = true`.
+    ///
+    /// `provider_name` is passed to [`CredentialProvider::resolve_for`] and used in
+    /// secret-safe error summaries and answering-provider fallback attribution.
+    #[must_use]
+    pub fn new(
+        provider_name: impl Into<String>,
+        base_url: HttpUrl,
+        credentials: Arc<dyn CredentialProvider>,
+    ) -> Self {
+        Self {
+            base_url,
+            provider_name: provider_name.into(),
+            credentials,
+            timeouts: HttpTimeouts::default(),
+            residency_registry: Arc::new(ProviderRegistry::default()),
+            buffer_until_verified: true,
+            residency_halt: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// Overrides the network timeouts and maximum response body cap for upstream requests.
+    #[must_use]
+    pub fn with_timeouts(mut self, timeouts: HttpTimeouts) -> Self {
+        self.timeouts = timeouts;
+        self
+    }
+
+    /// Supplies a custom [`ProviderRegistry`] for answering-provider residency verification.
+    #[must_use]
+    pub fn with_residency_registry(mut self, registry: Arc<ProviderRegistry>) -> Self {
+        self.residency_registry = registry;
+        self
+    }
+
+    /// Enables or disables buffer-until-verified streaming residency enforcement.
+    ///
+    /// Enabled by default so zero deltas are emitted before residency verification under
+    /// [`crate::provider::ResidencyPolicy::Enforced`].
+    #[must_use]
+    pub fn with_buffer_until_verified(mut self, enabled: bool) -> Self {
+        self.buffer_until_verified = enabled;
+        self
+    }
+
+    /// Returns the residency refusal reason if this provider instance was permanently halted.
+    #[must_use]
+    pub fn residency_refusal(&self) -> Option<String> {
+        self.residency_halt
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+}
+
+impl ModelProvider for MultiProtocolHttpProvider {
+    fn stream(&self, request: CompletionRequest) -> BoxStream<'static, StreamEvent> {
+        if let Some(reason) = self.residency_refusal() {
+            return Box::pin(stream::once(async move {
+                StreamEvent::Error(ProviderError {
+                    kind: ProviderErrorKind::PolicyViolationOutsideResidency {
+                        provider: "<halted>".to_owned(),
+                    },
+                    http_status: Some(502),
+                    retry_after: None,
+                    safe_message: format!(
+                        "provider permanently halted by residency refusal: {reason}"
+                    ),
+                })
+            }));
+        }
+        let base_url = self.base_url.clone();
+        let provider_name = self.provider_name.clone();
+        let credentials = Arc::clone(&self.credentials);
+        let timeouts = self.timeouts;
+        let residency_registry = Arc::clone(&self.residency_registry);
+        let buffer_until_verified = self.buffer_until_verified;
+        let residency_halt = Arc::clone(&self.residency_halt);
+        let (tx, rx) = mpsc::channel(64);
+        tokio::spawn(async move {
+            drive_protocol_stream(
+                &provider_name,
+                &base_url,
+                &credentials,
+                timeouts,
+                &residency_registry,
+                buffer_until_verified,
+                &residency_halt,
+                &request,
+                tx,
+            )
+            .await;
+        });
+        Box::pin(stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|ev| (ev, rx))
+        }))
+    }
+}
+
+/// Incremental SSE frame decoder that buffers partial TCP chunks and yields complete
+/// `(Option<event_name>, data)` frames as soon as a blank line (`\n\n` / `\r\n\r\n`) arrives.
+struct SseFrameDecoder {
+    /// Raw byte buffer so multi-byte UTF-8 codepoints split across TCP chunks
+    /// are decoded only after a complete `\n`-terminated line arrives.
+    pending: Vec<u8>,
+    cur_event: Option<String>,
+    cur_data: Vec<String>,
+}
+
+impl SseFrameDecoder {
+    fn new() -> Self {
+        Self {
+            pending: Vec::new(),
+            cur_event: None,
+            cur_data: Vec::new(),
+        }
+    }
+
+    fn push_bytes(&mut self, bytes: &[u8]) -> Vec<(Option<String>, String)> {
+        self.pending.extend_from_slice(bytes);
+        let mut frames = Vec::new();
+        while let Some(nl) = self.pending.iter().position(|&b| b == b'\n') {
+            let raw_bytes: Vec<u8> = self.pending.drain(..=nl).collect();
+            let raw_line = String::from_utf8_lossy(&raw_bytes);
+            let line = raw_line.trim_end_matches(['\r', '\n']);
+            if line.is_empty() {
+                if !self.cur_data.is_empty() {
+                    frames.push((self.cur_event.take(), self.cur_data.join("\n")));
+                    self.cur_data.clear();
+                } else {
+                    self.cur_event = None;
+                }
+            } else if let Some(ev) = line.strip_prefix("event:") {
+                self.cur_event = Some(ev.trim().to_owned());
+            } else if let Some(d) = line.strip_prefix("data:") {
+                self.cur_data.push(d.trim().to_owned());
+            }
+        }
+        frames
+    }
+
+    fn finish(&mut self) -> Vec<(Option<String>, String)> {
+        let mut frames = Vec::new();
+        if !self.pending.is_empty() {
+            let tail_bytes = std::mem::take(&mut self.pending);
+            let tail = String::from_utf8_lossy(&tail_bytes);
+            let line = tail.trim_end_matches(['\r', '\n']);
+            if let Some(d) = line.strip_prefix("data:") {
+                self.cur_data.push(d.trim().to_owned());
+            }
+        }
+        if !self.cur_data.is_empty() {
+            frames.push((self.cur_event.take(), self.cur_data.join("\n")));
+            self.cur_data.clear();
+        }
+        frames
+    }
+}
+
+async fn next_chunk_or_closed(
+    resp: &mut HttpResponseStream,
+    tx: &mpsc::Sender<StreamEvent>,
+) -> Option<Result<Option<Vec<u8>>, String>> {
+    tokio::select! {
+        biased;
+        _ = tx.closed() => None,
+        res = resp.next_chunk() => Some(res),
+    }
+}
+
+fn record_residency_halt(halt: &Mutex<Option<String>>, message: &str) {
+    let mut guard = halt.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_none() {
+        *guard = Some(message.to_owned());
+    }
+}
+
+fn stream_event_approx_bytes(ev: &StreamEvent) -> usize {
+    match ev {
+        StreamEvent::TextDelta(s) | StreamEvent::ThinkingDelta(s) => s.len(),
+        StreamEvent::ToolCallDelta {
+            id,
+            name,
+            arguments_delta,
+            ..
+        } => {
+            id.as_ref().map_or(0, String::len)
+                + name.as_ref().map_or(0, String::len)
+                + arguments_delta.len()
+        }
+        _ => 0,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn drive_protocol_stream(
+    provider_name: &str,
+    base_url: &HttpUrl,
+    credentials: &Arc<dyn CredentialProvider>,
+    timeouts: HttpTimeouts,
+    residency_registry: &ProviderRegistry,
+    buffer_until_verified: bool,
+    residency_halt: &Mutex<Option<String>>,
+    request: &CompletionRequest,
+    tx: mpsc::Sender<StreamEvent>,
+) {
+    let auth = match credentials
+        .resolve_for(provider_name, &request.model_id)
+        .await
+    {
+        Ok(a) => a,
+        Err(err) => {
+            let _ = tx.send(StreamEvent::Error(err)).await;
+            return;
+        }
+    };
+
+    let make_static_header = |name: &str, value: &str| {
+        HeaderPair::try_new(name, value).map_err(|e| ProviderError {
+            kind: ProviderErrorKind::MalformedResponse,
+            http_status: None,
+            retry_after: None,
+            safe_message: format!("invalid request header {name}: {e}"),
+        })
+    };
+    let make_auth_header = |name: &str, value: String| {
+        HeaderPair::try_new(name, value).map_err(|_| ProviderError {
+            kind: ProviderErrorKind::FatalAuthOrCredit,
+            http_status: None,
+            retry_after: None,
+            safe_message: "credential contains invalid HTTP header characters".to_owned(),
+        })
+    };
+    let join_endpoint = |suffix: &str| {
+        base_url.join_path(suffix).map_err(|e| ProviderError {
+            kind: ProviderErrorKind::MalformedResponse,
+            http_status: None,
+            retry_after: None,
+            safe_message: format!("invalid provider endpoint URL: {e}"),
+        })
+    };
+
+    let built: Result<(HttpUrl, Vec<HeaderPair>, Vec<u8>), ProviderError> = match request.protocol {
+        WireProtocol::OpenAiCompletions => (|| {
+            let payload = build_openai_completions_body_for_provider(provider_name, request, true);
+            let mut hdrs = vec![
+                make_static_header("Content-Type", "application/json")?,
+                make_static_header("Accept", "text/event-stream")?,
+                make_auth_header(
+                    "Authorization",
+                    format!("Bearer {}", auth.bearer_or_api_key.expose_secret()),
+                )?,
+            ];
+            hdrs.extend(auth.extra_headers);
+            Ok((
+                join_endpoint("/chat/completions")?,
+                hdrs,
+                serde_json::to_vec(&payload).unwrap_or_default(),
+            ))
+        })(),
+        WireProtocol::OpenAiResponses => (|| {
+            let payload = build_openai_responses_body(request, true);
+            let mut hdrs = vec![
+                make_static_header("Content-Type", "application/json")?,
+                make_static_header("Accept", "text/event-stream")?,
+                make_auth_header(
+                    "Authorization",
+                    format!("Bearer {}", auth.bearer_or_api_key.expose_secret()),
+                )?,
+            ];
+            hdrs.extend(auth.extra_headers);
+            Ok((
+                join_endpoint("/responses")?,
+                hdrs,
+                serde_json::to_vec(&payload).unwrap_or_default(),
+            ))
+        })(),
+        WireProtocol::OpenAiCodexResponses => (|| {
+            let payload = build_openai_codex_responses_body(request);
+            let mut hdrs = vec![
+                make_static_header("Content-Type", "application/json")?,
+                make_static_header("Accept", "text/event-stream")?,
+                make_auth_header(
+                    "Authorization",
+                    format!("Bearer {}", auth.bearer_or_api_key.expose_secret()),
+                )?,
+                make_static_header("OpenAI-Beta", "responses=experimental")?,
+                make_static_header("originator", "codex_cli_rs")?,
+            ];
+            hdrs.extend(auth.extra_headers);
+            let has_account_id = hdrs
+                .iter()
+                .any(|h| h.name().eq_ignore_ascii_case("chatgpt-account-id"));
+            if !has_account_id
+                && let Some(account_id) =
+                    extract_jwt_chatgpt_account_id(auth.bearer_or_api_key.expose_secret())
+                && let Ok(pair) = HeaderPair::try_new("chatgpt-account-id", account_id)
+            {
+                hdrs.push(pair);
+            }
+            if let Some(sid) = request
+                .session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && let Ok(pair) = HeaderPair::try_new("session_id", sid)
+            {
+                hdrs.push(pair);
+            }
+            let endpoint_suffix = if base_url.as_str().trim_end_matches('/').ends_with("/codex") {
+                "/responses"
+            } else {
+                "/codex/responses"
+            };
+            Ok((
+                join_endpoint(endpoint_suffix)?,
+                hdrs,
+                serde_json::to_vec(&payload).unwrap_or_default(),
+            ))
+        })(),
+        WireProtocol::AnthropicMessages => (|| {
+            let payload = build_anthropic_messages_body(request, true);
+            let mut hdrs = vec![
+                make_static_header("Content-Type", "application/json")?,
+                make_static_header("Accept", "text/event-stream")?,
+                make_auth_header(
+                    "x-api-key",
+                    auth.bearer_or_api_key.expose_secret().to_owned(),
+                )?,
+                make_static_header("anthropic-version", "2023-06-01")?,
+            ];
+            hdrs.extend(auth.extra_headers);
+            Ok((
+                join_endpoint("/v1/messages")?,
+                hdrs,
+                serde_json::to_vec(&payload).unwrap_or_default(),
+            ))
+        })(),
+        WireProtocol::GoogleGenerativeAi => (|| {
+            let payload = build_google_genai_body(request);
+            let mut hdrs = vec![
+                make_static_header("Content-Type", "application/json")?,
+                make_auth_header(
+                    "x-goog-api-key",
+                    auth.bearer_or_api_key.expose_secret().to_owned(),
+                )?,
+            ];
+            hdrs.extend(auth.extra_headers);
+            Ok((
+                join_endpoint(&format!("/models/{}:generateContent", request.model_id))?,
+                hdrs,
+                serde_json::to_vec(&payload).unwrap_or_default(),
+            ))
+        })(),
+    };
+    let (url, headers, body_bytes) = match built {
+        Ok(parts) => parts,
+        Err(err) => {
+            let _ = tx.send(StreamEvent::Error(err)).await;
+            return;
+        }
+    };
+
+    let mut resp_stream = match tokio::select! {
+        biased;
+        _ = tx.closed() => return,
+        res = open_http_stream_with_timeouts(&url, "POST", &headers, &body_bytes, timeouts) => res,
+    } {
+        Ok(s) => s,
+        Err(msg) => {
+            let _ = tx
+                .send(StreamEvent::Error(ProviderError {
+                    kind: ProviderErrorKind::TransientUpstream,
+                    http_status: None,
+                    retry_after: None,
+                    safe_message: msg,
+                }))
+                .await;
+            return;
+        }
+    };
+
+    if !(200..300).contains(&resp_stream.status) {
+        let status = resp_stream.status;
+        let resp_headers = resp_stream.headers.clone();
+        let resp_body = resp_stream.read_all().await.unwrap_or_default();
+        let err = classify_http_error(status, &resp_headers, &resp_body);
+        if err.kind.is_residency_refusal() {
+            record_residency_halt(residency_halt, &err.safe_message);
+        }
+        let _ = tx.send(StreamEvent::Error(err)).await;
+        return;
+    }
+
+    let is_sse = resp_stream.is_sse();
+    match (request.protocol, is_sse) {
+        (WireProtocol::OpenAiCompletions, true) => {
+            stream_openai_completions_live(
+                provider_name,
+                residency_registry,
+                buffer_until_verified,
+                residency_halt,
+                request,
+                &mut resp_stream,
+                &tx,
+            )
+            .await;
+        }
+        (WireProtocol::OpenAiResponses | WireProtocol::OpenAiCodexResponses, true) => {
+            stream_openai_responses_live(
+                provider_name,
+                residency_registry,
+                residency_halt,
+                request,
+                &mut resp_stream,
+                &tx,
+            )
+            .await;
+        }
+        (WireProtocol::AnthropicMessages, true) => {
+            stream_anthropic_live(
+                provider_name,
+                residency_registry,
+                residency_halt,
+                request,
+                &mut resp_stream,
+                &tx,
+            )
+            .await;
+        }
+        _ => {
+            let resp_body = match tokio::select! {
+                biased;
+                _ = tx.closed() => return,
+                res = resp_stream.read_all() => res,
+            } {
+                Ok(b) => b,
+                Err(msg) => {
+                    let _ = tx
+                        .send(StreamEvent::Error(ProviderError {
+                            kind: ProviderErrorKind::TransientUpstream,
+                            http_status: None,
+                            retry_after: None,
+                            safe_message: msg,
+                        }))
+                        .await;
+                    return;
+                }
+            };
+            let parsed = match request.protocol {
+                WireProtocol::OpenAiCompletions => {
+                    parse_openai_completions_json(&resp_body, &request.model_id)
+                }
+                WireProtocol::OpenAiResponses | WireProtocol::OpenAiCodexResponses => {
+                    parse_openai_responses_sse(&resp_body, &request.model_id)
+                }
+                WireProtocol::AnthropicMessages => {
+                    parse_anthropic_sse(&resp_body, &request.model_id)
+                }
+                WireProtocol::GoogleGenerativeAi => {
+                    parse_google_genai_json(&resp_body, &request.model_id)
+                }
+            };
+            match parsed {
+                Ok((events, mut resp)) => {
+                    let strict_openai_residency = request.protocol
+                        == WireProtocol::OpenAiCompletions
+                        && request.policy.residency.is_enforced()
+                        && buffer_until_verified;
+                    if resp.answering_provider.is_none() && !strict_openai_residency {
+                        resp.answering_provider = Some(provider_name.to_owned());
+                    }
+                    if let Err(err) = request.policy.verify_answering_provider_with_registry(
+                        resp.answering_provider.as_deref(),
+                        residency_registry,
+                    ) {
+                        record_residency_halt(residency_halt, &err.safe_message);
+                        let _ = tx.send(StreamEvent::Error(err.into())).await;
+                        return;
+                    }
+                    for ev in events {
+                        if tx.send(ev).await.is_err() {
+                            return;
+                        }
+                    }
+                    let _ = tx.send(StreamEvent::Done(resp)).await;
+                }
+                Err(err) => {
+                    let _ = tx.send(StreamEvent::Error(err)).await;
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- SSE & JSON parsers
+
+fn parse_sse_frames(body: &[u8]) -> Vec<(Option<String>, String)> {
+    let text = String::from_utf8_lossy(body);
+    let mut frames = Vec::new();
+    let mut cur_event: Option<String> = None;
+    let mut cur_data: Vec<String> = Vec::new();
+    for raw_line in text.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.is_empty() {
+            if !cur_data.is_empty() {
+                frames.push((cur_event.take(), cur_data.join("\n")));
+                cur_data.clear();
+            } else {
+                cur_event = None;
+            }
+            continue;
+        }
+        if let Some(ev) = line.strip_prefix("event:") {
+            cur_event = Some(ev.trim().to_owned());
+        } else if let Some(d) = line.strip_prefix("data:") {
+            cur_data.push(d.trim().to_owned());
+        }
+    }
+    if !cur_data.is_empty() {
+        frames.push((cur_event, cur_data.join("\n")));
+    }
+    frames
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::provider::{
+        Message, ProviderPolicy, Role, SecretString, StaticKeyProvider, StopReason,
+    };
+    use allen_types::money::{MicroUsd, ModelPricing, TokenUsage};
+    use allen_types::session::{ContentBlock, ThinkingLevel};
+    use futures_util::StreamExt;
+    use std::num::NonZeroU32;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn spawn_mock_server(
+        content_type: &'static str,
+        body: &'static str,
+    ) -> (HttpUrl, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            if let Ok((mut s, _)) = listener.accept().await {
+                let mut req_buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                while let Ok(n) = s.read(&mut tmp).await {
+                    if n == 0 {
+                        break;
+                    }
+                    req_buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let hdr = String::from_utf8_lossy(&req_buf[..pos]);
+                        let cl = hdr
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        if req_buf.len() >= pos + 4 + cl {
+                            break;
+                        }
+                    }
+                }
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+                let _ = s.flush().await;
+            }
+        });
+        (HttpUrl::try_new(format!("http://{addr}")).unwrap(), handle)
+    }
+
+    fn base_request(protocol: WireProtocol, model: &str) -> CompletionRequest {
+        CompletionRequest {
+            request_id: "req-1".into(),
+            session_id: Some("sess-1".into()),
+            model_id: model.into(),
+            protocol,
+            messages: vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::text("Hello")],
+            }],
+            tools: vec![],
+            max_output_tokens: NonZeroU32::new(256),
+            temperature: None,
+            thinking_level: ThinkingLevel::Off,
+            response_format: None,
+            policy: ProviderPolicy::default(),
+        }
+    }
+
+    fn test_key(raw: &str) -> Arc<dyn CredentialProvider> {
+        Arc::new(StaticKeyProvider::new(SecretString::try_new(raw).unwrap()))
+    }
+
+    #[tokio::test]
+    async fn streams_openai_completions_responses_anthropic_and_google_wire_protocols() {
+        // 1. OpenAI Completions SSE (text + tool call + usage)
+        let oai_sse = concat!(
+            "data: {\"id\":\"c1\",\"model\":\"gpt-4.1\",\"choices\":[{\"delta\":{\"content\":\"Hi \"}}]}\n\n",
+            "data: {\"id\":\"c1\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"a.rs\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: {\"id\":\"c1\",\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let (url, h1) = spawn_mock_server("text/event-stream", oai_sse).await;
+        let prov = MultiProtocolHttpProvider::new("openai", url, test_key("sk"));
+        let evs: Vec<_> = prov
+            .stream(base_request(WireProtocol::OpenAiCompletions, "gpt-4.1"))
+            .collect()
+            .await;
+        let done = evs
+            .iter()
+            .find_map(|e| match e {
+                StreamEvent::Done(r) => Some(r),
+                _ => None,
+            })
+            .expect("openai done");
+        assert_eq!(done.stop_reason, StopReason::ToolUse);
+        assert_eq!(done.usage.input_tokens, 10);
+        h1.abort();
+
+        // 2. OpenAI Responses SSE
+        let resp_sse = concat!(
+            "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"Hello Responses\"}\n\n",
+            "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-5\",\"usage\":{\"input_tokens\":12,\"output_tokens\":4}}}\n\n"
+        );
+        let (url2, h2) = spawn_mock_server("text/event-stream", resp_sse).await;
+        let prov2 = MultiProtocolHttpProvider::new("openai", url2, test_key("sk"));
+        let evs2: Vec<_> = prov2
+            .stream(base_request(WireProtocol::OpenAiResponses, "gpt-5"))
+            .collect()
+            .await;
+        let done2 = evs2
+            .iter()
+            .find_map(|e| match e {
+                StreamEvent::Done(r) => Some(r),
+                _ => None,
+            })
+            .expect("responses done");
+        assert_eq!(done2.text(), "Hello Responses");
+        assert_eq!(done2.usage.output_tokens, 4);
+        h2.abort();
+
+        // 3. Anthropic Messages SSE with thinking + signature + tool_use
+        let ant_sse = concat!(
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-sonnet-4-5\",\"usage\":{\"input_tokens\":20,\"cache_read_input_tokens\":5}}}\n\n",
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"checking...\"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig-xyz\"}}\n\n",
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"ls\"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\".\\\"}\"}}\n\n",
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":9}}\n\n",
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+        );
+        let (url3, h3) = spawn_mock_server("text/event-stream", ant_sse).await;
+        let prov3 = MultiProtocolHttpProvider::new("anthropic", url3, test_key("sk"));
+        let evs3: Vec<_> = prov3
+            .stream(base_request(
+                WireProtocol::AnthropicMessages,
+                "claude-sonnet-4-5",
+            ))
+            .collect()
+            .await;
+        let done3 = evs3
+            .iter()
+            .find_map(|e| match e {
+                StreamEvent::Done(r) => Some(r),
+                _ => None,
+            })
+            .expect("anthropic done");
+        assert_eq!(done3.stop_reason, StopReason::ToolUse);
+        assert!(done3.content.iter().any(|b| matches!(
+            b,
+            ContentBlock::Thinking { signature: Some(s), .. } if s == "sig-xyz"
+        )));
+        h3.abort();
+
+        // 4. Google Generative AI
+        let google_json = r#"{"candidates":[{"content":{"parts":[{"text":"Gemini ok"},{"functionCall":{"name":"read","args":{"path":"README.md"}}}]}}],"usageMetadata":{"promptTokenCount":15,"candidatesTokenCount":6}}"#;
+        let (url4, h4) = spawn_mock_server("application/json", google_json).await;
+        let prov4 = MultiProtocolHttpProvider::new("google", url4, test_key("gk"));
+        let evs4: Vec<_> = prov4
+            .stream(base_request(
+                WireProtocol::GoogleGenerativeAi,
+                "gemini-2.5-pro",
+            ))
+            .collect()
+            .await;
+        let done4 = evs4
+            .iter()
+            .find_map(|e| match e {
+                StreamEvent::Done(r) => Some(r),
+                _ => None,
+            })
+            .expect("google done");
+        assert_eq!(done4.stop_reason, StopReason::ToolUse);
+        assert_eq!(done4.text(), "Gemini ok");
+        h4.abort();
+    }
+
+    #[test]
+    fn premature_eof_http_error_classification_and_cache_warming_work() {
+        // Premature EOF without [DONE] fails closed via ProviderStreamMachine
+        let truncated = b"data: {\"choices\":[{\"delta\":{\"content\":\"half\"}}]}\n\n";
+        let err = parse_openai_completions_sse(truncated, "gpt-4.1").unwrap_err();
+        assert_eq!(err.kind, ProviderErrorKind::MalformedResponse);
+
+        // HTTP error classification
+        let e429 = classify_http_error(429, &[("Retry-After".into(), "7".into())], b"slow down");
+        assert_eq!(e429.kind, ProviderErrorKind::TransientRateLimit);
+        assert_eq!(e429.retry_after, Some(Duration::from_secs(7)));
+
+        let e_ctx =
+            classify_http_error(400, &[], b"{\"error\":\"maximum context length exceeded\"}");
+        assert_eq!(e_ctx.kind, ProviderErrorKind::ContextLengthExceeded);
+
+        let e401 = classify_http_error(401, &[], b"unauthorized");
+        assert_eq!(e401.kind, ProviderErrorKind::FatalAuthOrCredit);
+        assert_eq!(e401.http_status, Some(401));
+
+        let e403 = classify_http_error(403, &[], b"forbidden");
+        assert_eq!(e403.kind, ProviderErrorKind::FatalAuthOrCredit);
+        assert_eq!(e403.http_status, Some(403));
+
+        let e402 = classify_http_error(402, &[], b"{\"error\":\"hard budget limit reached\"}");
+        assert_eq!(e402.kind, ProviderErrorKind::BudgetExhausted);
+        assert_eq!(e402.http_status, Some(402));
+        assert_eq!(e402.retry_after, None);
+
+        let sse402 = classify_inline_sse_error(
+            "gateway",
+            &serde_json::json!({"code": 402, "message": "hard budget limit reached"}),
+        );
+        assert_eq!(sse402.kind, ProviderErrorKind::BudgetExhausted);
+        assert_eq!(sse402.http_status, Some(402));
+
+        let sse_budget = classify_inline_sse_error(
+            "gateway",
+            &serde_json::json!({"type": "budget_exhausted", "message": "budget spent"}),
+        );
+        assert_eq!(sse_budget.kind, ProviderErrorKind::BudgetExhausted);
+
+        // Cache warmer
+        assert_eq!(
+            evaluate_cache_warm(CachePolicy::Disabled, Duration::from_secs(5_000), true),
+            CacheWarmDecision::Skip
+        );
+        assert_eq!(
+            evaluate_cache_warm(
+                CachePolicy::Enabled {
+                    retention: ActiveCacheRetention::Short,
+                    warming: CacheWarmingMode::Idle,
+                },
+                Duration::from_secs(240),
+                false
+            ),
+            CacheWarmDecision::WarmNow
+        );
+        assert_eq!(
+            evaluate_cache_warm(
+                CachePolicy::Enabled {
+                    retention: ActiveCacheRetention::Short,
+                    warming: CacheWarmingMode::Streaming,
+                },
+                Duration::from_secs(300),
+                false
+            ),
+            CacheWarmDecision::Skip
+        );
+        assert_eq!(
+            evaluate_cache_warm(
+                CachePolicy::Enabled {
+                    retention: ActiveCacheRetention::Long,
+                    warming: CacheWarmingMode::Idle,
+                },
+                Duration::from_secs(1_000),
+                false
+            ),
+            CacheWarmDecision::Skip
+        );
+    }
+
+    #[tokio::test]
+    async fn streams_sse_incrementally_before_eof_and_aborts_socket_on_drop() {
+        let chunk1_received = Arc::new(tokio::sync::Notify::new());
+        let chunk1_for_srv = Arc::clone(&chunk1_received);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            if let Ok((mut s, _)) = listener.accept().await {
+                let mut req_buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                while let Ok(n) = s.read(&mut tmp).await {
+                    if n == 0 {
+                        break;
+                    }
+                    req_buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let hdr = String::from_utf8_lossy(&req_buf[..pos]);
+                        let cl = hdr
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        if req_buf.len() >= pos + 4 + cl {
+                            break;
+                        }
+                    }
+                }
+                let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                let _ = s.write_all(head.as_bytes()).await;
+                let c1 =
+                    "data: {\"id\":\"c1\",\"choices\":[{\"delta\":{\"content\":\"live-1\"}}]}\n\n";
+                let frame1 = format!("{:x}\r\n{c1}\r\n", c1.len());
+                let _ = s.write_all(frame1.as_bytes()).await;
+                let _ = s.flush().await;
+                // Wait until client actually received chunk 1 BEFORE sending chunk 2!
+                chunk1_for_srv.notified().await;
+                let c2 = "data: {\"id\":\"c1\",\"choices\":[{\"delta\":{\"content\":\"live-2\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                let frame2 = format!("{:x}\r\n{c2}\r\n0\r\n\r\n", c2.len());
+                let _ = s.write_all(frame2.as_bytes()).await;
+                let _ = s.flush().await;
+            }
+        });
+
+        let prov = MultiProtocolHttpProvider::new(
+            "openai",
+            HttpUrl::try_new(format!("http://{addr}")).unwrap(),
+            test_key("sk-test"),
+        );
+        let mut stream = prov.stream(base_request(WireProtocol::OpenAiCompletions, "gpt-4.1"));
+        assert!(matches!(stream.next().await, Some(StreamEvent::Start)));
+        let ev1 = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .expect("must receive chunk 1 BEFORE upstream sends chunk 2")
+            .expect("delta event");
+        assert_eq!(ev1, StreamEvent::TextDelta("live-1".into()));
+        // Release barrier so upstream sends chunk 2 + [DONE]
+        chunk1_received.notify_one();
+        let ev2 = stream.next().await.expect("delta 2");
+        assert_eq!(ev2, StreamEvent::TextDelta("live-2".into()));
+        let done = stream.next().await.expect("done");
+        assert!(matches!(done, StreamEvent::Done(r) if r.text() == "live-1live-2"));
+        srv.abort();
+    }
+
+    #[test]
+    fn openai_completions_body_forwards_temperature_reasoning_response_format_and_provider_policy()
+    {
+        use crate::provider::{ProviderSort, ResidencyPolicy, RestrictedRegion, Temperature};
+
+        // Default policy does not emit unsolicited reasoning, response_format, or provider routing.
+        let default_req = base_request(WireProtocol::OpenAiCompletions, "gpt-4.1");
+        let default_body = build_openai_completions_body(&default_req, true);
+        assert!(default_body.get("temperature").is_none());
+        assert!(default_body.get("reasoning").is_none());
+        assert!(default_body.get("response_format").is_none());
+        assert!(default_body.get("provider").is_none());
+
+        // Full request with temperature, thinking_level, response_format, residency, ZDR, sort, order
+        let mut full_req = base_request(WireProtocol::OpenAiCompletions, "qwen/qwen3-coder");
+        full_req.temperature = Some(Temperature::try_new(0.25).unwrap());
+        full_req.thinking_level = ThinkingLevel::High;
+        full_req.response_format = Some(serde_json::json!({
+            "type": "json_schema",
+            "json_schema": {
+                "name": "audit_finding",
+                "strict": true,
+                "schema": {"type": "object", "properties": {"ok": {"type": "boolean"}}}
+            }
+        }));
+        full_req.policy = ProviderPolicy {
+            residency: ResidencyPolicy::enforced(
+                RestrictedRegion::Us,
+                Some(vec!["atlas-cloud/fp8".to_owned(), "novita/fp8".to_owned()]),
+            ),
+            zero_data_retention: true,
+            // Even when allow_fallbacks is true on input, enforced residency forces allow_fallbacks: false.
+            allow_fallbacks: true,
+            provider_order: vec!["atlas-cloud/fp8".to_owned()],
+            provider_sort: Some(ProviderSort::Throughput),
+            ..ProviderPolicy::default()
+        };
+
+        let body = build_openai_completions_body(&full_req, true);
+        assert!((body["temperature"].as_f64().unwrap() - 0.25).abs() < 1e-6);
+        assert_eq!(body["reasoning"], serde_json::json!({"effort": "high"}));
+        assert_eq!(
+            body["response_format"]["json_schema"]["name"],
+            serde_json::json!("audit_finding")
+        );
+        assert_eq!(
+            body["provider"],
+            serde_json::json!({
+                "allow_fallbacks": false,
+                "data_collection": "deny",
+                "zdr": true,
+                "only": ["atlas-cloud/fp8", "novita/fp8"],
+                "order": ["atlas-cloud/fp8"],
+                "sort": "throughput"
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn buffer_until_verified_blocks_all_deltas_on_residency_mismatch_missing_meta_and_halts()
+    {
+        use crate::provider::{ResidencyPolicy, RestrictedRegion};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Case 1: Early text + tool deltas arrive BEFORE a non-US provider chunk -> 0 deltas emitted & permanent halt.
+        let hit_count = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hit_count);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut req_buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                while let Ok(n) = s.read(&mut tmp).await {
+                    if n == 0 {
+                        break;
+                    }
+                    req_buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let hdr = String::from_utf8_lossy(&req_buf[..pos]);
+                        let cl = hdr
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        if req_buf.len() >= pos + 4 + cl {
+                            break;
+                        }
+                    }
+                }
+                let sse = concat!(
+                    "data: {\"id\":\"c1\",\"choices\":[{\"delta\":{\"content\":\"SECRET_BEFORE_PROVIDER\"}}]}\n\n",
+                    "data: {\"id\":\"c1\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"tc1\",\"function\":{\"name\":\"shell\",\"arguments\":\"{}\"}}]}}]}\n\n",
+                    "data: {\"id\":\"c1\",\"provider\":\"deepseek-cn\",\"choices\":[{\"delta\":{\"content\":\"MORE\"},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                    sse.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+                let _ = s.flush().await;
+            }
+        });
+
+        let prov = MultiProtocolHttpProvider::new(
+            "openrouter",
+            HttpUrl::try_new(format!("http://{addr}")).unwrap(),
+            test_key("sk-test"),
+        );
+        let mut req = base_request(WireProtocol::OpenAiCompletions, "qwen/qwen3-coder");
+        req.policy.residency = ResidencyPolicy::us();
+
+        let events: Vec<_> = prov.stream(req.clone()).collect().await;
+        assert!(
+            !events.iter().any(|e| matches!(
+                e,
+                StreamEvent::TextDelta(_)
+                    | StreamEvent::ToolCallDelta { .. }
+                    | StreamEvent::Done(_)
+            )),
+            "buffer-until-verified must emit zero deltas on residency violation: {events:?}"
+        );
+        assert!(events.iter().any(|e| matches!(
+            e,
+            StreamEvent::Error(err) if err.kind.is_residency_refusal()
+        )));
+        assert!(prov.residency_refusal().is_some());
+        assert_eq!(hit_count.load(Ordering::SeqCst), 1);
+
+        // Subsequent stream call must fail immediately without contacting upstream again.
+        let second: Vec<_> = prov.stream(req).collect().await;
+        assert!(matches!(
+            second.as_slice(),
+            [StreamEvent::Error(err)] if err.kind.is_residency_refusal()
+        ));
+        assert_eq!(hit_count.load(Ordering::SeqCst), 1);
+        srv.abort();
+
+        // Case 2: Stream closes with [DONE] without ever reporting answering provider -> 0 deltas & permanent halt.
+        let no_meta_sse = concat!(
+            "data: {\"id\":\"c2\",\"choices\":[{\"delta\":{\"content\":\"NO_PROVIDER_LEAK\"}}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let (url2, h2) = spawn_mock_server("text/event-stream", no_meta_sse).await;
+        let prov2 = MultiProtocolHttpProvider::new("anthropic", url2, test_key("sk-test"));
+        let mut req2 = base_request(WireProtocol::OpenAiCompletions, "claude-sonnet-4-5");
+        req2.policy.residency = ResidencyPolicy::us();
+        let events2: Vec<_> = prov2.stream(req2).collect().await;
+        assert!(
+            !events2.iter().any(|e| matches!(
+                e,
+                StreamEvent::TextDelta(_)
+                    | StreamEvent::ToolCallDelta { .. }
+                    | StreamEvent::Done(_)
+            )),
+            "missing answering provider must emit zero deltas: {events2:?}"
+        );
+        assert!(events2.iter().any(|e| matches!(
+            e,
+            StreamEvent::Error(err) if err.kind.is_residency_refusal()
+        )));
+        assert!(prov2.residency_refusal().is_some());
+        h2.abort();
+
+        // Case 3: Buffered early delta followed by verified AtlasCloud display name matching atlas-cloud/fp8 allowlist.
+        let ok_sse = concat!(
+            "data: {\"id\":\"c3\",\"choices\":[{\"delta\":{\"content\":\"buffered-\"}}]}\n\n",
+            "data: {\"id\":\"c3\",\"provider\":\"AtlasCloud\",\"choices\":[{\"delta\":{\"content\":\"verified\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let (url3, h3) = spawn_mock_server("text/event-stream", ok_sse).await;
+        let prov3 = MultiProtocolHttpProvider::new("openrouter", url3, test_key("sk-test"));
+        let mut req3 = base_request(WireProtocol::OpenAiCompletions, "qwen/qwen3-coder");
+        req3.policy.residency = ResidencyPolicy::enforced(
+            RestrictedRegion::Us,
+            Some(vec!["atlas-cloud/fp8".to_owned()]),
+        );
+        let events3: Vec<_> = prov3.stream(req3).collect().await;
+        let deltas: Vec<&str> = events3
+            .iter()
+            .filter_map(|e| match e {
+                StreamEvent::TextDelta(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(deltas, vec!["buffered-", "verified"]);
+        assert!(events3.iter().any(|e| matches!(e, StreamEvent::Done(_))));
+        assert!(prov3.residency_refusal().is_none());
+        h3.abort();
+    }
+
+    #[test]
+    fn wire_bodies_handle_parallel_tool_coalescing_thinking_and_multivendor_tools() {
+        let tool = allen_types::tool::ToolDeclaration {
+            name: "read".to_owned(),
+            description: "Read a file".to_owned(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": { "path": { "type": "string" } },
+                "required": ["path"]
+            }),
+            strict: Some(false),
+        };
+        let multi_tool_messages = vec![
+            Message {
+                role: Role::System,
+                content: vec![ContentBlock::text("System policy")],
+            },
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::text("Read a and b")],
+            },
+            Message {
+                role: Role::Assistant,
+                content: vec![
+                    ContentBlock::ToolCall {
+                        id: "tc_1".into(),
+                        name: "read".into(),
+                        arguments: serde_json::json!({ "path": "a.txt" }),
+                    },
+                    ContentBlock::ToolCall {
+                        id: "tc_2".into(),
+                        name: "read".into(),
+                        arguments: serde_json::json!({ "path": "b.txt" }),
+                    },
+                ],
+            },
+            Message {
+                role: Role::Tool,
+                content: vec![ContentBlock::ToolResult {
+                    call_id: "tc_1".into(),
+                    content: "ALPHA".into(),
+                    is_error: false,
+                }],
+            },
+            Message {
+                role: Role::Tool,
+                content: vec![ContentBlock::ToolResult {
+                    call_id: "tc_2".into(),
+                    content: "BETA".into(),
+                    is_error: false,
+                }],
+            },
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::text("Summarize both")],
+            },
+        ];
+
+        // 1. Anthropic: consecutive user/tool messages coalesce into ONE user message + thinking budget > max_tokens invariant
+        let mut anth_req = base_request(WireProtocol::AnthropicMessages, "claude-sonnet-4-5");
+        anth_req.messages = multi_tool_messages.clone();
+        anth_req.tools = vec![tool.clone()];
+        anth_req.thinking_level = ThinkingLevel::High;
+        let anth = build_anthropic_messages_body(&anth_req, true);
+        let anth_msgs = anth["messages"].as_array().unwrap();
+        assert_eq!(
+            anth_msgs.len(),
+            3,
+            "must strictly alternate user/assistant/user: {anth}"
+        );
+        assert_eq!(anth_msgs[0]["role"], "user");
+        assert_eq!(anth_msgs[1]["role"], "assistant");
+        assert_eq!(anth_msgs[2]["role"], "user");
+        let coalesced = anth_msgs[2]["content"].as_array().unwrap();
+        assert_eq!(
+            coalesced.len(),
+            3,
+            "two tool_results + steer text coalesced"
+        );
+        assert_eq!(coalesced[0]["type"], "tool_result");
+        assert_eq!(coalesced[1]["type"], "tool_result");
+        assert_eq!(coalesced[2]["type"], "text");
+        assert_eq!(anth["thinking"]["type"], "enabled");
+        let budget = anth["thinking"]["budget_tokens"].as_u64().unwrap();
+        let max_tok = anth["max_tokens"].as_u64().unwrap();
+        assert!(
+            max_tok > budget,
+            "Anthropic requires max_tokens ({max_tok}) > budget_tokens ({budget})"
+        );
+
+        // 2. OpenAI Responses: emits tools, function_call, function_call_output, reasoning, and parses tool call SSE
+        let mut resp_req = base_request(WireProtocol::OpenAiResponses, "gpt-5");
+        resp_req.messages = multi_tool_messages.clone();
+        resp_req.tools = vec![tool.clone()];
+        resp_req.thinking_level = ThinkingLevel::Medium;
+        let resp_body = build_openai_responses_body(&resp_req, true);
+        assert_eq!(resp_body["tools"][0]["name"], "read");
+        assert_eq!(resp_body["reasoning"]["effort"], "medium");
+        let resp_input = resp_body["input"].as_array().unwrap();
+        assert!(
+            resp_input
+                .iter()
+                .any(|item| item["type"] == "function_call" && item["call_id"] == "tc_1")
+        );
+        assert!(
+            resp_input
+                .iter()
+                .any(|item| item["type"] == "function_call_output"
+                    && item["call_id"] == "tc_2"
+                    && item["output"] == "BETA")
+        );
+
+        let responses_sse = concat!(
+            "event: response.output_item.added\n",
+            "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"fc_9\",\"name\":\"read\"}}\n\n",
+            "event: response.function_call_arguments.delta\n",
+            "data: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"delta\":\"{\\\"path\\\":\\\"a.txt\\\"}\"}\n\n",
+            "event: response.completed\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-5\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}}\n\n"
+        );
+        let (_evs, parsed_resp) =
+            parse_openai_responses_sse(responses_sse.as_bytes(), "gpt-5").unwrap();
+        assert_eq!(parsed_resp.stop_reason, StopReason::ToolUse);
+        assert!(parsed_resp.content.iter().any(|b| matches!(
+            b,
+            ContentBlock::ToolCall { id, name, arguments }
+                if id == "fc_9" && name == "read" && arguments["path"] == "a.txt"
+        )));
+
+        // 3. Google GenAI: emits systemInstruction, tools.functionDeclarations, functionCall, and named functionResponse
+        let mut g_req = base_request(WireProtocol::GoogleGenerativeAi, "gemini-2.5-pro");
+        g_req.messages = multi_tool_messages;
+        g_req.tools = vec![tool];
+        let g_body = build_google_genai_body(&g_req);
+        assert_eq!(
+            g_body["systemInstruction"]["parts"][0]["text"],
+            "System policy"
+        );
+        assert_eq!(
+            g_body["tools"][0]["functionDeclarations"][0]["name"],
+            "read"
+        );
+        let g_contents = g_body["contents"].as_array().unwrap();
+        assert_eq!(
+            g_contents.len(),
+            3,
+            "system separated and tool responses coalesced into user turn: {g_body}"
+        );
+        assert_eq!(g_contents[1]["role"], "model");
+        assert_eq!(g_contents[1]["parts"][0]["functionCall"]["name"], "read");
+        assert_eq!(g_contents[2]["role"], "user");
+        assert_eq!(
+            g_contents[2]["parts"][0]["functionResponse"]["name"],
+            "read"
+        );
+        assert_eq!(
+            g_contents[2]["parts"][1]["functionResponse"]["response"]["result"],
+            "BETA"
+        );
+    }
+
+    #[tokio::test]
+    async fn live_openai_responses_stream_emits_tool_calls_and_inline_sse_errors_classify() {
+        // 1. Live streaming OpenAI Responses API over loopback text/event-stream must emit
+        // ToolCallDelta + ContentBlock::ToolCall + StopReason::ToolUse.
+        let responses_sse = concat!(
+            "event: response.output_item.added\n",
+            "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"fc_live_1\",\"name\":\"read\"}}\n\n",
+            "event: response.function_call_arguments.delta\n",
+            "data: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"delta\":\"{\\\"path\\\":\\\"src/lib.rs\\\"}\"}\n\n",
+            "event: response.output_item.done\n",
+            "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"fc_live_1\",\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"src/lib.rs\\\"}\"}}\n\n",
+            "event: response.completed\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-5\",\"usage\":{\"input_tokens\":12,\"output_tokens\":7}}}\n\n",
+        );
+        let (url, _h) = spawn_mock_server("text/event-stream", responses_sse).await;
+        let provider = MultiProtocolHttpProvider::new(
+            "openai",
+            url,
+            Arc::new(StaticKeyProvider::new(
+                SecretString::try_new("sk-test").unwrap(),
+            )),
+        );
+        let req = base_request(WireProtocol::OpenAiResponses, "gpt-5");
+        let events: Vec<StreamEvent> = provider.stream(req).collect().await;
+        assert!(events.iter().any(|e| matches!(
+            e,
+            StreamEvent::ToolCallDelta { id: Some(id), name: Some(name), .. }
+                if id == "fc_live_1" && name == "read"
+        )));
+        let done = events
+            .iter()
+            .find_map(|e| match e {
+                StreamEvent::Done(resp) => Some(resp),
+                _ => None,
+            })
+            .expect("expected Done event from live OpenAI Responses stream");
+        assert_eq!(done.stop_reason, StopReason::ToolUse);
+        assert!(done.content.iter().any(|b| matches!(
+            b,
+            ContentBlock::ToolCall { id, name, arguments }
+                if id == "fc_live_1" && name == "read" && arguments["path"] == "src/lib.rs"
+        )));
+
+        // 2. Inline SSE error frames must classify as retryable TransientUpstream / TransientRateLimit
+        // instead of MalformedResponse.
+        let anth_overloaded = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-sonnet-4-5\",\"usage\":{\"input_tokens\":5}}}\n\n",
+            "event: error\n",
+            "data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n",
+        );
+        let (anth_url, _h2) = spawn_mock_server("text/event-stream", anth_overloaded).await;
+        let anth_provider = MultiProtocolHttpProvider::new(
+            "anthropic",
+            anth_url,
+            Arc::new(StaticKeyProvider::new(
+                SecretString::try_new("sk-ant").unwrap(),
+            )),
+        );
+        let anth_events: Vec<StreamEvent> = anth_provider
+            .stream(base_request(
+                WireProtocol::AnthropicMessages,
+                "claude-sonnet-4-5",
+            ))
+            .collect()
+            .await;
+        assert!(anth_events.iter().any(|e| matches!(
+            e,
+            StreamEvent::Error(err) if err.kind == ProviderErrorKind::TransientUpstream
+        )));
+        let parsed_anth_err = parse_anthropic_sse(anth_overloaded.as_bytes(), "claude-sonnet-4-5")
+            .expect_err("inline Anthropic error must fail");
+        assert_eq!(parsed_anth_err.kind, ProviderErrorKind::TransientUpstream);
+
+        let resp_rate_limit = concat!(
+            "event: response.failed\n",
+            "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"rate_limit_exceeded\",\"message\":\"Slow down\"}}}\n\n",
+        );
+        let parsed_resp_err = parse_openai_responses_sse(resp_rate_limit.as_bytes(), "gpt-5")
+            .expect_err("response.failed must error");
+        assert_eq!(parsed_resp_err.kind, ProviderErrorKind::TransientRateLimit);
+
+        let oai_inline_err =
+            "data: {\"error\":{\"type\":\"server_error\",\"message\":\"upstream boom\"}}\n\n";
+        let parsed_oai_err = parse_openai_completions_sse(oai_inline_err.as_bytes(), "gpt-4o")
+            .expect_err("inline OpenAI error must fail");
+        assert_eq!(parsed_oai_err.kind, ProviderErrorKind::TransientUpstream);
+
+        // 3. Google GenAI fallback call_ids are unique across consecutive turns.
+        let g_body = br#"{"candidates":[{"content":{"parts":[{"functionCall":{"name":"read","args":{"path":"a.txt"}}}]}}]}"#;
+        let (_e1, r1) = parse_google_genai_json(g_body, "gemini-2.5-pro").unwrap();
+        let (_e2, r2) = parse_google_genai_json(g_body, "gemini-2.5-pro").unwrap();
+        let id1 = match &r1.content[0] {
+            ContentBlock::ToolCall { id, .. } => id.clone(),
+            _ => panic!("expected tool call"),
+        };
+        let id2 = match &r2.content[0] {
+            ContentBlock::ToolCall { id, .. } => id.clone(),
+            _ => panic!("expected tool call"),
+        };
+        assert_ne!(
+            id1, id2,
+            "Google GenAI synthetic call_ids must not collide across turns"
+        );
+
+        // 4. Non-SSE OpenAI Completions JSON preserves tool_calls, finish_reason, cached_tokens, and inline error.
+        let oai_json_tools = br#"{
+            "model": "gpt-4o",
+            "choices": [{
+                "finish_reason": "tool_calls",
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "call_json_1",
+                        "type": "function",
+                        "function": { "name": "read", "arguments": "{\"path\":\"Cargo.toml\"}" }
+                    }]
+                }
+            }],
+            "usage": {
+                "prompt_tokens": 100,
+                "completion_tokens": 12,
+                "prompt_tokens_details": { "cached_tokens": 40 }
+            }
+        }"#;
+        let (_jevs, jresp) = parse_openai_completions_json(oai_json_tools, "gpt-4o").unwrap();
+        assert_eq!(jresp.stop_reason, StopReason::ToolUse);
+        assert_eq!(jresp.usage.cache_read_tokens, 40);
+        assert!(jresp.content.iter().any(|b| matches!(
+            b,
+            ContentBlock::ToolCall { id, name, arguments }
+                if id == "call_json_1" && name == "read" && arguments["path"] == "Cargo.toml"
+        )));
+        let oai_json_err =
+            br#"{"error":{"type":"rate_limit_exceeded","message":"Too many requests"}}"#;
+        let jerr = parse_openai_completions_json(oai_json_err, "gpt-4o")
+            .expect_err("inline JSON error must fail");
+        assert_eq!(jerr.kind, ProviderErrorKind::TransientRateLimit);
+
+        // 5. Anthropic redacted_thinking round-trips as redacted_thinking, and unsigned thinking is omitted.
+        let anth_redacted_sse = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-sonnet-4-5\",\"usage\":{\"input_tokens\":5}}}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"redacted_thinking\",\"data\":\"OPAQUE_BLOB==\"}}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"Safe answer\"}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+        let (_aevs, aresp) =
+            parse_anthropic_sse(anth_redacted_sse.as_bytes(), "claude-sonnet-4-5").unwrap();
+        assert!(aresp.content.iter().any(|b| matches!(
+            b,
+            ContentBlock::Thinking { signature: Some(sig), redacted: true, .. } if sig == "OPAQUE_BLOB=="
+        )));
+        let mut replay_req = base_request(WireProtocol::AnthropicMessages, "claude-sonnet-4-5");
+        replay_req.messages = vec![
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::text("Hi")],
+            },
+            Message {
+                role: Role::Assistant,
+                content: vec![
+                    ContentBlock::Thinking {
+                        thinking: "unsigned from gemini".into(),
+                        signature: None,
+                        redacted: false,
+                    },
+                    ContentBlock::Thinking {
+                        thinking: String::new(),
+                        signature: Some("OPAQUE_BLOB==".into()),
+                        redacted: true,
+                    },
+                    ContentBlock::text("Safe answer"),
+                ],
+            },
+        ];
+        let anth_replay = build_anthropic_messages_body(&replay_req, true);
+        let asst_parts = anth_replay["messages"][1]["content"].as_array().unwrap();
+        assert_eq!(
+            asst_parts.len(),
+            2,
+            "unsigned thinking must be omitted, redacted preserved: {anth_replay}"
+        );
+        assert_eq!(asst_parts[0]["type"], "redacted_thinking");
+        assert_eq!(asst_parts[0]["data"], "OPAQUE_BLOB==");
+        assert_eq!(asst_parts[1]["type"], "text");
+
+        // 6. OpenAI Responses `response.incomplete` (both text-only and mid-tool-call over live SSE)
+        // preserves StopReason::Length and never coerces truncated JSON into `{}`.
+        let incomplete_sse = concat!(
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Partial output\"}\n\n",
+            "event: response.incomplete\n",
+            "data: {\"type\":\"response.incomplete\",\"response\":{\"model\":\"gpt-5\",\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"},\"usage\":{\"input_tokens\":10,\"output_tokens\":256}}}\n\n",
+        );
+        let (_ievs, iresp) =
+            parse_openai_responses_sse(incomplete_sse.as_bytes(), "gpt-5").unwrap();
+        assert_eq!(iresp.stop_reason, StopReason::Length);
+        assert_eq!(iresp.usage.output_tokens, 256);
+
+        let live_incomplete_tool_sse = concat!(
+            "event: response.output_item.added\n",
+            "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"fc_trunc\",\"name\":\"ls\"}}\n\n",
+            "event: response.function_call_arguments.delta\n",
+            "data: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"delta\":\"{\\\"path\\\":\\\"src/sub\"}\n\n",
+            "event: response.incomplete\n",
+            "data: {\"type\":\"response.incomplete\",\"response\":{\"model\":\"gpt-5\",\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"},\"usage\":{\"input_tokens\":10,\"output_tokens\":128}}}\n\n",
+        );
+        let (inc_url, _h_inc) =
+            spawn_mock_server("text/event-stream", live_incomplete_tool_sse).await;
+        let inc_provider = MultiProtocolHttpProvider::new(
+            "openai",
+            inc_url,
+            Arc::new(StaticKeyProvider::new(
+                SecretString::try_new("sk-test").unwrap(),
+            )),
+        );
+        let inc_events: Vec<StreamEvent> = inc_provider
+            .stream(base_request(WireProtocol::OpenAiResponses, "gpt-5"))
+            .collect()
+            .await;
+        let inc_done = inc_events
+            .iter()
+            .find_map(|e| match e {
+                StreamEvent::Done(resp) => Some(resp),
+                _ => None,
+            })
+            .expect("expected Done event on live response.incomplete");
+        assert_eq!(inc_done.stop_reason, StopReason::Length);
+        assert!(inc_done.content.iter().any(|b| matches!(
+            b,
+            ContentBlock::ToolCall { id, name, arguments }
+                if id == "fc_trunc" && name == "ls" && !arguments.is_object()
+        )));
+
+        // Replaying a persisted truncated/non-Object ToolCall across all 4 wire protocols must
+        // emit valid JSON object / "{}" (never bricking Anthropic/Google with HTTP 400 or double-encoding).
+        let trunc_replay_msgs = vec![
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::text("List")],
+            },
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::ToolCall {
+                    id: "fc_trunc".into(),
+                    name: "ls".into(),
+                    arguments: serde_json::Value::String("{\"path\":\"src/sub".into()),
+                }],
+            },
+            Message {
+                role: Role::Tool,
+                content: vec![ContentBlock::ToolResult {
+                    call_id: "fc_trunc".into(),
+                    content: "tool skipped: truncated".into(),
+                    is_error: true,
+                }],
+            },
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::text("Continue")],
+            },
+        ];
+        let mut r_anth = base_request(WireProtocol::AnthropicMessages, "claude-sonnet-4-5");
+        r_anth.messages = trunc_replay_msgs.clone();
+        let b_anth = build_anthropic_messages_body(&r_anth, true);
+        assert!(b_anth["messages"][1]["content"][0]["input"].is_object());
+
+        let mut r_goog = base_request(WireProtocol::GoogleGenerativeAi, "gemini-2.5-pro");
+        r_goog.messages = trunc_replay_msgs.clone();
+        let b_goog = build_google_genai_body(&r_goog);
+        assert!(b_goog["contents"][1]["parts"][0]["functionCall"]["args"].is_object());
+
+        let mut r_oai = base_request(WireProtocol::OpenAiCompletions, "gpt-4o");
+        r_oai.messages = trunc_replay_msgs.clone();
+        let b_oai = build_openai_completions_body(&r_oai, true);
+        assert_eq!(
+            b_oai["messages"][1]["tool_calls"][0]["function"]["arguments"],
+            "{}"
+        );
+
+        let mut r_resp = base_request(WireProtocol::OpenAiResponses, "gpt-5");
+        r_resp.messages = trunc_replay_msgs;
+        let b_resp = build_openai_responses_body(&r_resp, true);
+        assert_eq!(b_resp["input"][1]["arguments"], "{}");
+
+        // 7. Google GenAI separates `thought: true` into Thinking, subtracts cachedContentTokenCount
+        // from promptTokenCount for non-cached input_tokens, maps MAX_TOKENS, and classifies all status/code errors.
+        let g_think = br#"{"candidates":[{"content":{"parts":[{"text":"internal CoT","thought":true},{"text":"Visible answer"}]},"finishReason":"MAX_TOKENS"}],"usageMetadata":{"promptTokenCount":1000,"candidatesTokenCount":50,"cachedContentTokenCount":700}}"#;
+        let (gevs, gresp) = parse_google_genai_json(g_think, "gemini-2.5-pro").unwrap();
+        assert_eq!(gresp.stop_reason, StopReason::Length);
+        assert_eq!(
+            gresp.usage,
+            TokenUsage {
+                input_tokens: 300,
+                output_tokens: 50,
+                cache_read_tokens: 700,
+                cache_write_tokens: 0,
+            }
+        );
+        assert!(
+            gevs.iter()
+                .any(|e| matches!(e, StreamEvent::ThinkingDelta(t) if t == "internal CoT"))
+        );
+        assert!(gresp.content.iter().any(
+            |b| matches!(b, ContentBlock::Thinking { thinking, .. } if thinking == "internal CoT")
+        ));
+        assert!(
+            gresp
+                .content
+                .iter()
+                .any(|b| matches!(b, ContentBlock::Text { text } if text == "Visible answer"))
+        );
+        for (payload, expected_kind) in [
+            (
+                br#"{"error":{"code":401,"message":"API key not valid.","status":"UNAUTHENTICATED"}}"#.as_slice(),
+                ProviderErrorKind::FatalAuthOrCredit,
+            ),
+            (
+                br#"{"error":{"code":403,"message":"Caller does not have permission","status":"PERMISSION_DENIED"}}"#.as_slice(),
+                ProviderErrorKind::FatalAuthOrCredit,
+            ),
+            (
+                br#"{"error":{"code":400,"message":"Invalid argument","status":"INVALID_ARGUMENT"}}"#.as_slice(),
+                ProviderErrorKind::MalformedResponse,
+            ),
+            (
+                br#"{"error":{"code":429,"message":"Quota exceeded","status":"RESOURCE_EXHAUSTED"}}"#.as_slice(),
+                ProviderErrorKind::TransientRateLimit,
+            ),
+            (
+                br#"{"error":{"code":503,"message":"Service temporarily unavailable","status":"UNAVAILABLE"}}"#.as_slice(),
+                ProviderErrorKind::TransientUpstream,
+            ),
+        ] {
+            let err = parse_google_genai_json(payload, "gemini-2.5-pro").unwrap_err();
+            assert_eq!(err.kind, expected_kind, "wrong classification for {}", String::from_utf8_lossy(payload));
+        }
+    }
+
+    #[test]
+    fn openrouter_requests_exact_usage_cost_and_openai_omits_it() {
+        let req = base_request(
+            WireProtocol::OpenAiCompletions,
+            "thinkingmachines/inkling-2-mini",
+        );
+        let or_body = build_openai_completions_body_for_provider("openrouter", &req, true);
+        assert_eq!(or_body["usage"]["include"], serde_json::json!(true));
+        let or_upper = build_openai_completions_body_for_provider("OpenRouter", &req, true);
+        assert_eq!(or_upper["usage"]["include"], serde_json::json!(true));
+
+        let oai_body = build_openai_completions_body_for_provider("openai", &req, true);
+        assert!(oai_body.get("usage").is_none());
+    }
+
+    #[test]
+    fn openai_and_openrouter_usage_normalizes_non_cached_input_tokens() {
+        let expected = TokenUsage {
+            input_tokens: 300,
+            output_tokens: 100,
+            cache_read_tokens: 700,
+            cache_write_tokens: 0,
+        };
+        assert_eq!(expected.total(), 1_100);
+
+        // 1. Non-streaming OpenAI / OpenRouter Chat Completions JSON
+        let json_body = br#"{
+            "model": "gpt-4o",
+            "choices": [{
+                "finish_reason": "stop",
+                "message": { "role": "assistant", "content": "ok" }
+            }],
+            "usage": {
+                "prompt_tokens": 1000,
+                "completion_tokens": 100,
+                "prompt_tokens_details": { "cached_tokens": 700 }
+            }
+        }"#;
+        let (_evs, json_resp) = parse_openai_completions_json(json_body, "gpt-4o").unwrap();
+        assert_eq!(json_resp.usage, expected);
+        assert_eq!(json_resp.usage.total(), 1_100);
+
+        // 2. Streaming OpenAI / OpenRouter Chat Completions SSE
+        let sse_body = concat!(
+            "data: {\"id\":\"c1\",\"model\":\"gpt-4o\",\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"id\":\"c1\",\"model\":\"gpt-4o\",\"choices\":[],\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":100,\"prompt_tokens_details\":{\"cached_tokens\":700}}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let (_sse_evs, sse_resp) =
+            parse_openai_completions_sse(sse_body.as_bytes(), "gpt-4o").unwrap();
+        assert_eq!(sse_resp.usage, expected);
+        assert_eq!(sse_resp.usage.total(), 1_100);
+
+        // 3. Streaming OpenAI Responses SSE
+        let resp_sse = concat!(
+            "event: response.completed\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-5\",\"usage\":{\"input_tokens\":1000,\"output_tokens\":100,\"input_tokens_details\":{\"cached_tokens\":700}}}}\n\n"
+        );
+        let (_resp_evs, responses_resp) =
+            parse_openai_responses_sse(resp_sse.as_bytes(), "gpt-5").unwrap();
+        assert_eq!(responses_resp.usage, expected);
+        assert_eq!(responses_resp.usage.total(), 1_100);
+
+        // 4. Cost estimation bills 300 uncached input + 700 cache read + 100 output without double counting.
+        // Rates per million tokens: $10 input, $1 cache read, $20 output
+        // Expected micro-USD: (300*10 + 700*1 + 100*20) = 3000 + 700 + 2000 = 5700 micro-USD.
+        let pricing = ModelPricing {
+            input_per_million: MicroUsd::try_from_micros(10_000_000).unwrap(),
+            output_per_million: MicroUsd::try_from_micros(20_000_000).unwrap(),
+            cache_read_per_million: MicroUsd::try_from_micros(1_000_000).unwrap(),
+            cache_write_per_million: MicroUsd::try_from_micros(12_500_000).unwrap(),
+        };
+        assert_eq!(pricing.estimate(json_resp.usage).as_micros(), 5_700);
+        assert_eq!(pricing.estimate(sse_resp.usage).as_micros(), 5_700);
+        assert_eq!(pricing.estimate(responses_resp.usage).as_micros(), 5_700);
+    }
+
+    #[test]
+    fn codex_responses_body_sets_required_fields_and_omits_unsupported_ones() {
+        let mut req = base_request(WireProtocol::OpenAiCodexResponses, "gpt-6.2-sol");
+        req.session_id = Some("sess-codex-1".to_owned());
+        req.max_output_tokens = NonZeroU32::new(4096);
+        req.temperature = crate::provider::Temperature::try_new(0.4).ok();
+        req.thinking_level = ThinkingLevel::Medium;
+        req.messages = vec![
+            Message {
+                role: Role::System,
+                content: vec![ContentBlock::text("You are a Rust specialist.")],
+            },
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::text("Check Cargo.toml")],
+            },
+            Message {
+                role: Role::Assistant,
+                content: vec![
+                    ContentBlock::text("Reading file."),
+                    ContentBlock::ToolCall {
+                        id: "call_1".to_owned(),
+                        name: "read".to_owned(),
+                        arguments: serde_json::json!({ "path": "Cargo.toml" }),
+                    },
+                ],
+            },
+            Message {
+                role: Role::Tool,
+                content: vec![ContentBlock::ToolResult {
+                    call_id: "call_1".to_owned(),
+                    content: "[package]\nname = \"demo\"".to_owned(),
+                    is_error: false,
+                }],
+            },
+        ];
+        req.tools = vec![allen_types::tool::ToolDeclaration {
+            name: "read".to_owned(),
+            description: "Read a file".to_owned(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": { "path": { "type": "string" } },
+                "required": ["path"]
+            }),
+            strict: None,
+        }];
+
+        let body = build_openai_codex_responses_body(&req);
+        assert_eq!(body["model"], "gpt-6.2-sol");
+        assert_eq!(body["instructions"], "You are a Rust specialist.");
+        assert_eq!(body["store"], false);
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["prompt_cache_key"], "sess-codex-1");
+        assert_eq!(body["reasoning"]["effort"], "medium");
+        assert_eq!(body["reasoning"]["summary"], "auto");
+        assert_eq!(body["tool_choice"], "auto");
+        assert_eq!(body["parallel_tool_calls"], true);
+        assert!(body.get("max_output_tokens").is_none());
+        assert!(body.get("temperature").is_none());
+        let input = body["input"].as_array().unwrap();
+        assert_eq!(input.len(), 4);
+        assert_eq!(input[0]["role"], "user");
+        assert_eq!(input[0]["content"][0]["type"], "input_text");
+        assert_eq!(input[1]["type"], "message");
+        assert_eq!(input[1]["role"], "assistant");
+        assert_eq!(input[2]["type"], "function_call");
+        assert_eq!(input[2]["call_id"], "call_1");
+        assert_eq!(input[3]["type"], "function_call_output");
+        assert_eq!(input[3]["call_id"], "call_1");
+    }
+
+    #[tokio::test]
+    async fn codex_responses_transport_routes_to_codex_endpoint_headers_and_parses_sse() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = Arc::new(Mutex::new(String::new()));
+        let captured_srv = Arc::clone(&captured);
+
+        let sse_body = concat!(
+            "event: response.reasoning_summary_text.delta\n",
+            "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"Checking file.\"}\n\n",
+            "event: response.output_item.added\n",
+            "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"call_abc\",\"name\":\"read\"}}\n\n",
+            "event: response.function_call_arguments.delta\n",
+            "data: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"delta\":\"{\\\"path\\\":\\\"a.txt\\\"}\"}\n\n",
+            "event: response.output_item.done\n",
+            "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"call_abc\",\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\"}\"}}\n\n",
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Done\"}\n\n",
+            "event: response.completed\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.2-sol\",\"usage\":{\"input_tokens\":50,\"output_tokens\":12,\"input_tokens_details\":{\"cached_tokens\":10}}}}\n\n"
+        );
+
+        let srv = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut req_buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            while let Ok(n) = s.read(&mut tmp).await {
+                if n == 0 {
+                    break;
+                }
+                req_buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let hdr_str = String::from_utf8_lossy(&req_buf[..pos]);
+                    let content_len: usize = hdr_str
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse().ok())?
+                        })
+                        .unwrap_or(0);
+                    if req_buf.len() >= pos + 4 + content_len {
+                        break;
+                    }
+                }
+            }
+            *captured_srv.lock().unwrap() = String::from_utf8_lossy(&req_buf).into_owned();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{}",
+                sse_body.len(),
+                sse_body
+            );
+            let _ = s.write_all(resp.as_bytes()).await;
+            let _ = s.shutdown().await;
+        });
+
+        // Base64url-encoded JWT payload: {"https://api.openai.com/auth":{"chatgpt_account_id":"acct-jwt-123"}}
+        let fake_jwt = "eyJhbGciOiJSUzI1NiJ9.eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF9hY2NvdW50X2lkIjoiYWNjdC1qd3QtMTIzIn19.sig";
+        let creds = Arc::new(StaticKeyProvider::new(
+            SecretString::try_new(fake_jwt).unwrap(),
+        ));
+        let base_url = HttpUrl::try_new(format!("http://{addr}/backend-api")).unwrap();
+        let prov = MultiProtocolHttpProvider::new("openai-codex", base_url, creds);
+        let mut req = base_request(WireProtocol::OpenAiCodexResponses, "gpt-6.2-sol");
+        req.thinking_level = ThinkingLevel::Medium;
+        let events: Vec<StreamEvent> = prov.stream(req).collect().await;
+        srv.await.unwrap();
+
+        let raw_req = captured.lock().unwrap().clone();
+        assert!(
+            raw_req.starts_with("POST /backend-api/codex/responses HTTP/1.1\r\n"),
+            "unexpected request line: {raw_req}"
+        );
+        let lower_req = raw_req.to_ascii_lowercase();
+        assert!(lower_req.contains("openai-beta: responses=experimental\r\n"));
+        assert!(lower_req.contains("originator: codex_cli_rs\r\n"));
+        assert!(lower_req.contains("chatgpt-account-id: acct-jwt-123\r\n"));
+        assert!(raw_req.contains("\"store\":false"));
+        assert!(raw_req.contains("\"stream\":true"));
+
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, StreamEvent::ThinkingDelta(t) if t == "Checking file."))
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, StreamEvent::TextDelta(t) if t == "Done"))
+        );
+        let done = events
+            .iter()
+            .find_map(|e| match e {
+                StreamEvent::Done(resp) => Some(resp),
+                _ => None,
+            })
+            .expect("expected StreamEvent::Done");
+        assert_eq!(done.stop_reason, StopReason::ToolUse);
+        assert_eq!(done.model_id, "gpt-6.2-sol");
+        assert_eq!(done.usage.input_tokens, 40);
+        assert_eq!(done.usage.cache_read_tokens, 10);
+        assert_eq!(done.usage.output_tokens, 12);
+        assert!(done.content.iter().any(|b| matches!(
+            b,
+            ContentBlock::Thinking { thinking, .. } if thinking == "Checking file."
+        )));
+        assert!(done.content.iter().any(|b| matches!(
+            b,
+            ContentBlock::ToolCall { id, name, arguments }
+                if id == "call_abc" && name == "read" && arguments["path"] == "a.txt"
+        )));
+    }
+}

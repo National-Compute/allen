@@ -1,0 +1,23 @@
+//! Convenience re-exports of the primary `allen-runtime` types and traits.
+//!
+//! Import `use allen_runtime::prelude::*;` when wiring a [`SessionRuntime`], configuring
+//! [`RuntimeOptions`], registering [`RuntimeHook`] middleware, or exporting ATIF trajectories.
+
+pub use crate::atif::{AtifExportOptions, export_entries_to_atif_json};
+pub use crate::events::{CollectingEventSink, EventSink, NoopEventSink, RunOutcome, RuntimeEvent};
+pub use crate::hooks::{
+    AfterModelCallContext, AnswerCheckVerdict, CacheWarmHook, ChildOrchestrator,
+    CompactionSummarizer, DeterministicCompactionSummarizer, EffectApprovalHook, FinalAnswerCheck,
+    ModelCallContext, NoopChildOrchestrator, NoopUsageMetricsSink, OrchestratorError, RuntimeHook,
+    ToolCallContext, ToolResultContext, UsageMetricSample, UsageMetricsSink,
+};
+pub use crate::loop_engine::{SessionRuntime, SessionRuntimeBuilder};
+pub use crate::options::{
+    CompactionConfig, IdleCacheWarm, LeaseHeartbeat, LeaseHeartbeatError, PromptPrefix,
+    RuntimeOptions,
+};
+pub use crate::tools::{
+    ExecutionMode, StaticToolRegistry, Tool, ToolDescribeError, ToolOutput, ToolRegistry,
+    ToolRegistryError, TypedTool, TypedToolAdapter,
+};
+pub use crate::turn_fsm::TurnStopReason;

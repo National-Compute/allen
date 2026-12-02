@@ -1,0 +1,29 @@
+[package]
+name = "allen-http"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish = true
+readme = "README.md"
+keywords = ["http", "tls", "ssrf", "proxy", "allen"]
+categories = ["network-programming", "asynchronous"]
+description = "HTTP/1.1 + rustls transport streams, CONNECT proxy support, and SSRF-hardened egress HTTP client for Allen"
+
+[dependencies]
+allen-types = { version = "0.1.0", path = "../allen-types" }
+httparse = "1.10"
+rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
+rustls-native-certs = "0.8"
+rustls-pki-types = { version = "1.11", features = ["std"] }
+tokio = { version = "1.48", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["tls12"] }
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[lints]
+workspace = true

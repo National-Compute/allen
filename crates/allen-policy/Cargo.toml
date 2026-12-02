@@ -1,0 +1,31 @@
+[package]
+name = "allen-policy"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish = true
+readme = "README.md"
+keywords = ["agent", "policy", "spend", "guardrails", "wasm"]
+categories = ["development-tools", "data-structures"]
+description = "Pure wasm32-ready separation-of-duties policy gates, spend guardrails, and chat-completions request-policy codec for Allen"
+
+[dependencies]
+allen-types = { version = "0.1.0", path = "../allen-types" }
+schemars = { version = "1.2", optional = true }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["float_roundtrip"] }
+sha2 = "0.11"
+
+[features]
+default = []
+schemars = ["dep:schemars", "allen-types/schemars"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[lints]
+workspace = true

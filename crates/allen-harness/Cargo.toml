@@ -1,0 +1,51 @@
+[package]
+name = "allen-harness"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish = true
+description = "Reusable client-agnostic agent harness primitives: tool-accurate prompt assembly, shell/file approval guards, recursive skills, ask/todo tools, MCP client, and pricing catalog"
+readme = "README.md"
+keywords = ["ai", "agent", "harness", "mcp", "skills"]
+categories = ["development-tools", "asynchronous"]
+
+[dependencies]
+allen-credentials = { version = "0.1.0", path = "../allen-credentials" }
+allen-http = { version = "0.1.0", path = "../allen-http" }
+allen-model = { version = "0.1.0", path = "../allen-model" }
+allen-policy = { version = "0.1.0", path = "../allen-policy" }
+allen-protocol = { version = "0.1.0", path = "../allen-protocol" }
+allen-runtime = { version = "0.1.0", path = "../allen-runtime" }
+allen-types = { version = "0.1.0", path = "../allen-types" }
+futures-util = "0.3"
+schemars = { version = "1.2", optional = true }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.11"
+tokio = { version = "1.48", features = ["rt-multi-thread", "macros", "io-util", "process", "sync", "time"] }
+
+[build-dependencies]
+serde_json = "1.0"
+
+[features]
+default = []
+schemars = [
+    "dep:schemars",
+    "allen-types/schemars",
+    "allen-policy/schemars",
+    "allen-protocol/schemars",
+    "allen-runtime/schemars",
+]
+
+[dev-dependencies]
+tokio = { version = "1.48", features = ["net"] }
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[lints]
+workspace = true

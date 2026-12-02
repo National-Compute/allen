@@ -1,0 +1,96 @@
+# Secret scanning with Gitleaks + commit-pinned GitHub Actions enforcement.
+# On pull requests, the rules and canary come from the base branch so a PR
+# cannot disable or weaken the secret scanner checking it.
+name: security
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-${{ github.workflow }}-${{ github.ref }}-${{ github.event.pull_request.draft && 'draft' || 'ready' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  gitleaks:
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install pinned Gitleaks (SHA-256 verified)
+        run: |
+          curl -sSfL -o /tmp/gitleaks.tar.gz \
+            https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  /tmp/gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
+          sudo install /tmp/gitleaks /usr/local/bin/gitleaks
+          gitleaks version
+      - name: Take configuration and canary from base commit
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          ref="${GITHUB_SHA}"
+          [ "${EVENT}" != pull_request ] || ref="${BASE}"
+          mkdir -p "${RUNNER_TEMP}/base" "${RUNNER_TEMP}/canary/scripts"
+          if git cat-file -e "${ref}:.gitleaks.toml" 2>/dev/null; then
+            git show "${ref}:.gitleaks.toml" > "${RUNNER_TEMP}/base/.gitleaks.toml"
+          else
+            cp .gitleaks.toml "${RUNNER_TEMP}/base/.gitleaks.toml"
+          fi
+          if git cat-file -e "${ref}:scripts/gitleaks-canary.sh" 2>/dev/null; then
+            git show "${ref}:scripts/gitleaks-canary.sh" > "${RUNNER_TEMP}/canary/scripts/gitleaks-canary.sh"
+          else
+            cp scripts/gitleaks-canary.sh "${RUNNER_TEMP}/canary/scripts/gitleaks-canary.sh"
+          fi
+          chmod +x "${RUNNER_TEMP}/canary/scripts/gitleaks-canary.sh"
+          cp .gitleaks.toml "${RUNNER_TEMP}/canary/.gitleaks.toml"
+      - name: Run Gitleaks canary against this commit's configuration
+        run: '"${RUNNER_TEMP}/canary/scripts/gitleaks-canary.sh" "${RUNNER_TEMP}/canary/.gitleaks.toml"'
+      - name: Warn on added Gitleaks exceptions
+        if: ${{ github.event_name == 'pull_request' }}
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || '' }}
+          HEAD: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || '' }}
+        run: |
+          git diff --unified=0 "${BASE}...${HEAD}" -- .gitleaksignore 2>/dev/null | sed -n 's/^+\([0-9a-f]\{40\}:.*\)/\1/p' |
+            while read -r fingerprint; do
+              echo "::warning title=.gitleaksignore::This pull request adds the exception ${fingerprint}"
+            done
+          git diff --unified=0 "${BASE}...${HEAD}" | awk '
+            /^diff --git / { hunk = 0; next }
+            !hunk && /^\+\+\+ b\// { file = substr($0, 7); next }
+            /^@@ / { split($3, at, ","); line = substr(at[1], 2) - 1; hunk = 1; next }
+            hunk && /^\+/ { line++; if (index($0, "gitleaks:allow")) printf "::warning file=%s,line=%d,title=gitleaks:allow::This pull request adds a line that Gitleaks does not check\n", file, line }'
+      - name: Verify every third-party GitHub Action is pinned to a commit SHA
+        run: |
+          unpinned=$(grep -rnE '^[[:space:]-]*uses:' .github | grep -vE 'uses:[[:space:]]+\./|@[0-9a-f]{40} # ' || true)
+          if [ -n "${unpinned}" ]; then
+            echo "${unpinned}"
+            echo "::error title=Unpinned action::Pin each action to a 40-char commit SHA with a release comment: uses: owner/action@<sha> # vX.Y.Z"
+            exit 1
+          fi
+      - name: Scan working tree
+        run: gitleaks dir . --redact --config "${RUNNER_TEMP}/base/.gitleaks.toml"
+      - name: Scan commit range
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [ "${EVENT}" = pull_request ]; then
+            gitleaks git . --redact --config "${RUNNER_TEMP}/base/.gitleaks.toml" --log-opts="${BASE}..${HEAD}"
+          elif git rev-parse --verify "${GITHUB_SHA}~1" >/dev/null 2>&1; then
+            gitleaks git . --redact --config "${RUNNER_TEMP}/base/.gitleaks.toml" --log-opts="${GITHUB_SHA}~1..${GITHUB_SHA}"
+          else
+            gitleaks git . --redact --config "${RUNNER_TEMP}/base/.gitleaks.toml" --log-opts="${GITHUB_SHA}"
+          fi
