@@ -38,11 +38,19 @@ PY
 
 | Flag | Default | Description |
 | --- | --- | --- |
-| `--scenario <name>` | `all` | One of `all`, `policy`, `sse`, `turn-loop`, `sqlite-commit`, `rss` |
+| `--scenario <name>` | `all` | One of `all`, `policy`, `sse`, `turn-loop`, `sqlite-commit`, `cold-start`, `rss` |
 | `--iterations <N>` | `2000` | Measured iterations after warmup |
 | `--warmup <N>` | `200` | Unmeasured warmup iterations |
 | `--rss-sessions <N>` | unset | Run an in-process RSS measurement for `N` concurrent `SessionRuntime` sessions instead of the full spawned sweep (`0`, `1`, `10`, `100`, `1000`, `sqlite-wal 100`, bare interpreter floors) |
-| `--json` | off | Emit structured JSON (`host`, `latency`, `rss`) to stdout |
+| `--compare-clis` | off | Auto-detect `pi` and `omp` on `PATH` and compare isolated headless RPC cold-start latency and process-tree RSS against Allen (`--mode rpc --no-session --no-tools`, isolated temp `HOME`, zero API keys, cleanly skipping any absent CLI) |
+| `--json` | off | Emit structured JSON (`host`, `latency`, `cold_start`, `rss`) to stdout |
+
+Compare Allen child-process cold start and resident memory directly against installed `pi` and `omp` CLIs:
+
+```sh
+cargo run --manifest-path tools/allen-bench/Cargo.toml --release -- --scenario cold-start --compare-clis
+cargo run --manifest-path tools/allen-bench/Cargo.toml --release -- --scenario all --compare-clis --json > baseline.json
+```
 
 ## Profiling with `--profile profiling`
 
@@ -68,6 +76,9 @@ xcrun xctrace record --template "Time Profiler" --output turn-loop.trace --launc
 perf record -F 999 -g --call-graph dwarf -- \
   tools/allen-bench/target/profiling/allen-bench --scenario sse --iterations 10000
 perf report --stdio
+
+# Head-to-head cold start and resident memory comparison on a pre-built profiling binary
+tools/allen-bench/target/profiling/allen-bench --scenario cold-start --compare-clis
 ```
 
 Measure Layer 0 `wasm32-unknown-unknown` release footprint:

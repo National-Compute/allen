@@ -40,6 +40,7 @@ use allen_types::session::{
 };
 use futures_util::StreamExt;
 use serde::Serialize;
+use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::hint::black_box;
 use std::io::{BufRead, BufReader, Write};
@@ -48,6 +49,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc as std_mpsc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -56,6 +58,9 @@ use tokio::sync::{Notify, mpsc, watch};
 const DEFAULT_ITERATIONS: usize = 2_000;
 const DEFAULT_WARMUP: usize = 200;
 const RSS_TRIALS: usize = 3;
+const COLD_START_TRIALS: usize = 5;
+const CLI_SETTLE_DELAY: Duration = Duration::from_millis(500);
+const CLI_READY_TIMEOUT: Duration = Duration::from_secs(15);
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -66,6 +71,7 @@ enum Scenario {
     Sse,
     TurnLoop,
     SqliteCommit,
+    ColdStart,
     Rss,
 }
 
@@ -77,9 +83,10 @@ impl Scenario {
             "sse" => Ok(Self::Sse),
             "turn-loop" => Ok(Self::TurnLoop),
             "sqlite-commit" => Ok(Self::SqliteCommit),
+            "cold-start" => Ok(Self::ColdStart),
             "rss" => Ok(Self::Rss),
             _ => Err(format!(
-                "unknown --scenario '{raw}' (expected all|policy|sse|turn-loop|sqlite-commit|rss)"
+                "unknown --scenario '{raw}' (expected all|policy|sse|turn-loop|sqlite-commit|cold-start|rss)"
             )),
         }
     }
@@ -114,8 +121,10 @@ struct CliConfig {
     iterations: usize,
     warmup: usize,
     rss_sessions: Option<usize>,
+    compare_clis: bool,
     json: bool,
     rss_worker: Option<(RssBackend, usize)>,
+    cold_start_worker: bool,
 }
 
 impl Default for CliConfig {
@@ -125,8 +134,10 @@ impl Default for CliConfig {
             iterations: DEFAULT_ITERATIONS,
             warmup: DEFAULT_WARMUP,
             rss_sessions: None,
+            compare_clis: false,
             json: false,
             rss_worker: None,
+            cold_start_worker: false,
         }
     }
 }
@@ -136,12 +147,13 @@ fn print_usage() {
         "Usage: allen-bench [OPTIONS]\n\
          \n\
          Options:\n\
-           --scenario <all|policy|sse|turn-loop|sqlite-commit|rss>  Scenario to run (default: all)\n\
-           --iterations <N>                                         Measured iterations (default: 2000)\n\
-           --warmup <N>                                             Warmup iterations (default: 200)\n\
-           --rss-sessions <N>                                       Run in-process RSS test with N sessions\n\
-           --json                                                   Emit machine-readable JSON\n\
-           -h, --help                                               Show this help"
+           --scenario <all|policy|sse|turn-loop|sqlite-commit|cold-start|rss>  Scenario to run (default: all)\n\
+           --iterations <N>                                                    Measured iterations (default: 2000)\n\
+           --warmup <N>                                                        Warmup iterations (default: 200)\n\
+           --rss-sessions <N>                                                  Run in-process RSS test with N sessions\n\
+           --compare-clis                                                      Compare Allen against pi and omp on PATH\n\
+           --json                                                              Emit machine-readable JSON\n\
+           -h, --help                                                          Show this help"
     );
 }
 
@@ -158,6 +170,8 @@ where
                 return Ok(None);
             }
             "--json" => cfg.json = true,
+            "--compare-clis" => cfg.compare_clis = true,
+            "--cold-start-worker" => cfg.cold_start_worker = true,
             "--scenario" => {
                 let val = iter
                     .next()
@@ -243,6 +257,23 @@ struct LatencyStats {
 }
 
 #[derive(Clone, Debug, Serialize)]
+struct ColdStartStats {
+    name: String,
+    command: String,
+    trials: usize,
+    median_ms: f64,
+    min_ms: f64,
+    max_ms: f64,
+    trials_ms: Vec<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rss_main_kib: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rss_tree_kib: Option<u64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    rss_trials_kib: Vec<u64>,
+}
+
+#[derive(Clone, Debug, Serialize)]
 struct RssPoint {
     label: String,
     category: String,
@@ -250,6 +281,8 @@ struct RssPoint {
     rss_kib: u64,
     rss_mib: f64,
     trials_kib: Vec<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rss_main_kib: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -263,6 +296,8 @@ struct RssReport {
 struct BenchmarkReport {
     host: HostMetadata,
     latency: Vec<LatencyStats>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    cold_start: Vec<ColdStartStats>,
     rss: Option<RssReport>,
 }
 
@@ -1076,6 +1111,55 @@ where
     Ok((cmd_senders, cancel_senders, handles))
 }
 
+fn parse_ps_tree_rss(ps_stdout: &str, root_pid: u32) -> Result<(u64, u64, Vec<u32>), String> {
+    let mut rows: Vec<(u32, u32, u64)> = Vec::new();
+    for line in ps_stdout.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(pid_s), Some(ppid_s), Some(rss_s)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        if let (Ok(pid), Ok(ppid), Ok(rss)) = (
+            pid_s.parse::<u32>(),
+            ppid_s.parse::<u32>(),
+            rss_s.parse::<u64>(),
+        ) {
+            rows.push((pid, ppid, rss));
+        }
+    }
+
+    let main_rss = rows
+        .iter()
+        .find(|&&(pid, _, _)| pid == root_pid)
+        .map(|&(_, _, rss)| rss)
+        .ok_or_else(|| format!("ps output missing root pid {root_pid}"))?;
+
+    let mut tree_pids = HashSet::from([root_pid]);
+    loop {
+        let mut added = false;
+        for &(pid, ppid, _) in &rows {
+            if tree_pids.contains(&ppid) && tree_pids.insert(pid) {
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+
+    let tree_rss: u64 = rows
+        .iter()
+        .filter(|&&(pid, _, _)| tree_pids.contains(&pid))
+        .map(|&(_, _, rss)| rss)
+        .sum();
+    let descendants: Vec<u32> = tree_pids
+        .into_iter()
+        .filter(|&pid| pid != root_pid)
+        .collect();
+
+    Ok((main_rss, tree_rss, descendants))
+}
+
 fn read_process_rss_kib(pid: u32) -> Result<u64, String> {
     let out = Command::new("ps")
         .args(["-o", "rss=", "-p", &pid.to_string()])
@@ -1088,6 +1172,62 @@ fn read_process_rss_kib(pid: u32) -> Result<u64, String> {
     text.trim()
         .parse::<u64>()
         .map_err(|e| format!("failed to parse ps rss '{}': {e}", text.trim()))
+}
+
+fn read_process_tree_rss_kib(root_pid: u32) -> Result<(u64, u64, Vec<u32>), String> {
+    let out = Command::new("ps")
+        .args(["-Ao", "pid=,ppid=,rss="])
+        .output()
+        .map_err(|e| format!("failed to run ps for process tree {root_pid}: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "ps failed while inspecting process tree {root_pid}"
+        ));
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    parse_ps_tree_rss(&text, root_pid)
+}
+
+async fn run_cold_start_worker() -> Result<(), String> {
+    let store = Arc::new(InMemoryStore::new());
+    let (cmd_txs, _cancel_txs, handles) = setup_actor_sessions(store, 1).await?;
+
+    let mut line = String::new();
+    let bytes = std::io::stdin()
+        .read_line(&mut line)
+        .map_err(|e| format!("cold-start worker failed reading stdin: {e}"))?;
+    if bytes > 0 {
+        let req_id = serde_json::from_str::<serde_json::Value>(line.trim())
+            .ok()
+            .and_then(|v| v.get("id").and_then(|id| id.as_str()).map(str::to_owned))
+            .unwrap_or_else(|| "1".to_owned());
+        let resp = serde_json::json!({
+            "id": req_id,
+            "type": "response",
+            "command": "get_state",
+            "success": true,
+            "data": {
+                "sessionId": "rss-sess-0",
+                "backend": "in-memory"
+            }
+        });
+        println!("{resp}");
+        let _ = std::io::stdout().flush();
+    }
+
+    let mut eof_buf = String::new();
+    while let Ok(n) = std::io::stdin().read_line(&mut eof_buf) {
+        if n == 0 {
+            break;
+        }
+        eof_buf.clear();
+    }
+
+    drop(cmd_txs);
+    for h in handles {
+        let _ = h.await;
+    }
+    Ok(())
 }
 
 async fn run_rss_worker(backend: RssBackend, count: usize) -> Result<(), String> {
@@ -1200,6 +1340,388 @@ fn measure_interpreter_floor(bin: &str, args: &[&str], trials: usize) -> Option<
     Some((median_u64(runs.clone()), runs))
 }
 
+fn median_f64(mut vals: Vec<f64>) -> f64 {
+    vals.sort_by(f64::total_cmp);
+    vals[vals.len() / 2]
+}
+
+fn find_executable_in_path(bin_name: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(bin_name);
+        if !candidate.is_file() {
+            continue;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(meta) = fs::metadata(&candidate)
+                && meta.permissions().mode() & 0o111 != 0
+            {
+                return Some(candidate);
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn run_help_check(bin: &Path, needles: &[&str]) -> bool {
+    let Ok(out) = Command::new(bin).arg("--help").output() else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    needles.iter().all(|n| combined.contains(n))
+}
+
+fn run_version_trim(bin: &Path) -> Option<String> {
+    let out = Command::new(bin).arg("--version").output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    (!s.is_empty()).then_some(s)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RpcTargetKind {
+    AllenWorker,
+    Pi,
+    Omp,
+}
+
+#[derive(Clone, Debug)]
+struct RpcCliTarget {
+    kind: RpcTargetKind,
+    label: String,
+    rss_label: String,
+    command_desc: String,
+    bin: PathBuf,
+}
+
+fn detect_external_clis() -> Vec<RpcCliTarget> {
+    let mut targets = Vec::new();
+    if let Some(pi_bin) = find_executable_in_path("pi")
+        && run_help_check(&pi_bin, &["--mode", "--no-session", "--no-tools"])
+    {
+        let ver = run_version_trim(&pi_bin).unwrap_or_else(|| "unknown".to_owned());
+        targets.push(RpcCliTarget {
+            kind: RpcTargetKind::Pi,
+            label: format!("Pi {ver} (headless RPC)"),
+            rss_label: format!("Pi {ver} (1 headless RPC session)"),
+            command_desc: "pi --mode rpc --no-session --no-tools --offline".to_owned(),
+            bin: pi_bin,
+        });
+    }
+
+    if let Some(omp_bin) = find_executable_in_path("omp")
+        && run_help_check(&omp_bin, &["--mode", "--no-session", "--no-tools"])
+    {
+        let raw_ver = run_version_trim(&omp_bin).unwrap_or_else(|| "unknown".to_owned());
+        let ver = raw_ver
+            .strip_prefix("omp/")
+            .unwrap_or(&raw_ver)
+            .trim()
+            .to_owned();
+        targets.push(RpcCliTarget {
+            kind: RpcTargetKind::Omp,
+            label: format!("Oh My Pi {ver} (headless RPC)"),
+            rss_label: format!("Oh My Pi {ver} (1 headless RPC session)"),
+            command_desc: "omp --mode rpc --no-session --no-tools --offline --model anthropic/claude-sonnet-4-5".to_owned(),
+            bin: omp_bin,
+        });
+    }
+
+    targets
+}
+
+fn is_get_state_success(line: &str) -> bool {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
+        return false;
+    };
+    val.get("type").and_then(|v| v.as_str()) == Some("response")
+        && val.get("command").and_then(|v| v.as_str()) == Some("get_state")
+        && val.get("id").and_then(|v| v.as_str()) == Some("1")
+        && val.get("success").and_then(|v| v.as_bool()) == Some(true)
+}
+
+fn kill_child_and_descendants(pid: u32, child: &mut Child) {
+    if let Ok((_, _, descendants)) = read_process_tree_rss_kib(pid) {
+        for desc_pid in &descendants {
+            let _ = Command::new("kill")
+                .args(["-TERM", &desc_pid.to_string()])
+                .status();
+        }
+    }
+    let _ = child.kill();
+    if let Ok((_, _, descendants)) = read_process_tree_rss_kib(pid) {
+        for desc_pid in &descendants {
+            let _ = Command::new("kill")
+                .args(["-KILL", &desc_pid.to_string()])
+                .status();
+        }
+    }
+    let _ = child.wait();
+}
+
+fn run_single_rpc_trial(target: &RpcCliTarget) -> Result<(f64, u64, u64), String> {
+    let temp_guard = if matches!(target.kind, RpcTargetKind::AllenWorker) {
+        None
+    } else {
+        Some(TempDirGuard::new("cli-compare")?)
+    };
+
+    let mut cmd = Command::new(&target.bin);
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    if let Some(ref guard) = temp_guard {
+        let home_dir = guard.path().join("home");
+        let sess_dir = guard.path().join("sessions");
+        fs::create_dir_all(&home_dir).map_err(|e| format!("failed creating isolated HOME: {e}"))?;
+        fs::create_dir_all(&sess_dir)
+            .map_err(|e| format!("failed creating isolated session dir: {e}"))?;
+
+        cmd.env_clear()
+            .env("HOME", &home_dir)
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("TERM", "dumb")
+            .env("PI_OFFLINE", "1")
+            .env("PI_SKIP_VERSION_CHECK", "1")
+            .env("HTTP_PROXY", "http://127.0.0.1:1")
+            .env("HTTPS_PROXY", "http://127.0.0.1:1")
+            .env("ALL_PROXY", "http://127.0.0.1:1")
+            .env("http_proxy", "http://127.0.0.1:1")
+            .env("https_proxy", "http://127.0.0.1:1")
+            .env("PI_PROXY", "http://127.0.0.1:1")
+            .current_dir(&home_dir);
+
+        match target.kind {
+            RpcTargetKind::AllenWorker => {}
+            RpcTargetKind::Pi => {
+                cmd.args(["--mode", "rpc", "--no-session", "--no-tools", "--offline"]);
+                cmd.arg("--session-dir").arg(&sess_dir);
+            }
+            RpcTargetKind::Omp => {
+                cmd.args([
+                    "--mode",
+                    "rpc",
+                    "--no-session",
+                    "--no-tools",
+                    "--offline",
+                    "--model",
+                    "anthropic/claude-sonnet-4-5",
+                ]);
+                cmd.arg("--session-dir").arg(&sess_dir);
+            }
+        }
+    } else {
+        cmd.arg("--cold-start-worker");
+    }
+
+    let start = Instant::now();
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("{}: failed spawning child: {e}", target.label))?;
+    let pid = child.id();
+
+    let mut stdin_opt = child.stdin.take();
+    let stdout = match child.stdout.take() {
+        Some(s) => s,
+        None => {
+            kill_child_and_descendants(pid, &mut child);
+            return Err(format!("{}: missing stdout pipe", target.label));
+        }
+    };
+    let stderr = match child.stderr.take() {
+        Some(s) => s,
+        None => {
+            kill_child_and_descendants(pid, &mut child);
+            return Err(format!("{}: missing stderr pipe", target.label));
+        }
+    };
+
+    let (tx, rx) = std_mpsc::channel::<Result<(Instant, String), String>>();
+    let stdout_thread = std::thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        loop {
+            let mut line = String::new();
+            match reader.read_line(&mut line) {
+                Ok(0) => break,
+                Ok(_) => {
+                    if tx.send(Ok((Instant::now(), line))).is_err() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(e.to_string()));
+                    break;
+                }
+            }
+        }
+    });
+
+    let stderr_thread = std::thread::spawn(move || {
+        let mut reader = BufReader::new(stderr);
+        let mut buf = String::new();
+        let _ = std::io::Read::read_to_string(&mut reader, &mut buf);
+        buf
+    });
+
+    if let Some(ref mut stdin) = stdin_opt
+        && let Err(e) = stdin
+            .write_all(b"{\"id\":\"1\",\"type\":\"get_state\"}\n")
+            .and_then(|()| stdin.flush())
+    {
+        drop(stdin_opt);
+        kill_child_and_descendants(pid, &mut child);
+        let _ = stdout_thread.join();
+        let stderr_txt = stderr_thread.join().unwrap_or_default();
+        return Err(format!(
+            "{}: failed writing RPC get_state: {e} ({})",
+            target.label,
+            stderr_txt.trim()
+        ));
+    }
+
+    let deadline = start + CLI_READY_TIMEOUT;
+    let mut ready_at: Option<Instant> = None;
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        match rx.recv_timeout(deadline.saturating_duration_since(now)) {
+            Ok(Ok((ts, line))) => {
+                if is_get_state_success(&line) {
+                    ready_at = Some(ts);
+                    break;
+                }
+            }
+            Ok(Err(e)) => {
+                drop(stdin_opt);
+                kill_child_and_descendants(pid, &mut child);
+                let _ = stdout_thread.join();
+                let _ = stderr_thread.join();
+                return Err(format!("{}: stdout read error: {e}", target.label));
+            }
+            Err(_) => break,
+        }
+    }
+
+    let Some(ready_ts) = ready_at else {
+        drop(stdin_opt);
+        kill_child_and_descendants(pid, &mut child);
+        let _ = stdout_thread.join();
+        let stderr_txt = stderr_thread.join().unwrap_or_default();
+        return Err(format!(
+            "{}: timed out waiting for get_state response ({})",
+            target.label,
+            stderr_txt.trim()
+        ));
+    };
+
+    let cold_ms = ready_ts.duration_since(start).as_secs_f64() * 1_000.0;
+    std::thread::sleep(CLI_SETTLE_DELAY);
+    let rss_res = read_process_tree_rss_kib(pid);
+
+    drop(stdin_opt);
+    kill_child_and_descendants(pid, &mut child);
+    let _ = stdout_thread.join();
+    let _ = stderr_thread.join();
+
+    let (main_kib, tree_kib, _) = rss_res?;
+    Ok((cold_ms, main_kib, tree_kib))
+}
+
+fn measure_rpc_target(
+    target: &RpcCliTarget,
+    trials: usize,
+) -> Result<(ColdStartStats, Vec<u64>, u64), String> {
+    let mut ms_trials = Vec::with_capacity(trials);
+    let mut main_kib_trials = Vec::with_capacity(trials);
+    let mut tree_kib_trials = Vec::with_capacity(trials);
+
+    for _ in 0..trials {
+        let (ms, main_kib, tree_kib) = run_single_rpc_trial(target)?;
+        ms_trials.push(ms);
+        main_kib_trials.push(main_kib);
+        tree_kib_trials.push(tree_kib);
+    }
+
+    let min_ms = ms_trials.iter().copied().fold(f64::INFINITY, f64::min);
+    let max_ms = ms_trials.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let median_ms = median_f64(ms_trials.clone());
+    let main_med = median_u64(main_kib_trials);
+    let tree_med = median_u64(tree_kib_trials.clone());
+
+    let stats = ColdStartStats {
+        name: target.label.clone(),
+        command: target.command_desc.clone(),
+        trials,
+        median_ms,
+        min_ms,
+        max_ms,
+        trials_ms: ms_trials,
+        rss_main_kib: Some(main_med),
+        rss_tree_kib: Some(tree_med),
+        rss_trials_kib: tree_kib_trials.clone(),
+    };
+    Ok((stats, tree_kib_trials, main_med))
+}
+
+fn bench_cold_start_and_clis(
+    compare_clis: bool,
+) -> Result<(Vec<ColdStartStats>, Vec<RssPoint>), String> {
+    let exe =
+        std::env::current_exe().map_err(|e| format!("failed locating current executable: {e}"))?;
+    let mut targets = vec![RpcCliTarget {
+        kind: RpcTargetKind::AllenWorker,
+        label: "Allen 1 session (InMemory child)".to_owned(),
+        rss_label: "Allen 1 session (InMemory child, 500ms settle)".to_owned(),
+        command_desc: "allen-bench --cold-start-worker".to_owned(),
+        bin: exe,
+    }];
+
+    if compare_clis {
+        targets.extend(detect_external_clis());
+    }
+
+    let mut cold_stats = Vec::with_capacity(targets.len());
+    let mut cli_rss_points = Vec::new();
+
+    for target in &targets {
+        let (stats, tree_trials_kib, main_med) = measure_rpc_target(target, COLD_START_TRIALS)?;
+        if !matches!(target.kind, RpcTargetKind::AllenWorker)
+            && let Some(tree_kib) = stats.rss_tree_kib
+        {
+            cli_rss_points.push(RssPoint {
+                label: target.rss_label.clone(),
+                category: "agent_cli_rpc".to_owned(),
+                sessions: 1,
+                rss_kib: tree_kib,
+                rss_mib: tree_kib as f64 / 1024.0,
+                trials_kib: tree_trials_kib,
+                rss_main_kib: Some(main_med),
+            });
+        }
+        cold_stats.push(stats);
+    }
+
+    Ok((cold_stats, cli_rss_points))
+}
+
 #[inline(never)]
 async fn bench_actor_rss(single_session_count: Option<usize>) -> Result<RssReport, String> {
     if let Some(count) = single_session_count {
@@ -1238,6 +1760,7 @@ async fn bench_actor_rss(single_session_count: Option<usize>) -> Result<RssRepor
                     rss_kib: baseline_kib,
                     rss_mib: baseline_kib as f64 / 1024.0,
                     trials_kib: vec![baseline_kib],
+                    rss_main_kib: None,
                 },
                 RssPoint {
                     label: format!("Allen {count} concurrent sessions (in-process)"),
@@ -1246,6 +1769,7 @@ async fn bench_actor_rss(single_session_count: Option<usize>) -> Result<RssRepor
                     rss_kib,
                     rss_mib: rss_kib as f64 / 1024.0,
                     trials_kib: vec![rss_kib],
+                    rss_main_kib: None,
                 },
             ],
         });
@@ -1280,6 +1804,7 @@ async fn bench_actor_rss(single_session_count: Option<usize>) -> Result<RssRepor
             rss_kib,
             rss_mib: rss_kib as f64 / 1024.0,
             trials_kib,
+            rss_main_kib: None,
         });
     }
 
@@ -1292,6 +1817,7 @@ async fn bench_actor_rss(single_session_count: Option<usize>) -> Result<RssRepor
         rss_kib: sqlite_kib,
         rss_mib: sqlite_kib as f64 / 1024.0,
         trials_kib: sqlite_trials,
+        rss_main_kib: None,
     });
 
     if let Some((py_kib, py_trials)) = measure_interpreter_floor(
@@ -1309,6 +1835,7 @@ async fn bench_actor_rss(single_session_count: Option<usize>) -> Result<RssRepor
             rss_kib: py_kib,
             rss_mib: py_kib as f64 / 1024.0,
             trials_kib: py_trials,
+            rss_main_kib: None,
         });
     }
 
@@ -1327,6 +1854,7 @@ async fn bench_actor_rss(single_session_count: Option<usize>) -> Result<RssRepor
             rss_kib: node_kib,
             rss_mib: node_kib as f64 / 1024.0,
             trials_kib: node_trials,
+            rss_main_kib: None,
         });
     }
 
@@ -1396,6 +1924,25 @@ fn print_human_report(report: &BenchmarkReport) {
         }
     }
 
+    if !report.cold_start.is_empty() {
+        println!("\nCold-Start to Ready Latency (milliseconds):");
+        println!(
+            "{:<38} {:>12} {:>10} {:>10} {:>12}",
+            "Runtime", "Median (ms)", "Min (ms)", "Max (ms)", "RSS (MiB)"
+        );
+        println!("{}", "-".repeat(86));
+        for row in &report.cold_start {
+            let rss_col = row
+                .rss_tree_kib
+                .map(|kib| format!("{:.2}", kib as f64 / 1024.0))
+                .unwrap_or_else(|| "-".to_owned());
+            println!(
+                "{:<38} {:>12.2} {:>10.2} {:>10.2} {:>12}",
+                row.name, row.median_ms, row.min_ms, row.max_ms, rss_col
+            );
+        }
+    }
+
     if let Some(ref rss) = report.rss {
         println!("\nActor Session Resident Memory (RSS):");
         println!(
@@ -1420,12 +1967,17 @@ async fn run_cli() -> Result<(), String> {
         return Ok(());
     };
 
+    if cfg.cold_start_worker {
+        return run_cold_start_worker().await;
+    }
+
     if let Some((backend, count)) = cfg.rss_worker {
         return run_rss_worker(backend, count).await;
     }
 
     let host = collect_host_metadata();
     let mut latency = Vec::new();
+    let mut cold_start = Vec::new();
     let mut rss = None;
 
     match cfg.scenario {
@@ -1434,7 +1986,11 @@ async fn run_cli() -> Result<(), String> {
             latency.extend(bench_sse_decode(cfg.iterations, cfg.warmup).await?);
             latency.push(bench_turn_loop_memory(cfg.iterations, cfg.warmup).await?);
             latency.extend(bench_sqlite_commit(cfg.iterations, cfg.warmup).await?);
-            rss = Some(bench_actor_rss(cfg.rss_sessions).await?);
+            let mut rss_report = bench_actor_rss(cfg.rss_sessions).await?;
+            let (cs_stats, cli_rss_points) = bench_cold_start_and_clis(cfg.compare_clis)?;
+            cold_start = cs_stats;
+            rss_report.points.extend(cli_rss_points);
+            rss = Some(rss_report);
         }
         Scenario::Policy => {
             latency.push(bench_policy_gate(cfg.iterations, cfg.warmup)?);
@@ -1448,12 +2004,26 @@ async fn run_cli() -> Result<(), String> {
         Scenario::SqliteCommit => {
             latency.extend(bench_sqlite_commit(cfg.iterations, cfg.warmup).await?);
         }
+        Scenario::ColdStart => {
+            let (cs_stats, _) = bench_cold_start_and_clis(cfg.compare_clis)?;
+            cold_start = cs_stats;
+        }
         Scenario::Rss => {
-            rss = Some(bench_actor_rss(cfg.rss_sessions).await?);
+            let mut rss_report = bench_actor_rss(cfg.rss_sessions).await?;
+            if cfg.compare_clis {
+                let (_, cli_rss_points) = bench_cold_start_and_clis(true)?;
+                rss_report.points.extend(cli_rss_points);
+            }
+            rss = Some(rss_report);
         }
     }
 
-    let report = BenchmarkReport { host, latency, rss };
+    let report = BenchmarkReport {
+        host,
+        latency,
+        cold_start,
+        rss,
+    };
     if cfg.json {
         let json = serde_json::to_string_pretty(&report)
             .map_err(|e| format!("failed to serialize benchmark JSON: {e}"))?;
@@ -1486,6 +2056,7 @@ mod tests {
             "500".to_owned(),
             "--warmup".to_owned(),
             "25".to_owned(),
+            "--compare-clis".to_owned(),
             "--json".to_owned(),
         ])
         .expect("valid flags")
@@ -1493,7 +2064,13 @@ mod tests {
         assert_eq!(cfg.scenario, Scenario::Policy);
         assert_eq!(cfg.iterations, 500);
         assert_eq!(cfg.warmup, 25);
+        assert!(cfg.compare_clis);
         assert!(cfg.json);
+
+        let cs_cfg = parse_args(["--scenario".to_owned(), "cold-start".to_owned()])
+            .expect("valid cold-start")
+            .expect("not help");
+        assert_eq!(cs_cfg.scenario, Scenario::ColdStart);
 
         assert!(parse_args(["--scenario".to_owned(), "bogus".to_owned()]).is_err());
         assert!(parse_args(["--iterations".to_owned(), "0".to_owned()]).is_err());
@@ -1507,6 +2084,34 @@ mod tests {
         assert!((stats.min_us - 1.0).abs() < 1e-6);
         assert!((stats.max_us - 5.0).abs() < 1e-6);
         assert!((stats.mean_us - 3.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn parses_process_tree_rss_and_get_state_responses() {
+        let ps = "\
+  100   1  10240\n\
+  200 100 150000\n\
+  201 200  24000\n\
+  202 201   6000\n\
+  300   1  99999\n";
+        let (main_kib, tree_kib, descendants) =
+            parse_ps_tree_rss(ps, 200).expect("process tree parsed");
+        assert_eq!(main_kib, 150_000);
+        assert_eq!(tree_kib, 180_000);
+        assert_eq!(descendants.len(), 2);
+        assert!(descendants.contains(&201));
+        assert!(descendants.contains(&202));
+        assert!(parse_ps_tree_rss(ps, 999).is_err());
+
+        assert!(is_get_state_success(
+            r#"{"id":"1","type":"response","command":"get_state","success":true,"data":{}}"#
+        ));
+        assert!(!is_get_state_success(
+            r#"{"type":"ready","protocolVersion":1}"#
+        ));
+        assert!(!is_get_state_success(
+            r#"{"id":"1","type":"response","command":"get_state","success":false}"#
+        ));
     }
 
     #[tokio::test]
