@@ -2,7 +2,7 @@
   <img src="docs/assets/allen-banner.png" alt="Allen — Zero-unsafe Rust runtime and policy stack for durable AI agents" width="100%" />
 </p>
 
-<h1 align="center">Allen</h1>
+<h1 align="center">Allen 1.0</h1>
 <p align="center">
   Zero-<code>unsafe</code> Rust runtime, policy, and persistence stack for durable, policy-gated AI agents.<br />
   Dual-licensed under <code>MIT OR Apache-2.0</code> · Rust 2024 · MSRV <code>1.94</code> · Built by <a href="https://nationalcompute.io">National Compute</a>
@@ -20,7 +20,7 @@
 
 Production agents fail in the surrounding harness, not in the model weights: authorization checks written in prompts break, floating-point spend counters drift, crashed workers replay live HTTP or repository mutations, and unguarded fetchers follow redirects to internal metadata hosts.
 
-**Allen** is a modular 10-crate Rust library workspace across Layers 0–3 for teams building agent runtimes, backend services, and custom harnesses. Adopt an individual crate—such as DNS-pinned HTTP egress or integer policy math—or embed the full turn loop. Each of the 10 Allen crates enforces `#![forbid(unsafe_code)]`, `#![warn(missing_docs)]`, `warnings = "deny"`, Rust edition `2024`, and MSRV `1.94`.
+**Allen 1.0** is a modular 10-crate Rust library workspace across Layers 0–3 for teams building agent runtimes, backend services, and custom harnesses. Adopt an individual crate—such as DNS-pinned HTTP egress or integer policy math—or embed the full turn loop. Each of the 10 Allen crates enforces `#![forbid(unsafe_code)]`, `#![warn(missing_docs)]`, `warnings = "deny"`, Rust edition `2024`, and MSRV `1.94`.
 
 ## Why Allen
 
@@ -52,20 +52,20 @@ See [`docs/workspace-layout.md`](docs/workspace-layout.md) for the full 10-crate
 
 ### Consuming via Cargo
 
-Add the Allen crates you need as Git dependencies in `Cargo.toml`:
+Add the Allen 1.0 crates you need from [crates.io](https://crates.io) in `Cargo.toml`:
 
 ```toml
 [dependencies]
-allen-types = { git = "https://github.com/National-Compute/allen", branch = "main" }
-allen-policy = { git = "https://github.com/National-Compute/allen", branch = "main" }
-allen-store = { git = "https://github.com/National-Compute/allen", branch = "main" }
-allen-model = { git = "https://github.com/National-Compute/allen", branch = "main" }
-allen-runtime = { git = "https://github.com/National-Compute/allen", branch = "main" }
-allen-harness = { git = "https://github.com/National-Compute/allen", branch = "main" }
+allen-types = "1.0"
+allen-policy = "1.0"
+allen-store = "1.0"
+allen-model = "1.0"
+allen-runtime = "1.0"
+allen-harness = "1.0"
 tokio = { version = "1.48", features = ["rt", "macros", "sync"] }
 ```
 
-> Crates are not yet published on crates.io. Pin `rev = "<commit-sha>"` instead of `branch = "main"` in production manifests. Add `allen-store-sqlite` when persisting sessions to SQLite instead of `InMemoryStore`.
+Add `allen-store-sqlite = "1.0"` when persisting sessions to SQLite instead of `InMemoryStore`.
 
 ### Minimal Runtime and Harness Example
 

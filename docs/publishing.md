@@ -6,7 +6,7 @@ All 10 crates in this workspace publish to [crates.io](https://crates.io) at mat
 
 1. **Toolchain & targets:** Install the Rust toolchain pinned in [`rust-toolchain.toml`](../rust-toolchain.toml) along with `clippy`, `rustfmt`, and the `wasm32-unknown-unknown` target (`rustup target add wasm32-unknown-unknown`).
 2. **crates.io maintainer access (`tacryt-socryp`):** Ensure the local Cargo environment is authenticated as `tacryt-socryp` (via `cargo login` or an active token configured outside the repository) with `publish-new` and `publish-update` permissions. Never commit or paste credential files or tokens into repository files, logs, or CI definitions.
-3. **Clean release commit:** For real publishes (`--execute`), work from a clean `main` checkout matching the tagged release commit (for example `v0.1.0`).
+3. **Clean release commit:** For real publishes (`--execute`), work from a clean `main` checkout matching the tagged release commit (for example `v1.0.0`).
 
 ## Topological Publish Order
 
@@ -74,7 +74,7 @@ When HTTP `429 Too Many Requests` occurs:
 
 ## OIDC Trusted Publishing on crates.io
 
-Once initial `0.1.0` crates exist under `tacryt-socryp`, subsequent releases can avoid long-lived API tokens by configuring [crates.io Trusted Publishing](https://crates.io/docs/trusted-publishing):
+Once all 10 crates exist under `tacryt-socryp` (for example from the `1.0.0` release), subsequent releases can avoid long-lived API tokens by configuring [crates.io Trusted Publishing](https://crates.io/docs/trusted-publishing):
 
 1. In each crate's settings on crates.io under **Trusted Publishing**, register the GitHub repository (`National-Compute/allen`), workflow filename (for example `release.yml`), and optional deployment environment (`crates-io`).
 2. Grant the GitHub Actions release job `permissions: { id-token: write, contents: read }` and authenticate via the official `rust-lang/crates-io-auth-action` (SHA-pinned per [`AGENTS.md`](../AGENTS.md)) before invoking `bash scripts/publish-crates.sh --execute`.
@@ -88,9 +88,9 @@ Confirm each of the 10 crates is live, properly owned, and building documentatio
 for c in allen-types allen-http allen-policy allen-protocol allen-store \
          allen-model allen-store-sqlite allen-credentials allen-runtime allen-harness; do
   cargo owner --list "$c"
-  curl -sf -A "allen-release/verify" "https://crates.io/api/v1/crates/$c/0.1.0" >/dev/null
-  echo "OK: $c 0.1.0"
+  curl -sf -A "allen-release/verify" "https://crates.io/api/v1/crates/$c/1.0.0" >/dev/null
+  echo "OK: $c 1.0.0"
 done
 ```
 
-Also verify docs.rs builds once indexed (`https://docs.rs/crate/<name>/0.1.0`), which uses each crate's `[package.metadata.docs.rs]` (`all-features = true`).
+Also verify docs.rs builds once indexed (`https://docs.rs/crate/<name>/1.0.0`), which uses each crate's `[package.metadata.docs.rs]` (`all-features = true`).

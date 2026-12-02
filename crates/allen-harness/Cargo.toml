@@ -13,13 +13,13 @@ keywords = ["ai", "agent", "harness", "mcp", "skills"]
 categories = ["development-tools", "asynchronous"]
 
 [dependencies]
-allen-credentials = { version = "0.1.0", path = "../allen-credentials" }
-allen-http = { version = "0.1.0", path = "../allen-http" }
-allen-model = { version = "0.1.0", path = "../allen-model" }
-allen-policy = { version = "0.1.0", path = "../allen-policy" }
-allen-protocol = { version = "0.1.0", path = "../allen-protocol" }
-allen-runtime = { version = "0.1.0", path = "../allen-runtime" }
-allen-types = { version = "0.1.0", path = "../allen-types" }
+allen-credentials = { version = "1.0.0", path = "../allen-credentials" }
+allen-http = { version = "1.0.0", path = "../allen-http" }
+allen-model = { version = "1.0.0", path = "../allen-model" }
+allen-policy = { version = "1.0.0", path = "../allen-policy" }
+allen-protocol = { version = "1.0.0", path = "../allen-protocol" }
+allen-runtime = { version = "1.0.0", path = "../allen-runtime" }
+allen-types = { version = "1.0.0", path = "../allen-types" }
 futures-util = "0.3"
 schemars = { version = "1.2", optional = true }
 serde = { version = "1.0", features = ["derive"] }
