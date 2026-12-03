@@ -1,11 +1,14 @@
-//! Pure chat-completions request rewriting and JSON/SSE response metadata extraction.
+//! Pure chat-completions request rewriting, request/settlement hook contracts, and JSON/SSE
+//! response metadata extraction.
 //!
 //! This module contains zero network, socket, or async runtime dependencies and compiles
-//! under `--no-default-features` as well as `wasm32-unknown-unknown`. Both `allen-gateway`
-//! and WebAssembly policy workers share these functions to enforce identical request-rewriting,
-//! lone-UTF-16-surrogate preservation, and token/cost/provider extraction rules.
+//! under `--no-default-features` as well as `wasm32-unknown-unknown`. Both HTTP request proxies
+//! and WebAssembly policy workers share these contracts to enforce identical request-rewriting,
+//! pre-dispatch hook inspection, lone-UTF-16-surrogate preservation, and token/cost/provider
+//! extraction rules.
 
-use allen_types::money::{MicroUsd, TokenUsage};
+use allen_types::http::HeaderPair;
+use allen_types::money::{MicroUsd, SettledCost, TokenUsage};
 use allen_types::residency::ProviderPolicy;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -39,6 +42,118 @@ impl RequestBody {
             Self::RawJson(bytes) => bytes,
         }
     }
+}
+
+/// HTTP error response returned by a [`RequestHook`] to abort dispatch before hitting upstream.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HookRejection {
+    /// HTTP status code written back to the client (for example `400` or `403`).
+    pub status: u16,
+    /// Machine-readable error code emitted in the JSON response `"error"` field.
+    pub code: String,
+    /// Human-readable refusal message emitted in the JSON response `"message"` field.
+    pub message: String,
+}
+
+impl HookRejection {
+    /// Creates a [`HookRejection`] with HTTP `status`, machine `code`, and diagnostic `message`.
+    #[must_use]
+    pub fn new(status: u16, code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            code: code.into(),
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for HookRejection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "HTTP {} ({}): {}", self.status, self.code, self.message)
+    }
+}
+
+impl std::error::Error for HookRejection {}
+
+/// Mutable request context inspected or rewritten by [`RequestHook`] before upstream dispatch.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RequestContext {
+    /// HTTP method of the incoming request (for example `"POST"`).
+    pub method: String,
+    /// Validated request path (for example `"/v1/chat/completions"`).
+    pub path: String,
+    /// Model identifier extracted from the request JSON payload.
+    pub model_id: String,
+    /// Additional validated headers appended to the upstream HTTP request by hooks.
+    pub extra_upstream_headers: Vec<HeaderPair>,
+    /// Mutable JSON or raw-JSON request body forwarded upstream.
+    pub body: RequestBody,
+}
+
+/// Composable pre-dispatch hook for consumer-supplied request inspection, header injection, or rewriting.
+pub trait RequestHook: Send + Sync {
+    /// Inspects or mutates `ctx` before upstream dispatch.
+    ///
+    /// # Errors
+    ///
+    /// Returning `Err(HookRejection)` aborts dispatch immediately and surfaces the rejection status,
+    /// machine error code, and diagnostic message to the caller.
+    fn on_request(&self, ctx: &mut RequestContext) -> Result<(), HookRejection>;
+}
+
+/// Terminal outcome recorded in a [`SettledCallEvent`] for each settled upstream attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SettledCallOutcome {
+    /// Upstream returned a 2xx response and passed residency and framing checks.
+    Succeeded,
+    /// Answering provider was missing or violated enforced residency rules.
+    ResidencyRefused,
+    /// Upstream returned a non-2xx, non-redirect HTTP status code.
+    UpstreamHttpError,
+    /// Upstream returned an HTTP 3xx redirect, which the caller refused.
+    UpstreamRedirectRefused,
+    /// Upstream stream ended before its completion sentinel, truncated its body, or exceeded size limits.
+    TruncatedStream,
+    /// Credential resolution, URL validation, proxy setup, TCP/TLS connect, or header read failed.
+    TransportError,
+    /// Downstream client write timed out or disconnected before receiving the full response.
+    DownstreamStalled,
+}
+
+/// Secret-free per-call settlement record emitted to [`SettlementHook`] observers.
+///
+/// Carries only low-cardinality metadata, timestamps, token counts, and integer microdollar
+/// figures. Never holds prompt text, completion text, HTTP headers, or credentials.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SettledCallEvent {
+    /// Monotonic per-instance sequence number assigned when the call settles.
+    pub call_id: u64,
+    /// Unix timestamp in milliseconds when upstream dispatch started.
+    pub started_at_ms: i64,
+    /// Unix timestamp in milliseconds when the call settled.
+    pub finished_at_ms: i64,
+    /// Model identifier requested by the caller.
+    pub model_id: String,
+    /// Answering provider identity reported by upstream, if observed.
+    pub answering_provider: Option<String>,
+    /// Upstream HTTP status code, if response headers were received.
+    pub http_status: Option<u16>,
+    /// Normalized token usage reported by upstream, if observed.
+    pub usage: Option<TokenUsage>,
+    /// Final settled cost and provenance basis.
+    pub settled: SettledCost,
+    /// Worst-case budget reservation held for this call in [`MicroUsd`].
+    pub reserved_micro_usd: MicroUsd,
+    /// Terminal outcome category for this upstream attempt.
+    pub outcome: SettledCallOutcome,
+}
+
+/// Synchronous post-settlement observer invoked immediately after each upstream call settles
+/// its budget reservation.
+pub trait SettlementHook: Send + Sync {
+    /// Observes the secret-free [`SettledCallEvent`] produced when an upstream attempt settles.
+    fn on_settled(&self, event: &SettledCallEvent);
 }
 
 /// Declarative validation and rewriting rules applied to chat-completions JSON requests.
@@ -1160,5 +1275,120 @@ mod tests {
         );
 
         assert_eq!(extract_sse_metadata(sse.as_bytes()), sse_meta);
+    }
+
+    #[test]
+    fn request_hook_mutates_headers_and_body_or_rejects_request() {
+        struct TagAndFilterHook;
+
+        impl RequestHook for TagAndFilterHook {
+            fn on_request(&self, ctx: &mut RequestContext) -> Result<(), HookRejection> {
+                if ctx.model_id == "blocked/model" {
+                    return Err(HookRejection::new(
+                        403,
+                        "policy_refused",
+                        "model blocked by request hook",
+                    ));
+                }
+                ctx.extra_upstream_headers.push(
+                    HeaderPair::try_new("X-Policy-Tag", "verified").expect("valid static header"),
+                );
+                if let RequestBody::Json(val) = &mut ctx.body
+                    && let Some(obj) = val.as_object_mut()
+                {
+                    obj.insert("tagged".to_owned(), serde_json::json!(true));
+                }
+                Ok(())
+            }
+        }
+
+        let hook = TagAndFilterHook;
+        let mut allowed_ctx = RequestContext {
+            method: "POST".to_owned(),
+            path: "/v1/chat/completions".to_owned(),
+            model_id: "openai/o3".to_owned(),
+            extra_upstream_headers: Vec::new(),
+            body: RequestBody::Json(serde_json::json!({
+                "model": "openai/o3",
+                "messages": []
+            })),
+        };
+        hook.on_request(&mut allowed_ctx)
+            .expect("allowed request should pass hook");
+        assert_eq!(allowed_ctx.extra_upstream_headers.len(), 1);
+        assert_eq!(allowed_ctx.extra_upstream_headers[0].name(), "X-Policy-Tag");
+        assert_eq!(allowed_ctx.extra_upstream_headers[0].value(), "verified");
+        match allowed_ctx.body {
+            RequestBody::Json(val) => assert_eq!(val["tagged"], serde_json::json!(true)),
+            RequestBody::RawJson(_) => panic!("expected Json request body"),
+        }
+
+        let mut blocked_ctx = RequestContext {
+            method: "POST".to_owned(),
+            path: "/v1/chat/completions".to_owned(),
+            model_id: "blocked/model".to_owned(),
+            extra_upstream_headers: Vec::new(),
+            body: RequestBody::RawJson(br#"{"model":"blocked/model"}"#.to_vec()),
+        };
+        let err = hook
+            .on_request(&mut blocked_ctx)
+            .expect_err("blocked model should fail with HookRejection");
+        assert_eq!(err.status, 403);
+        assert_eq!(err.code, "policy_refused");
+        assert_eq!(err.message, "model blocked by request hook");
+        assert_eq!(
+            err.to_string(),
+            "HTTP 403 (policy_refused): model blocked by request hook"
+        );
+        let err_ref: &dyn std::error::Error = &err;
+        assert!(err_ref.source().is_none());
+    }
+
+    #[test]
+    fn settlement_hook_observes_and_roundtrips_settled_call_event() {
+        use allen_types::money::{CostBasis, SettledCost};
+        use std::sync::Mutex;
+
+        struct RecordingSettlementHook(Mutex<Vec<SettledCallEvent>>);
+
+        impl SettlementHook for RecordingSettlementHook {
+            fn on_settled(&self, event: &SettledCallEvent) {
+                self.0.lock().expect("lock").push(event.clone());
+            }
+        }
+
+        let event = SettledCallEvent {
+            call_id: 42,
+            started_at_ms: 1_700_000_000_000,
+            finished_at_ms: 1_700_000_001_250,
+            model_id: "openai/o3".to_owned(),
+            answering_provider: Some("OpenAI".to_owned()),
+            http_status: Some(200),
+            usage: Some(TokenUsage {
+                input_tokens: 1_000,
+                output_tokens: 250,
+                cache_read_tokens: 400,
+                cache_write_tokens: 0,
+            }),
+            settled: SettledCost {
+                amount: MicroUsd::try_from_micros(12_500).unwrap(),
+                basis: CostBasis::ProviderReported,
+            },
+            reserved_micro_usd: MicroUsd::try_from_micros(50_000).unwrap(),
+            outcome: SettledCallOutcome::Succeeded,
+        };
+
+        let hook = RecordingSettlementHook(Mutex::new(Vec::new()));
+        hook.on_settled(&event);
+        let recorded = hook.0.lock().expect("lock");
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0], event);
+
+        let encoded = serde_json::to_value(&event).expect("serialize settled call event");
+        assert_eq!(encoded["outcome"], serde_json::json!("succeeded"));
+        assert_eq!(encoded["call_id"], serde_json::json!(42));
+        let decoded: SettledCallEvent =
+            serde_json::from_value(encoded).expect("deserialize settled call event");
+        assert_eq!(decoded, event);
     }
 }

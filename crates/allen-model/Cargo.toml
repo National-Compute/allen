@@ -22,8 +22,8 @@ http = [
 ]
 
 [dependencies]
-allen-http = { version = "1.0.0", path = "../allen-http", optional = true }
-allen-types = { version = "1.0.0", path = "../allen-types" }
+allen-http = { version = "1.1.0", path = "../allen-http", optional = true }
+allen-types = { version = "1.1.0", path = "../allen-types" }
 futures-util = { version = "0.3", optional = true }
 rust-fsm = { version = "0.8", default-features = false, features = ["std"], optional = true }
 serde = { version = "1.0", features = ["derive"] }

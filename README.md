@@ -52,20 +52,20 @@ See [`docs/workspace-layout.md`](docs/workspace-layout.md) for the full 10-crate
 
 ### Consuming via Cargo
 
-Add the Allen 1.0 crates you need from [crates.io](https://crates.io) in `Cargo.toml`:
+Add the Allen crates you need from [crates.io](https://crates.io) in `Cargo.toml`:
 
 ```toml
 [dependencies]
-allen-types = "1.0"
-allen-policy = "1.0"
-allen-store = "1.0"
-allen-model = "1.0"
-allen-runtime = "1.0"
-allen-harness = "1.0"
+allen-types = "1.1"
+allen-policy = "1.1"
+allen-store = "1.1"
+allen-model = "1.1"
+allen-runtime = "1.1"
+allen-harness = "1.1"
 tokio = { version = "1.48", features = ["rt", "macros", "sync"] }
 ```
 
-Add `allen-store-sqlite = "1.0"` when persisting sessions to SQLite instead of `InMemoryStore`.
+Add `allen-store-sqlite = "1.1"` when persisting sessions to SQLite instead of `InMemoryStore`.
 
 ### Minimal Runtime and Harness Example
 

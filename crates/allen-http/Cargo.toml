@@ -13,7 +13,7 @@ categories = ["network-programming", "asynchronous"]
 description = "HTTP/1.1 + rustls transport streams, CONNECT proxy support, and SSRF-hardened egress HTTP client for Allen"
 
 [dependencies]
-allen-types = { version = "1.0.0", path = "../allen-types" }
+allen-types = { version = "1.1.0", path = "../allen-types" }
 httparse = "1.10"
 rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
 rustls-native-certs = "0.8"
