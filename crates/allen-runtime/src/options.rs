@@ -391,10 +391,10 @@ pub struct RuntimeOptions {
     /// budget caps, and wall-clock limits still take higher precedence.
     pub external_soft_stop: Option<watch::Receiver<bool>>,
     /// Maximum retries on `TransientRateLimit` and `TransientUpstream` provider errors.
-    /// Defaults to `2`.
+    /// Defaults to `4`.
     pub max_provider_retries: u8,
-    /// Base backoff duration for transient provider retries (doubled per attempt, capped at 30 s
-    /// and by remaining wall-clock budget). Defaults to 250 ms.
+    /// Base backoff duration for transient provider retries (doubled per attempt with bounded
+    /// jitter, capped at 30 s and by remaining wall-clock budget). Defaults to 1,000 ms.
     pub retry_base_backoff: PositiveDuration,
     /// Optional automatic context compaction configuration. When `None`, threshold-based
     /// compaction is disabled while manual `/compact` and overflow recovery remain available.
@@ -439,7 +439,7 @@ pub struct RuntimeOptions {
 impl RuntimeOptions {
     /// Creates [`RuntimeOptions`] for `model_id` and `protocol` with conservative defaults:
     /// `ThinkingLevel::Off`, `BillingClass::Billable`, `max_turns = 32`,
-    /// `max_blank_first_restarts = 2`, `max_provider_retries = 2`, `retry_base_backoff = 250 ms`,
+    /// `max_blank_first_restarts = 2`, `max_provider_retries = 4`, `retry_base_backoff = 1000 ms`,
     /// no automatic compaction, no mid-turn approvals, no runtime hooks, and `"worker"` /
     /// `"session_runtime"` telemetry labels.
     #[must_use]
@@ -459,8 +459,8 @@ impl RuntimeOptions {
             max_blank_first_restarts: 2,
             final_turn_prompt: None,
             external_soft_stop: None,
-            max_provider_retries: 2,
-            retry_base_backoff: PositiveDuration::from_millis(NonZeroU64::MIN.saturating_add(249)),
+            max_provider_retries: 4,
+            retry_base_backoff: PositiveDuration::from_millis(NonZeroU64::MIN.saturating_add(999)),
             compaction: None,
             require_approval_for_effects: Vec::new(),
             approval_hook: None,

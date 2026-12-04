@@ -20,12 +20,18 @@ pub use crate::git_read::{
 };
 pub use crate::mcp::load_profile_mcp_tools;
 pub use crate::pricing::build_profile_pricing_catalog;
+pub use crate::process::{
+    BackgroundedJob, BashTool, BashToolConfig, CompletedJob, ExecExitStatus, JobCompletionEvent,
+    JobState, JobStatusSnapshot, JobSummary, JobsTool, LocalProcessManager, ProcessManager,
+    ProcessManagerConfig, ProcessManagerError, SendInputResult, StartJobOutcome, StartJobRequest,
+    WaitOutcome, process_tools, process_tools_with_config, process_tools_with_manager,
+};
 pub use crate::prompt::{
-    GuardApprovalHook, SessionMode, build_stable_system_prompt,
-    build_stable_system_prompt_with_options,
+    GuardApprovalHook, HarnessPreset, SessionMode, build_non_interactive_system_prompt,
+    build_stable_system_prompt, build_stable_system_prompt_with_options,
 };
 pub use crate::skills::{
     ConfinedFsWorkspace, DiscoveredSkill, InstructionsRuntimeSettings, ReadSkillTool, SkillRelPath,
-    SkillWorkspace,
+    SkillWorkspace, format_available_skills_section,
 };
 pub use crate::tools::{AskTool, TodoItem, TodoStatus, TodoTool};

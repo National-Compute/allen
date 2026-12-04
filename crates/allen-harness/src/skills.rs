@@ -316,6 +316,38 @@ pub fn collect_builtin_skills(out: &mut BTreeMap<String, DiscoveredSkill>) {
     collect_builtin_skills_from(BUILTIN_SKILLS, out);
 }
 
+/// Formats a deterministic `# Available Skills` prompt section listing exact installed skill
+/// names verbatim and prohibiting calls to `read_skill` for unlisted names.
+///
+/// Returns an empty string when `skills` is empty so callers omit both the catalog section and
+/// `read_skill` tool guidance when zero skills are staged.
+#[must_use]
+pub fn format_available_skills_section(skills: &BTreeMap<String, DiscoveredSkill>) -> String {
+    if skills.is_empty() {
+        return String::new();
+    }
+    let names_list: String = skills
+        .keys()
+        .map(|name| format!("`{name}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut out = format!(
+        "# Available Skills\n\nInstalled skills in this session (exact names): {names_list}.\nOnly call `read_skill` with one of the exact names listed above; never call `read_skill` on any unlisted name.\n\n"
+    );
+    for skill in skills.values() {
+        use std::fmt::Write as _;
+        match skill.description.as_deref() {
+            Some(desc) => {
+                let _ = writeln!(out, "- **{}**: {desc}", skill.name);
+            }
+            None => {
+                let _ = writeln!(out, "- **{}**", skill.name);
+            }
+        }
+    }
+    out
+}
+
 /// Inserts caller-supplied `builtins` into `out` at lowest precedence (`source = "builtin"`).
 pub fn collect_builtin_skills_from(
     builtins: &[BuiltinSkill],
@@ -1412,5 +1444,37 @@ mod tests {
         assert!(!found.contains_key("escaped"));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn format_available_skills_section_lists_exact_names_and_is_deterministic() {
+        assert!(format_available_skills_section(&BTreeMap::new()).is_empty());
+
+        let mut map = BTreeMap::new();
+        map.insert(
+            "rust".to_owned(),
+            DiscoveredSkill {
+                name: "rust".to_owned(),
+                description: Some("Safe Rust".to_owned()),
+                root_dir: PathBuf::from("/tmp/rust"),
+                source: "host",
+            },
+        );
+        map.insert(
+            "python".to_owned(),
+            DiscoveredSkill {
+                name: "python".to_owned(),
+                description: Some("Typed Python".to_owned()),
+                root_dir: PathBuf::from("/tmp/python"),
+                source: "host",
+            },
+        );
+        let first = format_available_skills_section(&map);
+        let second = format_available_skills_section(&map);
+        assert_eq!(first, second);
+        assert!(
+            first.contains("Installed skills in this session (exact names): `python`, `rust`.")
+        );
+        assert!(first.contains("never call `read_skill` on any unlisted name"));
     }
 }

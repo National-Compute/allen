@@ -178,6 +178,7 @@ pub mod mcp;
 pub mod model_catalog;
 pub mod prelude;
 pub mod pricing;
+pub mod process;
 pub mod profile;
 pub mod prompt;
 pub mod prompts;

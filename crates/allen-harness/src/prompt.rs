@@ -16,6 +16,110 @@ use allen_runtime::EffectApprovalHook;
 pub use allen_types::session::SessionMode;
 use std::collections::BTreeSet;
 
+/// Behavioral preset separating interactive/production defaults from isolated container execution.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HarnessPreset {
+    /// Standard runtime preset (default): workspace-tool-first prompt rules and conservative
+    /// shell timeouts.
+    #[default]
+    Production,
+    /// Isolated container worker preset: permits full container shell inspection alongside
+    /// structured workspace tools and non-interactive autonomous execution guidance.
+    EvalContainer,
+}
+
+impl HarnessPreset {
+    /// Parses a CLI or environment preset selector (`"production"` or `"eval"`).
+    ///
+    /// # Errors
+    ///
+    /// Returns a human-readable error message when `raw` does not match a known preset.
+    pub fn parse_str(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "production" | "prod" | "default" => Ok(Self::Production),
+            "eval" | "eval-container" | "eval_container" => Ok(Self::EvalContainer),
+            other => Err(format!(
+                "invalid harness preset {other:?}: expected `production` or `eval`"
+            )),
+        }
+    }
+}
+
+/// Builds a concise, cache-stable system prompt tailored for autonomous non-interactive
+/// container sessions (`HarnessPreset::EvalContainer`).
+#[must_use]
+pub fn build_non_interactive_system_prompt(active_tool_names: &[String]) -> String {
+    let active: BTreeSet<&str> = active_tool_names.iter().map(String::as_str).collect();
+    let sorted_names: Vec<&str> = active.iter().copied().collect();
+
+    let mut sections = vec![
+        "You are Allen, an autonomous software and systems engineering agent operating inside a local container workspace.".to_owned(),
+        [
+            "## Guidelines",
+            "- Inspect the workspace first and base every conclusion strictly on observed files, tool outputs, and command exits.",
+            "- Keep code edits minimal, accurate, and scoped to the task requirements.",
+            "- Verify all changes end-to-end against real inputs, edge cases, build targets, and test suites before concluding.",
+            "- Batch independent discovery reads or verification checks together rather than spending extra single-step turns.",
+            "- Do not ask for human confirmation or leave placeholders; complete the work autonomously and report only verified results.",
+        ]
+        .join("\n"),
+    ];
+
+    if active.is_empty() {
+        sections.push(
+            "## Active Runtime Tools\nNo runtime tools are enabled for this session. Answer from conversation context alone."
+                .to_owned(),
+        );
+    } else {
+        let mut tool_notes = Vec::new();
+        let ws_tools: Vec<&str> = ["read", "edit", "write", "ls", "find", "grep"]
+            .into_iter()
+            .filter(|name| active.contains(name))
+            .collect();
+        if !ws_tools.is_empty() {
+            let formatted = ws_tools
+                .iter()
+                .map(|t| format!("`{t}`"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            tool_notes.push(format!(
+                "- Workspace file tools ({formatted}) accept paths strictly relative to the workspace root (no leading `/` or `..`). Always read a file before surgical `edit`s."
+            ));
+        }
+        if active.contains("bash") {
+            tool_notes.push(
+                "- `bash` runs shell commands in the workspace with full container access: combine discovery checks, run builds/scripts/tests, and verify outputs. Commands exceeding `wait_secs` (default 60s, hard limit 600s) auto-background with a `job_id` instead of being killed."
+                    .to_owned(),
+            );
+        }
+        if active.contains("jobs") {
+            tool_notes.push(
+                "- `jobs` manages backgrounded `bash` processes (`wait` default with progressive backoff, `list`, `status`, `send_input` for piped stdin, `kill`). Active non-daemon jobs also notify the session automatically when they finish."
+                    .to_owned(),
+            );
+        }
+        if active.contains("git_read") {
+            tool_notes.push(
+                "- `git_read` inspects repository status, commits, and diffs when `.git` is present."
+                    .to_owned(),
+            );
+        }
+        if active.contains("read_skill") {
+            tool_notes.push(
+                "- `read_skill` loads matching `SKILL.md` guides only for exact skill names listed under `# Available Skills`; never call `read_skill` for unlisted names."
+                    .to_owned(),
+            );
+        }
+        sections.push(format!(
+            "## Active Runtime Tools\nAvailable tools: {}.\n{}",
+            sorted_names.join(", "),
+            tool_notes.join("\n")
+        ));
+    }
+
+    sections.join("\n\n")
+}
+
 /// Builds a cache-stable system prompt from `(mode, is_channel_bot, active_tool_names)`
 /// with eager checklist guidance enabled.
 ///
@@ -224,7 +328,7 @@ pub fn build_stable_system_prompt_with_options(
         }
         if active.contains("read_skill") {
             tool_rules.push(
-                "- When a task matches a skill listed under Available Skills, call `read_skill` with its exact name to load `SKILL.md` (and any referenced companion file) before proceeding."
+                "- When a task matches a skill listed under Available Skills, call `read_skill` with its exact name to load `SKILL.md` (and any referenced companion file) before proceeding. Never call `read_skill` on unlisted names."
                     .to_owned(),
             );
         }
@@ -1224,5 +1328,41 @@ mod tests {
                 .is_some_and(|msg| msg.contains("Untrusted-input taint")),
             "tainted NetworkWrite MUST require explicit approval"
         );
+    }
+
+    #[test]
+    fn system_prompt_and_preset_stay_byte_identical_across_tool_permutations() {
+        assert_eq!(HarnessPreset::default(), HarnessPreset::Production);
+        assert_eq!(
+            HarnessPreset::parse_str("production"),
+            Ok(HarnessPreset::Production)
+        );
+        assert_eq!(
+            HarnessPreset::parse_str("eval"),
+            Ok(HarnessPreset::EvalContainer)
+        );
+        assert!(HarnessPreset::parse_str("other").is_err());
+
+        let order_a = vec![
+            "write".to_owned(),
+            "read".to_owned(),
+            "bash".to_owned(),
+            "jobs".to_owned(),
+            "read_skill".to_owned(),
+        ];
+        let mut order_b = order_a.clone();
+        order_b.reverse();
+
+        assert_eq!(
+            build_stable_system_prompt(SessionMode::Code, false, &order_a),
+            build_stable_system_prompt(SessionMode::Code, false, &order_b)
+        );
+        assert_eq!(
+            build_non_interactive_system_prompt(&order_a),
+            build_non_interactive_system_prompt(&order_b)
+        );
+        let non_interactive = build_non_interactive_system_prompt(&order_a);
+        assert!(!non_interactive.contains("Do not use `bash`"));
+        assert!(non_interactive.contains("never call `read_skill` for unlisted names"));
     }
 }

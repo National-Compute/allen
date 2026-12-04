@@ -5956,3 +5956,330 @@ async fn usage_metrics_sink_records_turn_success_and_error() {
     assert_eq!(recorded[1].role, "reviewer");
     assert_eq!(recorded[1].source_kind, "unit_test");
 }
+
+#[tokio::test]
+async fn transient_sse_overload_retries_without_duplicate_commits_and_records_atif_telemetry() {
+    use crate::atif::{AtifExportOptions, export_entries_to_atif_json};
+
+    let store = Arc::new(InMemoryStore::new());
+    let tenant = tid("org:retry");
+    let session = sid("sess:retry-1");
+    store.create_session(&tenant, &session, None).await.unwrap();
+    let lease = store
+        .acquire_session_lease(&tenant, &session, &oid("worker"), Duration::from_secs(60))
+        .await
+        .unwrap();
+
+    let ws = Arc::new(InMemoryMockWorkspace::new());
+    ws.try_insert("src/lib.rs", "pub fn ok() -> bool { true }\n")
+        .unwrap();
+
+    let provider = Arc::new(ScriptedProvider::new());
+    for _ in 0..2 {
+        provider.push_events(vec![StreamEvent::Error(
+            allen_model::provider::ProviderError {
+                kind: ProviderErrorKind::TransientUpstream,
+                http_status: Some(503),
+                retry_after: None,
+                safe_message:
+                    "OpenAI Responses stream error (service_unavailable_error): try again".into(),
+            },
+        )]);
+    }
+    provider.push_response(CompletionResponse {
+        content: vec![ContentBlock::ToolCall {
+            id: "call_read_1".into(),
+            name: "read".into(),
+            arguments: serde_json::json!({ "path": "src/lib.rs" }),
+        }],
+        stop_reason: StopReason::ToolUse,
+        usage: TokenUsage {
+            input_tokens: 100,
+            output_tokens: 12,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+        },
+        reported_cost: Some(micro(1_000)),
+        answering_provider: Some("openai".into()),
+        model_id: "gpt-6.2-sol".into(),
+    });
+    provider.push_events(vec![StreamEvent::Error(
+        allen_model::provider::ProviderError {
+            kind: ProviderErrorKind::TransientUpstream,
+            http_status: Some(529),
+            retry_after: Some(Duration::from_millis(1)),
+            safe_message: "overloaded".into(),
+        },
+    )]);
+    provider.push_response(CompletionResponse {
+        content: vec![ContentBlock::text("Verified after transient retries.")],
+        stop_reason: StopReason::Stop,
+        usage: TokenUsage {
+            input_tokens: 20,
+            output_tokens: 10,
+            cache_read_tokens: 100,
+            cache_write_tokens: 0,
+        },
+        reported_cost: Some(micro(400)),
+        answering_provider: Some("openai".into()),
+        model_id: "gpt-6.2-sol".into(),
+    });
+
+    let runtime = SessionRuntime::builder(
+        Arc::clone(&store),
+        Arc::clone(&provider) as Arc<dyn ModelProvider>,
+        auditor_gate(),
+        Arc::new(StaticToolRegistry::try_new(mock_readonly_tools(ws)).unwrap()),
+    )
+    .build();
+    let opts = RuntimeOptions::new("gpt-6.2-sol", WireProtocol::OpenAiResponses)
+        .with_max_provider_retries(4)
+        .with_retry_base_backoff(pdur_ms(1));
+
+    let (_tx, cancel) = watch::channel(false);
+    let outcome = runtime
+        .run_once(
+            lease,
+            PromptPrefix::stable_only("Inspect src/lib.rs."),
+            vec![ContentBlock::text("check lib")],
+            opts,
+            cancel,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(outcome.stop_reason, TurnStopReason::Completed);
+    assert_eq!(outcome.turns, 2);
+
+    // Three total retries across the two turns -> five provider requests total; retry attempts on
+    // turn 1 share identical wire bytes.
+    let reqs = provider.recorded_requests();
+    assert_eq!(reqs.len(), 5);
+    assert_eq!(
+        serde_json::to_vec(&reqs[0].messages).unwrap(),
+        serde_json::to_vec(&reqs[1].messages).unwrap()
+    );
+    assert_eq!(
+        serde_json::to_vec(&reqs[1].messages).unwrap(),
+        serde_json::to_vec(&reqs[2].messages).unwrap()
+    );
+    assert_eq!(
+        serde_json::to_vec(&reqs[3].messages).unwrap(),
+        serde_json::to_vec(&reqs[4].messages).unwrap()
+    );
+
+    let branch = store
+        .load_branch(&tenant, &session, None)
+        .await
+        .unwrap()
+        .entries;
+    let doc = export_entries_to_atif_json(
+        &branch,
+        &AtifExportOptions {
+            session_id: session.as_str(),
+            agent_name: "allen",
+            agent_version: "1.2.0",
+            model_name: Some("gpt-6.2-sol"),
+            tool_definitions: None,
+            status: "completed",
+        },
+    );
+    assert_eq!(doc["final_metrics"]["extra"]["tool_call_count"], 1);
+    assert_eq!(doc["final_metrics"]["extra"]["provider_retry_count"], 3);
+    assert_eq!(
+        doc["final_metrics"]["extra"]["provider_retries"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+}
+
+#[tokio::test]
+async fn policy_block_malformed_response_stops_immediately_with_zero_retries() {
+    use crate::atif::{AtifExportOptions, export_entries_to_atif_json};
+
+    let store = Arc::new(InMemoryStore::new());
+    let tenant = tid("org:noretry");
+    let session = sid("sess:noretry-1");
+    store.create_session(&tenant, &session, None).await.unwrap();
+    let lease = store
+        .acquire_session_lease(&tenant, &session, &oid("worker"), Duration::from_secs(60))
+        .await
+        .unwrap();
+
+    let provider = Arc::new(ScriptedProvider::new());
+    provider.push_events(vec![StreamEvent::Error(
+        allen_model::provider::ProviderError {
+            kind: ProviderErrorKind::MalformedResponse,
+            http_status: Some(400),
+            retry_after: None,
+            safe_message: "invalid_request_error: blocked due to policy".into(),
+        },
+    )]);
+    provider.push_response(CompletionResponse {
+        content: vec![ContentBlock::text("must not retry policy refusal")],
+        stop_reason: StopReason::Stop,
+        usage: TokenUsage::default(),
+        reported_cost: None,
+        answering_provider: Some("openai".into()),
+        model_id: "gpt-6.2-sol".into(),
+    });
+
+    let runtime = SessionRuntime::builder(
+        Arc::clone(&store),
+        Arc::clone(&provider) as Arc<dyn ModelProvider>,
+        auditor_gate(),
+        Arc::new(StaticToolRegistry::try_new(vec![]).unwrap()),
+    )
+    .build();
+    let opts = RuntimeOptions::new("gpt-6.2-sol", WireProtocol::OpenAiResponses)
+        .with_max_provider_retries(4)
+        .with_retry_base_backoff(pdur_ms(1));
+
+    let (_tx, cancel) = watch::channel(false);
+    let outcome = runtime
+        .run_once(
+            lease,
+            PromptPrefix::stable_only("Check policy stop."),
+            vec![ContentBlock::text("go")],
+            opts,
+            cancel,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(outcome.stop_reason, TurnStopReason::ProviderFatalError);
+    assert_eq!(provider.recorded_requests().len(), 1);
+
+    let branch = store
+        .load_branch(&tenant, &session, None)
+        .await
+        .unwrap()
+        .entries;
+    let doc = export_entries_to_atif_json(
+        &branch,
+        &AtifExportOptions {
+            session_id: session.as_str(),
+            agent_name: "allen",
+            agent_version: "1.2.0",
+            model_name: Some("gpt-6.2-sol"),
+            tool_definitions: None,
+            status: "completed",
+        },
+    );
+    assert_eq!(doc["final_metrics"]["extra"]["status"], "error");
+    assert_eq!(doc["final_metrics"]["extra"]["provider_retry_count"], 0);
+    assert!(
+        doc["final_metrics"]["extra"]
+            .get("provider_retries")
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn prefix_wire_bytes_remain_immutable_across_turns_prior_to_compaction() {
+    struct PrefixPreservingHook;
+    impl RuntimeHook for PrefixPreservingHook {
+        fn on_before_model_call(&self, _ctx: &mut ModelCallContext<'_>) {}
+    }
+
+    let store = Arc::new(InMemoryStore::new());
+    let tenant = tid("org:prefix");
+    let session = sid("sess:prefix-10");
+    store.create_session(&tenant, &session, None).await.unwrap();
+    let lease = store
+        .acquire_session_lease(&tenant, &session, &oid("worker"), Duration::from_secs(60))
+        .await
+        .unwrap();
+
+    let ws = Arc::new(InMemoryMockWorkspace::new());
+    ws.try_insert("src/lib.rs", "pub fn demo() {}\n").unwrap();
+
+    let provider = Arc::new(ScriptedProvider::new());
+    for i in 1..=9u32 {
+        provider.push_response(CompletionResponse {
+            content: vec![ContentBlock::ToolCall {
+                id: format!("call_{i}"),
+                name: "read".into(),
+                arguments: serde_json::json!({ "path": "src/lib.rs" }),
+            }],
+            stop_reason: StopReason::ToolUse,
+            usage: TokenUsage {
+                input_tokens: 50,
+                output_tokens: 10,
+                cache_read_tokens: 100 * u64::from(i),
+                cache_write_tokens: 0,
+            },
+            reported_cost: Some(micro(100)),
+            answering_provider: Some("anthropic".into()),
+            model_id: "claude-sonnet-4-5".into(),
+        });
+    }
+    provider.push_response(CompletionResponse {
+        content: vec![ContentBlock::text(
+            "All 9 reads inspected with immutable prefix.",
+        )],
+        stop_reason: StopReason::Stop,
+        usage: TokenUsage {
+            input_tokens: 10,
+            output_tokens: 10,
+            cache_read_tokens: 1_000,
+            cache_write_tokens: 0,
+        },
+        reported_cost: Some(micro(100)),
+        answering_provider: Some("anthropic".into()),
+        model_id: "claude-sonnet-4-5".into(),
+    });
+
+    let runtime = SessionRuntime::builder(
+        Arc::clone(&store),
+        Arc::clone(&provider) as Arc<dyn ModelProvider>,
+        auditor_gate(),
+        Arc::new(StaticToolRegistry::try_new(mock_readonly_tools(ws)).unwrap()),
+    )
+    .build();
+    let opts = RuntimeOptions::new("claude-sonnet-4-5", WireProtocol::AnthropicMessages)
+        .with_max_turns(std::num::NonZeroU32::new(16).unwrap())
+        .with_runtime_hook(Arc::new(PrefixPreservingHook));
+
+    let (_tx, cancel) = watch::channel(false);
+    let outcome = runtime
+        .run_once(
+            lease,
+            PromptPrefix {
+                stable: "Stable system prefix.".to_owned(),
+                dynamic: Some("Session skill context.".to_owned()),
+            },
+            vec![ContentBlock::text("Run 10-turn inspection.")],
+            opts,
+            cancel,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(outcome.stop_reason, TurnStopReason::Completed);
+    assert_eq!(outcome.turns, 10);
+
+    let reqs = provider.recorded_requests();
+    assert_eq!(reqs.len(), 10);
+    let baseline_tools = serde_json::to_vec(&reqs[0].tools).unwrap();
+    for turn in 1..reqs.len() {
+        let prev_len = reqs[turn - 1].messages.len();
+        assert!(
+            reqs[turn].messages.len() > prev_len,
+            "turn {turn} must strictly append messages"
+        );
+        let prev_bytes = serde_json::to_vec(&reqs[turn - 1].messages).unwrap();
+        let cur_prefix_bytes = serde_json::to_vec(&reqs[turn].messages[..prev_len]).unwrap();
+        assert_eq!(
+            cur_prefix_bytes, prev_bytes,
+            "turn {turn} mutated earlier prefix bytes before compaction"
+        );
+        assert_eq!(
+            serde_json::to_vec(&reqs[turn].tools).unwrap(),
+            baseline_tools,
+            "turn {turn} altered tool declarations"
+        );
+    }
+}
