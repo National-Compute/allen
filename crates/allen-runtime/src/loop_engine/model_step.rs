@@ -497,29 +497,84 @@ impl<S: AgentStore + 'static> SessionRuntime<S> {
                     break;
                 };
 
+                let remaining_wall = options
+                    .limits
+                    .max_wall_clock
+                    .map(|max_wall| max_wall.saturating_sub(started_at.elapsed()));
+                let wall_allows_retry = remaining_wall.is_none_or(|r| !r.is_zero());
                 if matches!(
                     err.kind,
                     ProviderErrorKind::TransientRateLimit | ProviderErrorKind::TransientUpstream
                 ) && attempt < options.max_provider_retries
+                    && wall_allows_retry
                 {
                     let shift = u32::from(attempt.min(4));
-                    let mut delay = err
-                        .retry_after
-                        .unwrap_or_else(|| {
-                            options
+                    let jitter_permille = {
+                        use std::hash::{Hash as _, Hasher as _};
+                        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                        lease.session_id().as_str().hash(&mut hasher);
+                        turns_completed.hash(&mut hasher);
+                        attempt.hash(&mut hasher);
+                        now_ms().hash(&mut hasher);
+                        hasher.finish()
+                    };
+                    let raw_delay = match err.retry_after {
+                        Some(server_wait) => {
+                            // Never undercut an explicit server Retry-After; add 0..=25% positive jitter.
+                            let bonus_bps = (jitter_permille % 251) as u32;
+                            server_wait
+                                .saturating_add(server_wait.saturating_mul(bonus_bps) / 1_000)
+                        }
+                        None => {
+                            let exp = options
                                 .retry_base_backoff
                                 .get()
-                                .saturating_mul(1u32 << shift)
-                        })
-                        .min(std::time::Duration::from_secs(30));
-                    if let Some(max_wall) = options.limits.max_wall_clock {
-                        let remaining = max_wall.saturating_sub(started_at.elapsed());
-                        if remaining.is_zero() {
-                            break;
+                                .saturating_mul(1u32 << shift);
+                            // Symmetric bounded jitter [0.75x, 1.25x].
+                            let factor_permille = 750u32 + ((jitter_permille % 501) as u32);
+                            let jittered = exp.saturating_mul(factor_permille) / 1_000;
+                            if jittered.is_zero() && !exp.is_zero() {
+                                std::time::Duration::from_millis(1)
+                            } else {
+                                jittered
+                            }
                         }
+                    };
+                    let mut delay = raw_delay.min(std::time::Duration::from_secs(30));
+                    if let Some(remaining) = remaining_wall {
                         delay = delay.min(remaining);
                     }
                     attempt += 1;
+                    let delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
+                    let safe_retry_msg: String =
+                        err.safe_message.trim().chars().take(240).collect();
+                    let retry_entry = SessionEntry {
+                        tenant_id: lease.tenant_id().clone(),
+                        session_id: lease.session_id().clone(),
+                        entry_id: try_next_entry_id()?,
+                        parent_entry_id: state.last_entry_id(),
+                        run_id: Some(lease.run_id().clone()),
+                        created_at_ms: now_ms(),
+                        payload: SessionEntryPayload::Custom {
+                            custom_type: "allen:provider_retry:v1".to_owned(),
+                            payload: serde_json::json!({
+                                "attempt": attempt,
+                                "max_retries": options.max_provider_retries,
+                                "kind": format!("{:?}", err.kind),
+                                "http_status": err.http_status,
+                                "delay_ms": delay_ms,
+                                "model_id": state.model_id,
+                                "message": safe_retry_msg,
+                            }),
+                        },
+                    };
+                    let mut retry_step = StepCommit::empty(state.revision);
+                    retry_step.entries.push(retry_entry.clone());
+                    let committed_retry = self.store.commit_step(lease, retry_step).await?;
+                    state.revision = committed_retry.new_revision;
+                    state.epochs = committed_retry.epochs;
+                    state.branch.push(retry_entry);
+
                     self.events.emit(RuntimeEvent::StreamReset);
                     let sleep = tokio::time::sleep(delay);
                     tokio::pin!(sleep);
