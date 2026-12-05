@@ -33,6 +33,7 @@ tracing.workspace = true
 rustix.workspace = true
 
 [dev-dependencies]
+clap.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["net"] }
 

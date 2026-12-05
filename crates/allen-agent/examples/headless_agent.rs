@@ -12,108 +12,65 @@ use allen_agent::prelude::*;
 use allen_model::provider::{CompletionResponse, ScriptedProvider, StopReason as ModelStopReason};
 use allen_types::money::TokenUsage;
 use allen_types::session::ContentBlock;
+use clap::Parser;
 use serde_json::json;
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
+#[derive(Debug, Parser)]
+#[command(
+    name = "headless_agent",
+    version,
+    about = "Minimal Layer 4 allen-agent CLI and interactive REPL"
+)]
 struct CliArgs {
+    /// Workspace root (defaults to current directory).
+    #[arg(long, value_name = "PATH")]
     dir: Option<PathBuf>,
+
+    /// Model spec (<provider/model>, defaults to ALLEN_MODEL / provider API key env vars).
+    #[arg(long, value_name = "PROVIDER/MODEL")]
     model: Option<String>,
+
+    /// Maximum assistant turns per prompt (defaults to 32).
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
     max_turns: Option<u32>,
+
+    /// Hard spend limit in USD.
+    #[arg(long, value_name = "USD")]
     max_usd: Option<f64>,
+
+    /// Register only `read` instead of `read`, `write`, `edit`, and `bash`.
+    #[arg(long)]
     read_only: bool,
+
+    /// Print the assembled Pi system prompt and exit.
+    #[arg(long)]
     show_prompt: bool,
+
+    /// Emit live AgentEvent JSONL lines on stdout.
+    #[arg(long)]
     json: bool,
+
+    /// Run an offline scripted turn exercising read, write, edit, and bash.
+    #[arg(long)]
     demo: bool,
-    help: bool,
-    prompt: Option<String>,
+
+    /// Optional prompt to execute single-shot (omit to start a multi-turn stdin REPL).
+    #[arg(value_name = "PROMPT")]
+    prompt: Vec<String>,
 }
 
-fn parse_args() -> Result<CliArgs, String> {
-    let mut out = CliArgs {
-        dir: None,
-        model: None,
-        max_turns: None,
-        max_usd: None,
-        read_only: false,
-        show_prompt: false,
-        json: false,
-        demo: false,
-        help: false,
-        prompt: None,
-    };
-
-    let mut args = std::env::args().skip(1);
-    let mut positional: Vec<String> = Vec::new();
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "-h" | "--help" => out.help = true,
-            "--dir" => {
-                let val = args
-                    .next()
-                    .ok_or_else(|| "--dir requires a path argument".to_owned())?;
-                out.dir = Some(PathBuf::from(val));
-            }
-            "--model" => {
-                let val = args
-                    .next()
-                    .ok_or_else(|| "--model requires a <provider/model> argument".to_owned())?;
-                out.model = Some(val);
-            }
-            "--max-turns" => {
-                let val = args
-                    .next()
-                    .ok_or_else(|| "--max-turns requires an integer argument".to_owned())?;
-                let parsed: u32 = val
-                    .parse()
-                    .map_err(|_| format!("invalid --max-turns value `{val}`"))?;
-                out.max_turns = Some(parsed);
-            }
-            "--max-usd" => {
-                let val = args
-                    .next()
-                    .ok_or_else(|| "--max-usd requires a numeric USD budget".to_owned())?;
-                let parsed: f64 = val
-                    .parse()
-                    .map_err(|_| format!("invalid --max-usd value `{val}`"))?;
-                out.max_usd = Some(parsed);
-            }
-            "--read-only" => out.read_only = true,
-            "--show-prompt" => out.show_prompt = true,
-            "--json" => out.json = true,
-            "--demo" => out.demo = true,
-            flag if flag.starts_with('-') => {
-                return Err(format!("unknown option `{flag}` (pass --help for usage)"));
-            }
-            pos => positional.push(pos.to_owned()),
+impl CliArgs {
+    fn prompt_text(&self) -> Option<String> {
+        if self.prompt.is_empty() {
+            None
+        } else {
+            Some(self.prompt.join(" "))
         }
     }
-
-    if !positional.is_empty() {
-        out.prompt = Some(positional.join(" "));
-    }
-    Ok(out)
-}
-
-fn print_usage() {
-    println!(
-        "headless_agent - minimal Layer 4 allen-agent example\n\n\
-         USAGE:\n\
-           headless_agent [OPTIONS] [PROMPT...]\n\n\
-         OPTIONS:\n\
-           --dir <PATH>              Workspace root (defaults to current directory)\n\
-           --model <PROVIDER/MODEL>  Model spec (defaults to ALLEN_MODEL / env keys)\n\
-           --max-turns <N>           Maximum assistant turns per prompt (default 32)\n\
-           --max-usd <USD>           Hard spend limit in USD\n\
-           --read-only               Register only `read` instead of `read/write/edit/bash`\n\
-           --show-prompt             Print the assembled Pi system prompt and exit\n\
-           --json                    Emit live AgentEvent JSONL lines on stdout\n\
-           --demo                    Run an offline scripted turn exercising read/write/edit/bash\n\
-           -h, --help                Print this help text\n\n\
-         Without PROMPT (and without --show-prompt or --demo), starts a multi-turn stdin REPL."
-    );
 }
 
 fn print_json_event(ev: &AgentEvent) {
@@ -292,11 +249,7 @@ async fn resolve_output_loop(
 }
 
 async fn run_cli() -> Result<(), String> {
-    let cli = parse_args()?;
-    if cli.help {
-        print_usage();
-        return Ok(());
-    }
+    let cli = CliArgs::parse();
 
     if cli.show_prompt {
         let dir = cli.dir.clone().unwrap_or_else(|| PathBuf::from("."));
@@ -370,7 +323,7 @@ async fn run_cli() -> Result<(), String> {
 
     let mut session = agent.start().await.map_err(|e| e.to_string())?;
 
-    if let Some(prompt) = cli.prompt {
+    if let Some(prompt) = cli.prompt_text() {
         let initial = session.send(prompt).await.map_err(|e| e.to_string())?;
         let final_out = resolve_output_loop(&mut session, initial, cli.json)
             .await

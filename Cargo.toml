@@ -37,6 +37,7 @@ missing_fields_in_debug = "warn"
 [workspace.dependencies]
 base64 = "0.22"
 bytes = "1"
+clap = { version = "4", features = ["derive"] }
 futures-util = "0.3"
 getrandom = "0.4"
 http = "1"
