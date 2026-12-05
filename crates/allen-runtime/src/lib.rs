@@ -83,6 +83,7 @@
 //!   [`RuntimeOptions::telemetry_project_id`], [`RuntimeOptions::telemetry_user_id`],
 //!   [`RuntimeOptions::telemetry_role`], and [`RuntimeOptions::telemetry_source_kind`].
 //! - `schemars`: Enables `tools::json_schema_for` using `schemars::JsonSchema`.
+//! - `tracy`: Enables `tracing-tracy` support in [`profiling`] and `allen-http/tracy`.
 //!
 //! # Quick Start
 //!
@@ -186,6 +187,7 @@
 //! | [`compaction`] | Non-destructive branch compaction and provider message-boundary projection. |
 //! | [`atif`] | Harbor ATIF-v1.8 JSON trajectory export ([`atif::export_entries_to_atif_json`], [`atif::AtifExportOptions`]) and secret scrubbing ([`atif::redact_secret_tokens`], [`atif::redact_json_secrets`]). |
 //! | [`prelude`] | Single-glob re-exports of the primary runtime types, hooks, and ATIF exporter. |
+//! | [`profiling`] | Process-wide `tracing-subscriber` + opt-in `tracy` initialization and frame marks. |
 //! | [`web_tools`] | SSRF-hardened [`web_tools::WebFetchTool`], [`web_tools::WebSearchTool`], and [`web_tools::html_to_readable_text`]. |
 //!
 //! All core runtime types are also re-exported at the crate root (`allen_runtime::*`).
@@ -220,6 +222,7 @@ pub mod hooks;
 pub mod loop_engine;
 pub mod options;
 pub mod prelude;
+pub mod profiling;
 pub mod tools;
 pub mod turn_fsm;
 pub mod web_tools;

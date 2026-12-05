@@ -298,6 +298,7 @@ impl HttpResponseStream {
     ///
     /// Returns [`HttpBodyError::TooLarge`] if the declared or decoded body exceeds
     /// `max_response_bytes`, or [`HttpBodyError`] on timeout, framing error, or I/O error.
+    #[tracing::instrument(name = "allen_http.read_all", skip_all, fields(status = self.status, http_version = ?self.timings.http_version))]
     pub async fn read_all(mut self) -> Result<Vec<u8>, HttpBodyError> {
         if let Some(cl) = self.content_length
             && cl > self.max_response_bytes as u64
@@ -906,6 +907,11 @@ pub async fn open_http_stream_classified_with_proxy(
 /// Returns [`HttpStreamError::PreSend`] if request setup, connect, proxy `CONNECT`, or TLS
 /// handshake fails; returns [`HttpStreamError::PostSend`] if request write or response head
 /// parsing fails.
+#[tracing::instrument(
+    name = "allen_http.open_stream",
+    skip_all,
+    fields(method, host = %url.host(), port = url.port(), tls = url.is_tls(), mode = ?mode, proxied = proxy.is_some())
+)]
 pub async fn open_http_stream_with_mode(
     url: &HttpUrl,
     method: &str,
@@ -963,6 +969,11 @@ pub async fn open_http_stream_with_timeouts(
 /// # Errors
 ///
 /// Returns [`HttpStreamError`] on connection, TLS, timeout, framing, or size-limit errors.
+#[tracing::instrument(
+    name = "allen_http.send_request",
+    skip_all,
+    fields(method, host = %url.host(), port = url.port())
+)]
 pub async fn send_http_request(
     url: &HttpUrl,
     method: &str,

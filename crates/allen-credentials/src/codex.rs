@@ -476,6 +476,11 @@ pub fn persist_profile_codex_oauth_file(
 /// Returns [`ProviderError`] with [`ProviderErrorKind::FatalAuthOrCredit`] if no refresh token
 /// is present or upstream rejects the refresh, or [`ProviderErrorKind::TransientUpstream`] /
 /// [`ProviderErrorKind::MalformedResponse`] on transport or JSON decode errors.
+#[tracing::instrument(
+    name = "allen_credentials.refresh_codex_oauth",
+    skip_all,
+    fields(host = %token_url.host())
+)]
 pub async fn refresh_codex_token(
     token_url: &HttpUrl,
     current: &CodexAuthRecord,

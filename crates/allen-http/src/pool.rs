@@ -531,6 +531,7 @@ fn build_h2_response_stream(
     HttpResponseStream::from_hyper(resp, None, timeouts, timings)
 }
 
+#[tracing::instrument(name = "allen_http.send_reused_h2", skip_all, fields(host = %key.host))]
 async fn send_on_reused_h2(
     key: &PoolKey,
     mut entry: PooledH2,
@@ -585,6 +586,7 @@ async fn send_on_reused_h2(
     }
 }
 
+#[tracing::instrument(name = "allen_http.send_reused_h1", skip_all, fields(host = %key.host, method))]
 async fn send_on_reused_h1(
     key: &PoolKey,
     mut entry: PooledH1,
@@ -653,6 +655,7 @@ async fn send_on_reused_h1(
     }
 }
 
+#[tracing::instrument(name = "allen_http.pool_checkout", skip_all, fields(host = req.host, h2 = key.http2_enabled))]
 async fn try_checkout_and_send(
     key: &PoolKey,
     req: &TransportRequest<'_>,
@@ -687,6 +690,7 @@ async fn try_checkout_and_send(
     Ok(None)
 }
 
+#[tracing::instrument(name = "allen_http.send_fresh_h1", skip_all, fields(method = ctx.method, keep_alive = ctx.keep_alive))]
 async fn send_fresh_h1<I>(
     io: I,
     ctx: FreshSendContext<'_>,
@@ -749,6 +753,7 @@ where
     ))
 }
 
+#[tracing::instrument(name = "allen_http.send_fresh_h2", skip_all, fields(method = ctx.method))]
 async fn send_fresh_h2<I>(
     io: I,
     ctx: FreshSendContext<'_>,
@@ -825,6 +830,7 @@ where
     Ok(build_h2_response_stream(resp, ctx.timeouts, timings))
 }
 
+#[tracing::instrument(name = "allen_http.tcp_connect", skip_all, fields(addr_count = addrs.len()))]
 async fn connect_tcp_addrs(
     addrs: &[SocketAddr],
     connect_timeout: Duration,
@@ -851,6 +857,11 @@ async fn connect_tcp_addrs(
     }
 }
 
+#[tracing::instrument(
+    name = "allen_http.dial_and_send",
+    skip_all,
+    fields(host = req.host, port = req.port, tls = req.scheme_is_tls, http2 = enable_http2, proxied = req.proxy.is_some())
+)]
 async fn dial_and_send(
     req: &TransportRequest<'_>,
     spec: &HttpRequestSpec<'_>,
@@ -910,10 +921,17 @@ async fn dial_and_send(
         let server_name = rustls_pki_types::ServerName::try_from(req.host.to_owned())
             .map_err(|_| TransportError::InvalidTlsServerName)?;
         let tls_start = Instant::now();
-        let tls = tokio::time::timeout(connect_timeout, connector.connect(server_name, tcp))
-            .await
-            .map_err(|_| TransportError::TlsHandshakeTimeout)?
-            .map_err(TransportError::TlsHandshakeFailed)?;
+        let tls = tracing::Instrument::instrument(
+            tokio::time::timeout(connect_timeout, connector.connect(server_name, tcp)),
+            tracing::info_span!(
+                "allen_http.tls_handshake",
+                host = req.host,
+                http2 = enable_http2
+            ),
+        )
+        .await
+        .map_err(|_| TransportError::TlsHandshakeTimeout)?
+        .map_err(TransportError::TlsHandshakeFailed)?;
         let tls_dur = tls_start.elapsed();
         let (tls_meta, negotiated_h2) = extract_tls_meta(&tls);
         let partial_timings = RequestTimings {
@@ -991,6 +1009,11 @@ async fn dial_and_send(
     }
 }
 
+#[tracing::instrument(
+    name = "allen_http.execute",
+    skip_all,
+    fields(method = req.method, host = req.host, port = req.port, mode = ?req.mode, tls = req.scheme_is_tls)
+)]
 pub(crate) async fn execute_http_request(
     req: TransportRequest<'_>,
 ) -> Result<HttpResponseStream, TransportError> {

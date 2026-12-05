@@ -331,6 +331,11 @@ impl SqliteAgentStore {
     /// assert!(format!("{store:?}").contains("SqliteAgentStore"));
     /// # });
     /// ```
+    #[tracing::instrument(
+        name = "allen_sqlite.connect_and_migrate",
+        skip_all,
+        fields(journal_mode = ?config.journal_mode)
+    )]
     pub async fn connect_and_migrate(config: SqliteStoreConfig) -> Result<Self, StoreError> {
         if let Some(parent) = config.path.parent()
             && !parent.as_os_str().is_empty()
@@ -533,6 +538,11 @@ async fn transition_claimed_effects_tx(
     Ok(unknown)
 }
 
+#[tracing::instrument(
+    name = "allen_sqlite.run_migrations",
+    skip_all,
+    fields(migration_count = SQLITE_MIGRATIONS.len())
+)]
 async fn run_migrations(conn: &mut SqliteConnection) -> Result<(), StoreError> {
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -787,6 +797,11 @@ impl SqliteActor {
         }
     }
 
+    #[tracing::instrument(
+        name = "allen_sqlite.create_session",
+        skip_all,
+        fields(tenant = tenant_id.as_str(), session = session_id.as_str())
+    )]
     async fn create_session(
         &mut self,
         tenant_id: &TenantId,
@@ -829,6 +844,11 @@ impl SqliteActor {
         .await
     }
 
+    #[tracing::instrument(
+        name = "allen_sqlite.enqueue_run",
+        skip_all,
+        fields(tenant = tenant_id.as_str(), session = session_id.as_str(), run = run_id.as_str())
+    )]
     async fn enqueue_run(
         &mut self,
         tenant_id: &TenantId,
@@ -882,6 +902,11 @@ impl SqliteActor {
         .await
     }
 
+    #[tracing::instrument(
+        name = "allen_sqlite.acquire_lease",
+        skip_all,
+        fields(tenant = tenant_id.as_str(), session = session_id.as_str())
+    )]
     async fn acquire_session_lease(
         &mut self,
         tenant_id: &TenantId,
@@ -1121,6 +1146,11 @@ impl SqliteActor {
         .await
     }
 
+    #[tracing::instrument(
+        name = "allen_sqlite.renew_lease",
+        skip_all,
+        fields(run = lease.run_id().as_str())
+    )]
     async fn renew_lease(
         &mut self,
         lease: &LeaseToken,
@@ -1432,6 +1462,11 @@ impl SqliteActor {
         }))
     }
 
+    #[tracing::instrument(
+        name = "allen_sqlite.commit_step",
+        skip_all,
+        fields(session = lease.session_id().as_str(), run = lease.run_id().as_str())
+    )]
     async fn commit_step(
         &mut self,
         lease: &LeaseToken,
@@ -1811,6 +1846,11 @@ impl SqliteActor {
             .collect()
     }
 
+    #[tracing::instrument(
+        name = "allen_sqlite.load_branch",
+        skip_all,
+        fields(tenant = tenant_id.as_str(), session = session_id.as_str())
+    )]
     async fn load_branch(
         &mut self,
         tenant_id: &TenantId,
@@ -1909,6 +1949,11 @@ impl SqliteActor {
         })
     }
 
+    #[tracing::instrument(
+        name = "allen_sqlite.sum_spend_since",
+        skip_all,
+        fields(tenant = tenant_id.as_str())
+    )]
     async fn sum_spend_since(
         &mut self,
         tenant_id: &TenantId,
@@ -1945,6 +1990,11 @@ impl SqliteActor {
         Ok(MicroUsd::from_micros_clamped(micros))
     }
 
+    #[tracing::instrument(
+        name = "allen_sqlite.sum_run_spend",
+        skip_all,
+        fields(tenant = tenant_id.as_str(), run = run_id.as_str())
+    )]
     async fn sum_run_spend(
         &mut self,
         tenant_id: &TenantId,

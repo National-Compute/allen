@@ -231,6 +231,7 @@ impl AuthFileStore {
     /// - [`ProfileStoreError::Io`] on filesystem read failures.
     /// - [`ProfileStoreError::InvalidJson`] or [`ProfileStoreError::NonObjectJson`] when
     ///   an existing file is corrupt.
+    #[tracing::instrument(name = "allen_credentials.auth_file_read", skip_all, fields(provider))]
     pub fn read(&self, provider: &str) -> Result<Option<Value>, ProfileStoreError> {
         let key =
             ProviderKey::try_new(provider).map_err(|_| ProfileStoreError::InvalidProviderKey)?;
@@ -305,6 +306,11 @@ impl AuthFileStore {
     ///   existing primary file is corrupt.
     /// - [`ProfileStoreError::CreateDir`], [`ProfileStoreError::EncodeJson`], or
     ///   [`ProfileStoreError::Io`] if persisting the updated file fails.
+    #[tracing::instrument(
+        name = "allen_credentials.auth_file_write",
+        skip_all,
+        fields(provider = provider.as_str())
+    )]
     pub fn write_api_key(
         &self,
         provider: &ProviderKey,
@@ -343,6 +349,11 @@ impl AuthFileStore {
     /// [`ProfileStoreError::NonObjectJson`], [`ProfileStoreError::EncodeJson`],
     /// [`ProfileStoreError::CreateDir`], or [`ProfileStoreError::Io`] on validation, parse,
     /// or write failures.
+    #[tracing::instrument(
+        name = "allen_credentials.auth_file_remove",
+        skip_all,
+        fields(provider)
+    )]
     pub fn remove(&self, provider: &str) -> Result<bool, ProfileStoreError> {
         let key =
             ProviderKey::try_new(provider).map_err(|_| ProfileStoreError::InvalidProviderKey)?;
@@ -527,6 +538,11 @@ impl ProfileModelCatalog {
     /// Returns [`ProfileStoreError::CreateDir`], [`ProfileStoreError::EncodeJson`], or
     /// [`ProfileStoreError::Io`] if creating `agent_dir`, serializing JSON, or atomically
     /// writing either catalog file fails.
+    #[tracing::instrument(
+        name = "allen_credentials.prune_and_merge_models",
+        skip_all,
+        fields(provider = provider.as_str(), incoming_count = records.len())
+    )]
     pub fn prune_and_merge_provider(
         agent_dir: &Path,
         provider: NativeProviderId,

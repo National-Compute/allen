@@ -1140,245 +1140,253 @@ impl ProcessManager for LocalProcessManager {
     ) -> BoxFuture<'a, Result<StartJobOutcome, ProcessManagerError>> {
         let workspace = Arc::clone(&self.workspace);
         let shared = Arc::clone(&self.shared);
-        Box::pin(async move {
-            {
-                let st = shared.state.lock().map_err(|_| {
-                    ProcessManagerError::Io("process manager lock poisoned".to_owned())
-                })?;
-                let active = st.active_running_count();
-                if active >= shared.config.max_concurrent_jobs {
-                    return Err(ProcessManagerError::ConcurrencyLimitReached {
-                        limit: shared.config.max_concurrent_jobs,
-                    });
-                }
-            }
-
-            let cwd = workspace
-                .resolve_canonical_dir(&req.cwd_rel)
-                .map_err(ProcessManagerError::Workspace)?;
-            let mut cmd = tokio::process::Command::new("sh");
-            cmd.arg("-c")
-                .arg(&req.command)
-                .current_dir(&cwd)
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped())
-                .kill_on_drop(true)
-                .env_clear();
-
-            #[cfg(unix)]
-            {
-                cmd.process_group(0);
-            }
-
-            let mut merged_env = shared.config.allowlisted_env.clone();
-            for (k, v) in &req.allowlisted_env {
-                if let Some(existing) = merged_env.iter_mut().find(|(ek, _)| ek == k) {
-                    existing.1.clone_from(v);
-                } else {
-                    merged_env.push((k.clone(), v.clone()));
-                }
-            }
-            for fallback_var in ["PATH", "HOME", "TMPDIR"] {
-                if !merged_env.iter().any(|(k, _)| k == fallback_var)
-                    && let Some(val) = std::env::var_os(fallback_var)
+        let span = tracing::info_span!(
+            "allen_harness.process_start_job",
+            daemon = req.daemon,
+            wait_ms = req.wait.as_millis() as u64
+        );
+        Box::pin(tracing::Instrument::instrument(
+            async move {
                 {
-                    cmd.env(fallback_var, val);
+                    let st = shared.state.lock().map_err(|_| {
+                        ProcessManagerError::Io("process manager lock poisoned".to_owned())
+                    })?;
+                    let active = st.active_running_count();
+                    if active >= shared.config.max_concurrent_jobs {
+                        return Err(ProcessManagerError::ConcurrencyLimitReached {
+                            limit: shared.config.max_concurrent_jobs,
+                        });
+                    }
                 }
-            }
-            for (k, v) in &merged_env {
-                cmd.env(k, v);
-            }
 
-            let mut child = cmd
-                .spawn()
-                .map_err(|e| ProcessManagerError::Io(format!("failed to spawn shell: {e}")))?;
+                let cwd = workspace
+                    .resolve_canonical_dir(&req.cwd_rel)
+                    .map_err(ProcessManagerError::Workspace)?;
+                let mut cmd = tokio::process::Command::new("sh");
+                cmd.arg("-c")
+                    .arg(&req.command)
+                    .current_dir(&cwd)
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .kill_on_drop(true)
+                    .env_clear();
 
-            let started_at = Instant::now();
-            let tokio_started = tokio::time::Instant::now();
-            let cap = if req.max_output_bytes == 0 {
-                shared.config.max_output_bytes
-            } else {
-                req.max_output_bytes
-            };
-            let streams = Arc::new(StdMutex::new(CapturedStreams::new(cap)));
-            let child_stdin = child.stdin.take();
-            let stdout_task = child
-                .stdout
-                .take()
-                .map(|pipe| spawn_capture_reader(pipe, Arc::clone(&streams), false));
-            let stderr_task = child
-                .stderr
-                .take()
-                .map(|pipe| spawn_capture_reader(pipe, Arc::clone(&streams), true));
+                #[cfg(unix)]
+                {
+                    cmd.process_group(0);
+                }
 
-            let hard_duration = if req.daemon { None } else { req.timeout };
-            let hard_deadline = hard_duration.map(|d| tokio_started + d);
+                let mut merged_env = shared.config.allowlisted_env.clone();
+                for (k, v) in &req.allowlisted_env {
+                    if let Some(existing) = merged_env.iter_mut().find(|(ek, _)| ek == k) {
+                        existing.1.clone_from(v);
+                    } else {
+                        merged_env.push((k.clone(), v.clone()));
+                    }
+                }
+                for fallback_var in ["PATH", "HOME", "TMPDIR"] {
+                    if !merged_env.iter().any(|(k, _)| k == fallback_var)
+                        && let Some(val) = std::env::var_os(fallback_var)
+                    {
+                        cmd.env(fallback_var, val);
+                    }
+                }
+                for (k, v) in &merged_env {
+                    cmd.env(k, v);
+                }
 
-            enum ForegroundDecision {
-                Finished(ExecExitStatus),
-                PromoteToBackground,
-            }
+                let mut child = cmd
+                    .spawn()
+                    .map_err(|e| ProcessManagerError::Io(format!("failed to spawn shell: {e}")))?;
 
-            let decision = if req.wait.is_zero() && hard_duration.is_none_or(|d| !d.is_zero()) {
-                if *cancel.borrow() {
-                    terminate_process_group(&mut child, shared.config.kill_grace).await;
-                    ForegroundDecision::Finished(ExecExitStatus::Cancelled)
+                let started_at = Instant::now();
+                let tokio_started = tokio::time::Instant::now();
+                let cap = if req.max_output_bytes == 0 {
+                    shared.config.max_output_bytes
                 } else {
-                    match child.try_wait() {
-                        Ok(Some(exit)) => ForegroundDecision::Finished(ExecExitStatus::Exited(
-                            exit.code().unwrap_or(-1),
-                        )),
-                        Ok(None) | Err(_) => ForegroundDecision::PromoteToBackground,
-                    }
-                }
-            } else {
-                let wait_deadline = match hard_deadline {
-                    Some(hd) => (tokio_started + req.wait).min(hd),
-                    None => tokio_started + req.wait,
+                    req.max_output_bytes
                 };
-                tokio::select! {
-                    res = child.wait() => {
-                        let exit = res.map_err(|e| ProcessManagerError::Io(format!("wait failed: {e}")))?;
-                        ForegroundDecision::Finished(ExecExitStatus::Exited(exit.code().unwrap_or(-1)))
-                    }
-                    _ = async {
-                        match hard_deadline {
-                            Some(hd) => tokio::time::sleep_until(hd).await,
-                            None => std::future::pending::<()>().await,
-                        }
-                    }, if hard_deadline.is_some_and(|hd| hd <= tokio_started + req.wait) => {
-                        terminate_process_group(&mut child, shared.config.kill_grace).await;
-                        ForegroundDecision::Finished(ExecExitStatus::TimedOut)
-                    }
-                    _ = tokio::time::sleep_until(wait_deadline) => {
-                        if let Some(hd) = hard_deadline
-                            && tokio::time::Instant::now() >= hd
-                        {
-                            terminate_process_group(&mut child, shared.config.kill_grace).await;
-                            ForegroundDecision::Finished(ExecExitStatus::TimedOut)
-                        } else {
-                            ForegroundDecision::PromoteToBackground
-                        }
-                    }
-                    _ = async {
-                        while !*cancel.borrow() {
-                            if cancel.changed().await.is_err() {
-                                std::future::pending::<()>().await;
-                            }
-                        }
-                    } => {
+                let streams = Arc::new(StdMutex::new(CapturedStreams::new(cap)));
+                let child_stdin = child.stdin.take();
+                let stdout_task = child
+                    .stdout
+                    .take()
+                    .map(|pipe| spawn_capture_reader(pipe, Arc::clone(&streams), false));
+                let stderr_task = child
+                    .stderr
+                    .take()
+                    .map(|pipe| spawn_capture_reader(pipe, Arc::clone(&streams), true));
+
+                let hard_duration = if req.daemon { None } else { req.timeout };
+                let hard_deadline = hard_duration.map(|d| tokio_started + d);
+
+                enum ForegroundDecision {
+                    Finished(ExecExitStatus),
+                    PromoteToBackground,
+                }
+
+                let decision = if req.wait.is_zero() && hard_duration.is_none_or(|d| !d.is_zero()) {
+                    if *cancel.borrow() {
                         terminate_process_group(&mut child, shared.config.kill_grace).await;
                         ForegroundDecision::Finished(ExecExitStatus::Cancelled)
-                    }
-                }
-            };
-
-            match decision {
-                ForegroundDecision::Finished(status) => {
-                    drop(child_stdin);
-                    finish_readers(stdout_task, stderr_task, Duration::from_millis(250)).await;
-                    let (stdout, stdout_trunc, stderr, stderr_trunc) = {
-                        let s = streams.lock().map_err(|_| {
-                            ProcessManagerError::Io("stream lock poisoned".to_owned())
-                        })?;
-                        let (out, ot) = s.stdout.render_string();
-                        let (err, et) = s.stderr.render_string();
-                        (out, ot, err, et)
-                    };
-                    self.reset_backoff();
-                    Ok(StartJobOutcome::Completed(CompletedJob {
-                        status,
-                        stdout,
-                        stderr,
-                        elapsed: started_at.elapsed(),
-                        truncated: stdout_trunc || stderr_trunc,
-                    }))
-                }
-                ForegroundDecision::PromoteToBackground => {
-                    let job_id = {
-                        let mut st = shared.state.lock().map_err(|_| {
-                            ProcessManagerError::Io("process lock poisoned".to_owned())
-                        })?;
-                        st.allocate_job_id()
-                    };
-                    let log_path = if let Some((path, file)) = self.ensure_log_path(&job_id) {
-                        if let Ok(mut s) = streams.lock() {
-                            s.attach_log_file(file);
-                        }
-                        Some(path)
                     } else {
-                        None
-                    };
-                    let (output_tail, truncated) = streams
-                        .lock()
-                        .map(|s| s.combined.render_tail(8 * 1024))
-                        .unwrap_or_default();
-
-                    let pid = child.id();
-                    let stdin = Arc::new(AsyncMutex::new(child_stdin));
-                    let (kill_tx, kill_rx) = oneshot::channel();
-                    let sup_shared = Arc::clone(&shared);
-                    let sup_job_id = job_id.clone();
-                    let sup_streams = Arc::clone(&streams);
-                    let sup_stdin = Arc::clone(&stdin);
-
-                    let supervisor_task =
-                        tokio::spawn(run_background_supervisor(BackgroundSupervisorArgs {
-                            shared: sup_shared,
-                            job_id: sup_job_id,
-                            child,
-                            streams: sup_streams,
-                            stdin: sup_stdin,
-                            stdout_task,
-                            stderr_task,
-                            hard_deadline,
-                            kill_rx,
-                        }));
-
-                    let timeout_secs = hard_duration.map(|d| d.as_secs().max(1));
-                    let elapsed = started_at.elapsed();
-                    {
-                        let mut st = shared.state.lock().map_err(|_| {
-                            ProcessManagerError::Io("process lock poisoned".to_owned())
-                        })?;
-                        st.backoff_idx = 0;
-                        st.jobs.insert(
-                            job_id.clone(),
-                            JobEntry {
-                                job_id: job_id.clone(),
-                                command: req.command.clone(),
-                                pid,
-                                daemon: req.daemon,
-                                timeout_secs,
-                                started_at,
-                                finished_at: None,
-                                state: JobState::Running,
-                                notified: false,
-                                log_path: log_path.clone(),
-                                streams,
-                                stdin,
-                                kill_tx: Some(kill_tx),
-                                supervisor_task: Some(supervisor_task),
-                            },
-                        );
+                        match child.try_wait() {
+                            Ok(Some(exit)) => ForegroundDecision::Finished(ExecExitStatus::Exited(
+                                exit.code().unwrap_or(-1),
+                            )),
+                            Ok(None) | Err(_) => ForegroundDecision::PromoteToBackground,
+                        }
                     }
-                    shared.bump_seq();
+                } else {
+                    let wait_deadline = match hard_deadline {
+                        Some(hd) => (tokio_started + req.wait).min(hd),
+                        None => tokio_started + req.wait,
+                    };
+                    tokio::select! {
+                        res = child.wait() => {
+                            let exit = res.map_err(|e| ProcessManagerError::Io(format!("wait failed: {e}")))?;
+                            ForegroundDecision::Finished(ExecExitStatus::Exited(exit.code().unwrap_or(-1)))
+                        }
+                        _ = async {
+                            match hard_deadline {
+                                Some(hd) => tokio::time::sleep_until(hd).await,
+                                None => std::future::pending::<()>().await,
+                            }
+                        }, if hard_deadline.is_some_and(|hd| hd <= tokio_started + req.wait) => {
+                            terminate_process_group(&mut child, shared.config.kill_grace).await;
+                            ForegroundDecision::Finished(ExecExitStatus::TimedOut)
+                        }
+                        _ = tokio::time::sleep_until(wait_deadline) => {
+                            if let Some(hd) = hard_deadline
+                                && tokio::time::Instant::now() >= hd
+                            {
+                                terminate_process_group(&mut child, shared.config.kill_grace).await;
+                                ForegroundDecision::Finished(ExecExitStatus::TimedOut)
+                            } else {
+                                ForegroundDecision::PromoteToBackground
+                            }
+                        }
+                        _ = async {
+                            while !*cancel.borrow() {
+                                if cancel.changed().await.is_err() {
+                                    std::future::pending::<()>().await;
+                                }
+                            }
+                        } => {
+                            terminate_process_group(&mut child, shared.config.kill_grace).await;
+                            ForegroundDecision::Finished(ExecExitStatus::Cancelled)
+                        }
+                    }
+                };
 
-                    Ok(StartJobOutcome::Backgrounded(BackgroundedJob {
-                        job_id,
-                        command: req.command,
-                        pid,
-                        elapsed,
-                        output_tail,
-                        log_path,
-                        timeout_secs,
-                        daemon: req.daemon,
-                        truncated,
-                    }))
+                match decision {
+                    ForegroundDecision::Finished(status) => {
+                        drop(child_stdin);
+                        finish_readers(stdout_task, stderr_task, Duration::from_millis(250)).await;
+                        let (stdout, stdout_trunc, stderr, stderr_trunc) = {
+                            let s = streams.lock().map_err(|_| {
+                                ProcessManagerError::Io("stream lock poisoned".to_owned())
+                            })?;
+                            let (out, ot) = s.stdout.render_string();
+                            let (err, et) = s.stderr.render_string();
+                            (out, ot, err, et)
+                        };
+                        self.reset_backoff();
+                        Ok(StartJobOutcome::Completed(CompletedJob {
+                            status,
+                            stdout,
+                            stderr,
+                            elapsed: started_at.elapsed(),
+                            truncated: stdout_trunc || stderr_trunc,
+                        }))
+                    }
+                    ForegroundDecision::PromoteToBackground => {
+                        let job_id = {
+                            let mut st = shared.state.lock().map_err(|_| {
+                                ProcessManagerError::Io("process lock poisoned".to_owned())
+                            })?;
+                            st.allocate_job_id()
+                        };
+                        let log_path = if let Some((path, file)) = self.ensure_log_path(&job_id) {
+                            if let Ok(mut s) = streams.lock() {
+                                s.attach_log_file(file);
+                            }
+                            Some(path)
+                        } else {
+                            None
+                        };
+                        let (output_tail, truncated) = streams
+                            .lock()
+                            .map(|s| s.combined.render_tail(8 * 1024))
+                            .unwrap_or_default();
+
+                        let pid = child.id();
+                        let stdin = Arc::new(AsyncMutex::new(child_stdin));
+                        let (kill_tx, kill_rx) = oneshot::channel();
+                        let sup_shared = Arc::clone(&shared);
+                        let sup_job_id = job_id.clone();
+                        let sup_streams = Arc::clone(&streams);
+                        let sup_stdin = Arc::clone(&stdin);
+
+                        let supervisor_task =
+                            tokio::spawn(run_background_supervisor(BackgroundSupervisorArgs {
+                                shared: sup_shared,
+                                job_id: sup_job_id,
+                                child,
+                                streams: sup_streams,
+                                stdin: sup_stdin,
+                                stdout_task,
+                                stderr_task,
+                                hard_deadline,
+                                kill_rx,
+                            }));
+
+                        let timeout_secs = hard_duration.map(|d| d.as_secs().max(1));
+                        let elapsed = started_at.elapsed();
+                        {
+                            let mut st = shared.state.lock().map_err(|_| {
+                                ProcessManagerError::Io("process lock poisoned".to_owned())
+                            })?;
+                            st.backoff_idx = 0;
+                            st.jobs.insert(
+                                job_id.clone(),
+                                JobEntry {
+                                    job_id: job_id.clone(),
+                                    command: req.command.clone(),
+                                    pid,
+                                    daemon: req.daemon,
+                                    timeout_secs,
+                                    started_at,
+                                    finished_at: None,
+                                    state: JobState::Running,
+                                    notified: false,
+                                    log_path: log_path.clone(),
+                                    streams,
+                                    stdin,
+                                    kill_tx: Some(kill_tx),
+                                    supervisor_task: Some(supervisor_task),
+                                },
+                            );
+                        }
+                        shared.bump_seq();
+
+                        Ok(StartJobOutcome::Backgrounded(BackgroundedJob {
+                            job_id,
+                            command: req.command,
+                            pid,
+                            elapsed,
+                            output_tail,
+                            log_path,
+                            timeout_secs,
+                            daemon: req.daemon,
+                            truncated,
+                        }))
+                    }
                 }
-            }
-        })
+            },
+            span,
+        ))
     }
 
     fn list_jobs(&self) -> Vec<JobSummary> {
@@ -1463,45 +1471,49 @@ impl ProcessManager for LocalProcessManager {
         &'a self,
         job_id: &'a str,
     ) -> BoxFuture<'a, Result<JobSummary, ProcessManagerError>> {
-        Box::pin(async move {
-            let (kill_tx, pid, sup_task) = {
-                let mut guard = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        let span = tracing::info_span!("allen_harness.process_kill_job", job_id);
+        Box::pin(tracing::Instrument::instrument(
+            async move {
+                let (kill_tx, pid, sup_task) = {
+                    let mut guard = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let entry = guard
+                        .jobs
+                        .get_mut(job_id)
+                        .ok_or_else(|| ProcessManagerError::JobNotFound(job_id.to_owned()))?;
+                    if entry.state != JobState::Running {
+                        return Err(ProcessManagerError::JobNotRunning(job_id.to_owned()));
+                    }
+                    entry.notified = true;
+                    (
+                        entry.kill_tx.take(),
+                        entry.pid,
+                        entry.supervisor_task.take(),
+                    )
+                };
+                if let Some(tx) = kill_tx {
+                    let _ = tx.send(());
+                } else if let Some(p) = pid {
+                    kill_pgid_now(p);
+                }
+                if let Some(mut handle) = sup_task {
+                    let wait_cap = self.shared.config.kill_grace + Duration::from_secs(1);
+                    if tokio::time::timeout(wait_cap, &mut handle).await.is_err() {
+                        if let Some(p) = pid {
+                            kill_pgid_now(p);
+                        }
+                        handle.abort();
+                        self.shared.mark_terminal(job_id, JobState::Killed, true);
+                    }
+                }
+                let guard = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
                 let entry = guard
                     .jobs
-                    .get_mut(job_id)
+                    .get(job_id)
                     .ok_or_else(|| ProcessManagerError::JobNotFound(job_id.to_owned()))?;
-                if entry.state != JobState::Running {
-                    return Err(ProcessManagerError::JobNotRunning(job_id.to_owned()));
-                }
-                entry.notified = true;
-                (
-                    entry.kill_tx.take(),
-                    entry.pid,
-                    entry.supervisor_task.take(),
-                )
-            };
-            if let Some(tx) = kill_tx {
-                let _ = tx.send(());
-            } else if let Some(p) = pid {
-                kill_pgid_now(p);
-            }
-            if let Some(mut handle) = sup_task {
-                let wait_cap = self.shared.config.kill_grace + Duration::from_secs(1);
-                if tokio::time::timeout(wait_cap, &mut handle).await.is_err() {
-                    if let Some(p) = pid {
-                        kill_pgid_now(p);
-                    }
-                    handle.abort();
-                    self.shared.mark_terminal(job_id, JobState::Killed, true);
-                }
-            }
-            let guard = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            let entry = guard
-                .jobs
-                .get(job_id)
-                .ok_or_else(|| ProcessManagerError::JobNotFound(job_id.to_owned()))?;
-            Ok(entry.summary())
-        })
+                Ok(entry.summary())
+            },
+            span,
+        ))
     }
 
     fn wait_for_jobs<'a>(
@@ -1510,59 +1522,140 @@ impl ProcessManager for LocalProcessManager {
         explicit_wait: Option<Duration>,
         mut cancel: watch::Receiver<bool>,
     ) -> BoxFuture<'a, Result<WaitOutcome, ProcessManagerError>> {
-        Box::pin(async move {
-            let started = Instant::now();
-            let wait_dur = self.current_wait_duration(explicit_wait);
-            let deadline = tokio::time::Instant::now() + wait_dur;
-            let mut seq_rx = self.shared.seq_rx.clone();
-            let _ = seq_rx.borrow_and_update();
+        let span = tracing::info_span!(
+            "allen_harness.process_wait_jobs",
+            has_job_id = job_id.is_some()
+        );
+        Box::pin(tracing::Instrument::instrument(
+            async move {
+                let started = Instant::now();
+                let wait_dur = self.current_wait_duration(explicit_wait);
+                let deadline = tokio::time::Instant::now() + wait_dur;
+                let mut seq_rx = self.shared.seq_rx.clone();
+                let _ = seq_rx.borrow_and_update();
 
-            if let Some(target_id) = job_id {
-                loop {
-                    {
-                        let mut guard = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-                        let is_terminal = guard
-                            .jobs
-                            .get(target_id)
-                            .ok_or_else(|| ProcessManagerError::JobNotFound(target_id.to_owned()))?
-                            .state
-                            .is_terminal();
-                        if is_terminal {
-                            let still_running = guard.active_non_daemon_summaries();
-                            let entry = guard.jobs.get_mut(target_id).ok_or_else(|| {
-                                ProcessManagerError::JobNotFound(target_id.to_owned())
-                            })?;
-                            entry.notified = true;
-                            let (output_tail, truncated) = entry
-                                .streams
-                                .lock()
-                                .map(|mut s| {
-                                    s.flush_log();
-                                    s.combined.render_tail(DEFAULT_JOBS_TAIL_BYTES)
-                                })
-                                .unwrap_or_default();
-                            let ev = JobCompletionEvent {
-                                job_id: entry.job_id.clone(),
-                                command: entry.command.clone(),
-                                state: entry.state,
-                                daemon: entry.daemon,
-                                elapsed: entry.elapsed(),
-                                output_tail,
-                                log_path: entry.log_path.clone(),
-                                truncated,
-                            };
-                            guard.backoff_idx = 0;
-                            return Ok(WaitOutcome::Completed {
-                                completed: vec![ev],
-                                still_running,
-                            });
+                if let Some(target_id) = job_id {
+                    loop {
+                        {
+                            let mut guard =
+                                self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                            let is_terminal = guard
+                                .jobs
+                                .get(target_id)
+                                .ok_or_else(|| {
+                                    ProcessManagerError::JobNotFound(target_id.to_owned())
+                                })?
+                                .state
+                                .is_terminal();
+                            if is_terminal {
+                                let still_running = guard.active_non_daemon_summaries();
+                                let entry = guard.jobs.get_mut(target_id).ok_or_else(|| {
+                                    ProcessManagerError::JobNotFound(target_id.to_owned())
+                                })?;
+                                entry.notified = true;
+                                let (output_tail, truncated) = entry
+                                    .streams
+                                    .lock()
+                                    .map(|mut s| {
+                                        s.flush_log();
+                                        s.combined.render_tail(DEFAULT_JOBS_TAIL_BYTES)
+                                    })
+                                    .unwrap_or_default();
+                                let ev = JobCompletionEvent {
+                                    job_id: entry.job_id.clone(),
+                                    command: entry.command.clone(),
+                                    state: entry.state,
+                                    daemon: entry.daemon,
+                                    elapsed: entry.elapsed(),
+                                    output_tail,
+                                    log_path: entry.log_path.clone(),
+                                    truncated,
+                                };
+                                guard.backoff_idx = 0;
+                                return Ok(WaitOutcome::Completed {
+                                    completed: vec![ev],
+                                    still_running,
+                                });
+                            }
+                        }
+
+                        tokio::select! {
+                            changed = seq_rx.changed() => {
+                                if changed.is_err() {
+                                    return Err(ProcessManagerError::Io("state watcher closed".to_owned()));
+                                }
+                            }
+                            _ = tokio::time::sleep_until(deadline) => {
+                                if explicit_wait.is_none() {
+                                    self.advance_backoff();
+                                }
+                                let still_running = self
+                                    .shared
+                                    .state
+                                    .lock()
+                                    .map(|g| g.active_non_daemon_summaries())
+                                    .unwrap_or_default();
+                                return Ok(WaitOutcome::StillRunning {
+                                    waited: started.elapsed(),
+                                    still_running,
+                                });
+                            }
+                            _ = async {
+                                while !*cancel.borrow() {
+                                    if cancel.changed().await.is_err() {
+                                        std::future::pending::<()>().await;
+                                    }
+                                }
+                            } => {
+                                let still_running = self
+                                    .shared
+                                    .state
+                                    .lock()
+                                    .map(|g| g.active_non_daemon_summaries())
+                                    .unwrap_or_default();
+                                return Ok(WaitOutcome::StillRunning {
+                                    waited: started.elapsed(),
+                                    still_running,
+                                });
+                            }
                         }
                     }
+                }
 
+                let initial = self.collect_pending_non_daemon_completions();
+                if !initial.is_empty() {
+                    self.reset_backoff();
+                    let still_running = self
+                        .shared
+                        .state
+                        .lock()
+                        .map(|g| g.active_non_daemon_summaries())
+                        .unwrap_or_default();
+                    return Ok(WaitOutcome::Completed {
+                        completed: initial,
+                        still_running,
+                    });
+                }
+
+                if self.active_non_daemon_count() == 0 {
+                    return Ok(WaitOutcome::NoActiveJobs);
+                }
+
+                loop {
                     tokio::select! {
                         changed = seq_rx.changed() => {
                             if changed.is_err() {
                                 return Err(ProcessManagerError::Io("state watcher closed".to_owned()));
+                            }
+                            let ready = {
+                                let guard = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                                guard.jobs.values().any(|j| !j.daemon && j.state.is_terminal() && !j.notified)
+                            };
+                            if ready {
+                                break;
+                            }
+                            if self.active_non_daemon_count() == 0 {
+                                return Ok(WaitOutcome::NoActiveJobs);
                             }
                         }
                         _ = tokio::time::sleep_until(deadline) => {
@@ -1600,10 +1693,33 @@ impl ProcessManager for LocalProcessManager {
                         }
                     }
                 }
-            }
 
-            let initial = self.collect_pending_non_daemon_completions();
-            if !initial.is_empty() {
+                if !self.shared.config.settle_window.is_zero() && self.active_non_daemon_count() > 0
+                {
+                    let settle_deadline =
+                        tokio::time::Instant::now() + self.shared.config.settle_window;
+                    while self.active_non_daemon_count() > 0
+                        && tokio::time::Instant::now() < settle_deadline
+                    {
+                        tokio::select! {
+                            changed = seq_rx.changed() => {
+                                if changed.is_err() {
+                                    break;
+                                }
+                            }
+                            _ = tokio::time::sleep_until(settle_deadline) => break,
+                            _ = async {
+                                while !*cancel.borrow() {
+                                    if cancel.changed().await.is_err() {
+                                        std::future::pending::<()>().await;
+                                    }
+                                }
+                            } => break,
+                        }
+                    }
+                }
+
+                let completed = self.collect_pending_non_daemon_completions();
                 self.reset_backoff();
                 let still_running = self
                     .shared
@@ -1611,115 +1727,22 @@ impl ProcessManager for LocalProcessManager {
                     .lock()
                     .map(|g| g.active_non_daemon_summaries())
                     .unwrap_or_default();
-                return Ok(WaitOutcome::Completed {
-                    completed: initial,
-                    still_running,
-                });
-            }
-
-            if self.active_non_daemon_count() == 0 {
-                return Ok(WaitOutcome::NoActiveJobs);
-            }
-
-            loop {
-                tokio::select! {
-                    changed = seq_rx.changed() => {
-                        if changed.is_err() {
-                            return Err(ProcessManagerError::Io("state watcher closed".to_owned()));
-                        }
-                        let ready = {
-                            let guard = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-                            guard.jobs.values().any(|j| !j.daemon && j.state.is_terminal() && !j.notified)
-                        };
-                        if ready {
-                            break;
-                        }
-                        if self.active_non_daemon_count() == 0 {
-                            return Ok(WaitOutcome::NoActiveJobs);
-                        }
-                    }
-                    _ = tokio::time::sleep_until(deadline) => {
-                        if explicit_wait.is_none() {
-                            self.advance_backoff();
-                        }
-                        let still_running = self
-                            .shared
-                            .state
-                            .lock()
-                            .map(|g| g.active_non_daemon_summaries())
-                            .unwrap_or_default();
-                        return Ok(WaitOutcome::StillRunning {
-                            waited: started.elapsed(),
-                            still_running,
-                        });
-                    }
-                    _ = async {
-                        while !*cancel.borrow() {
-                            if cancel.changed().await.is_err() {
-                                std::future::pending::<()>().await;
-                            }
-                        }
-                    } => {
-                        let still_running = self
-                            .shared
-                            .state
-                            .lock()
-                            .map(|g| g.active_non_daemon_summaries())
-                            .unwrap_or_default();
-                        return Ok(WaitOutcome::StillRunning {
-                            waited: started.elapsed(),
-                            still_running,
-                        });
-                    }
+                if completed.is_empty() && still_running.is_empty() {
+                    Ok(WaitOutcome::NoActiveJobs)
+                } else if completed.is_empty() {
+                    Ok(WaitOutcome::StillRunning {
+                        waited: started.elapsed(),
+                        still_running,
+                    })
+                } else {
+                    Ok(WaitOutcome::Completed {
+                        completed,
+                        still_running,
+                    })
                 }
-            }
-
-            if !self.shared.config.settle_window.is_zero() && self.active_non_daemon_count() > 0 {
-                let settle_deadline =
-                    tokio::time::Instant::now() + self.shared.config.settle_window;
-                while self.active_non_daemon_count() > 0
-                    && tokio::time::Instant::now() < settle_deadline
-                {
-                    tokio::select! {
-                        changed = seq_rx.changed() => {
-                            if changed.is_err() {
-                                break;
-                            }
-                        }
-                        _ = tokio::time::sleep_until(settle_deadline) => break,
-                        _ = async {
-                            while !*cancel.borrow() {
-                                if cancel.changed().await.is_err() {
-                                    std::future::pending::<()>().await;
-                                }
-                            }
-                        } => break,
-                    }
-                }
-            }
-
-            let completed = self.collect_pending_non_daemon_completions();
-            self.reset_backoff();
-            let still_running = self
-                .shared
-                .state
-                .lock()
-                .map(|g| g.active_non_daemon_summaries())
-                .unwrap_or_default();
-            if completed.is_empty() && still_running.is_empty() {
-                Ok(WaitOutcome::NoActiveJobs)
-            } else if completed.is_empty() {
-                Ok(WaitOutcome::StillRunning {
-                    waited: started.elapsed(),
-                    still_running,
-                })
-            } else {
-                Ok(WaitOutcome::Completed {
-                    completed,
-                    still_running,
-                })
-            }
-        })
+            },
+            span,
+        ))
     }
 
     fn active_non_daemon_count(&self) -> usize {
@@ -1989,134 +2012,138 @@ impl Tool for BashTool {
         let default_timeout = self.config.default_timeout_secs;
         let max_timeout = self.config.max_timeout_secs;
         let report_elapsed = self.config.report_elapsed_duration;
-        Box::pin(async move {
-            let command = arguments["command"].as_str().unwrap_or("").to_owned();
-            let is_daemon = arguments
-                .get("daemon")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let is_async = arguments
-                .get("async")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let wait_secs = if is_async {
-                0
-            } else {
-                arguments
-                    .get("wait_secs")
+        Box::pin(tracing::Instrument::instrument(
+            async move {
+                let command = arguments["command"].as_str().unwrap_or("").to_owned();
+                let is_daemon = arguments
+                    .get("daemon")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let is_async = arguments
+                    .get("async")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let wait_secs = if is_async {
+                    0
+                } else {
+                    arguments
+                        .get("wait_secs")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(default_wait)
+                        .min(max_wait)
+                };
+                let timeout_secs = arguments
+                    .get("timeout_secs")
                     .and_then(|v| v.as_u64())
-                    .unwrap_or(default_wait)
-                    .min(max_wait)
-            };
-            let timeout_secs = arguments
-                .get("timeout_secs")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(default_timeout)
-                .clamp(1, max_timeout);
-            let timeout = if is_daemon {
-                None
-            } else {
-                Some(Duration::from_secs(timeout_secs))
-            };
-            let cwd_rel = match SkillRelPath::parse(".") {
-                Ok(p) => p,
-                Err(e) => return ToolOutput::err(e.to_string()),
-            };
-            let req = StartJobRequest {
-                command,
-                cwd_rel,
-                wait: Duration::from_secs(wait_secs),
-                timeout,
-                daemon: is_daemon,
-                allowlisted_env: vec![("CI".to_owned(), "true".to_owned())],
-                max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES * 2,
-            };
-            match manager.start_job(req, cancel).await {
-                Ok(StartJobOutcome::Completed(out)) => {
-                    let elapsed_secs = out.elapsed.as_secs_f64();
-                    let combined = if out.stderr.is_empty() {
-                        out.stdout
-                    } else if out.stdout.is_empty() {
-                        out.stderr
-                    } else {
-                        format!("{}\n{}", out.stdout, out.stderr)
-                    };
-                    let (body, trunc) =
-                        truncate_head_tail_utf8(&combined, DEFAULT_MAX_OUTPUT_BYTES);
-                    match out.status {
-                        ExecExitStatus::Exited(0) => {
-                            if report_elapsed && elapsed_secs >= 5.0 {
-                                let msg = if body.is_empty() {
-                                    format!("[ok, {elapsed_secs:.1}s]")
+                    .unwrap_or(default_timeout)
+                    .clamp(1, max_timeout);
+                let timeout = if is_daemon {
+                    None
+                } else {
+                    Some(Duration::from_secs(timeout_secs))
+                };
+                let cwd_rel = match SkillRelPath::parse(".") {
+                    Ok(p) => p,
+                    Err(e) => return ToolOutput::err(e.to_string()),
+                };
+                let req = StartJobRequest {
+                    command,
+                    cwd_rel,
+                    wait: Duration::from_secs(wait_secs),
+                    timeout,
+                    daemon: is_daemon,
+                    allowlisted_env: vec![("CI".to_owned(), "true".to_owned())],
+                    max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES * 2,
+                };
+                match manager.start_job(req, cancel).await {
+                    Ok(StartJobOutcome::Completed(out)) => {
+                        let elapsed_secs = out.elapsed.as_secs_f64();
+                        let combined = if out.stderr.is_empty() {
+                            out.stdout
+                        } else if out.stdout.is_empty() {
+                            out.stderr
+                        } else {
+                            format!("{}\n{}", out.stdout, out.stderr)
+                        };
+                        let (body, trunc) =
+                            truncate_head_tail_utf8(&combined, DEFAULT_MAX_OUTPUT_BYTES);
+                        match out.status {
+                            ExecExitStatus::Exited(0) => {
+                                if report_elapsed && elapsed_secs >= 5.0 {
+                                    let msg = if body.is_empty() {
+                                        format!("[ok, {elapsed_secs:.1}s]")
+                                    } else {
+                                        format!("{body}\n[ok, {elapsed_secs:.1}s]")
+                                    };
+                                    ToolOutput::ok(msg, out.truncated || trunc)
                                 } else {
-                                    format!("{body}\n[ok, {elapsed_secs:.1}s]")
+                                    ToolOutput::ok(body, out.truncated || trunc)
+                                }
+                            }
+                            ExecExitStatus::Exited(code) => {
+                                let suffix = if report_elapsed {
+                                    format!("[exit code {code}] ({elapsed_secs:.1}s)")
+                                } else {
+                                    format!("[exit code {code}]")
                                 };
-                                ToolOutput::ok(msg, out.truncated || trunc)
-                            } else {
-                                ToolOutput::ok(body, out.truncated || trunc)
+                                let msg = if body.is_empty() {
+                                    suffix
+                                } else {
+                                    format!("{body}\n{suffix}")
+                                };
+                                ToolOutput::err(msg)
+                            }
+                            ExecExitStatus::TimedOut => {
+                                let msg = if body.is_empty() {
+                                    format!("[timed out after {timeout_secs}s]")
+                                } else {
+                                    format!("{body}\n[timed out after {timeout_secs}s]")
+                                };
+                                ToolOutput::err(msg)
+                            }
+                            ExecExitStatus::Cancelled => {
+                                let msg = if body.is_empty() {
+                                    "[cancelled]".to_owned()
+                                } else {
+                                    format!("{body}\n[cancelled]")
+                                };
+                                ToolOutput::err(msg)
                             }
                         }
-                        ExecExitStatus::Exited(code) => {
-                            let suffix = if report_elapsed {
-                                format!("[exit code {code}] ({elapsed_secs:.1}s)")
-                            } else {
-                                format!("[exit code {code}]")
-                            };
-                            let msg = if body.is_empty() {
-                                suffix
-                            } else {
-                                format!("{body}\n{suffix}")
-                            };
-                            ToolOutput::err(msg)
-                        }
-                        ExecExitStatus::TimedOut => {
-                            let msg = if body.is_empty() {
-                                format!("[timed out after {timeout_secs}s]")
-                            } else {
-                                format!("{body}\n[timed out after {timeout_secs}s]")
-                            };
-                            ToolOutput::err(msg)
-                        }
-                        ExecExitStatus::Cancelled => {
-                            let msg = if body.is_empty() {
-                                "[cancelled]".to_owned()
-                            } else {
-                                format!("{body}\n[cancelled]")
-                            };
-                            ToolOutput::err(msg)
-                        }
                     }
+                    Ok(StartJobOutcome::Backgrounded(bg)) => {
+                        let mut out = String::new();
+                        let _ = writeln!(
+                            out,
+                            "[backgrounded as {} after {:.1}s; still running]",
+                            bg.job_id,
+                            bg.elapsed.as_secs_f64()
+                        );
+                        let _ = writeln!(out, "command: {}", bg.command);
+                        if bg.daemon {
+                            let _ =
+                                writeln!(out, "mode: daemon (no timeout; killed on session exit)");
+                        } else if let Some(limit) = bg.timeout_secs {
+                            let _ = writeln!(out, "hard timeout: {limit}s");
+                        }
+                        if let Some(ref lp) = bg.log_path {
+                            let _ = writeln!(out, "log: {}", lp.display());
+                        }
+                        let _ = writeln!(
+                            out,
+                            "Use `jobs` to wait for completion, inspect status/list, send stdin, or kill; non-daemon jobs also notify automatically on completion."
+                        );
+                        if !bg.output_tail.is_empty() {
+                            let _ = write!(out, "\n--- output so far ---\n{}", bg.output_tail);
+                        }
+                        let (body, trunc) = truncate_head_tail_utf8(&out, DEFAULT_MAX_OUTPUT_BYTES);
+                        ToolOutput::ok(body, bg.truncated || trunc)
+                    }
+                    Err(e) => ToolOutput::err(e.to_string()),
                 }
-                Ok(StartJobOutcome::Backgrounded(bg)) => {
-                    let mut out = String::new();
-                    let _ = writeln!(
-                        out,
-                        "[backgrounded as {} after {:.1}s; still running]",
-                        bg.job_id,
-                        bg.elapsed.as_secs_f64()
-                    );
-                    let _ = writeln!(out, "command: {}", bg.command);
-                    if bg.daemon {
-                        let _ = writeln!(out, "mode: daemon (no timeout; killed on session exit)");
-                    } else if let Some(limit) = bg.timeout_secs {
-                        let _ = writeln!(out, "hard timeout: {limit}s");
-                    }
-                    if let Some(ref lp) = bg.log_path {
-                        let _ = writeln!(out, "log: {}", lp.display());
-                    }
-                    let _ = writeln!(
-                        out,
-                        "Use `jobs` to wait for completion, inspect status/list, send stdin, or kill; non-daemon jobs also notify automatically on completion."
-                    );
-                    if !bg.output_tail.is_empty() {
-                        let _ = write!(out, "\n--- output so far ---\n{}", bg.output_tail);
-                    }
-                    let (body, trunc) = truncate_head_tail_utf8(&out, DEFAULT_MAX_OUTPUT_BYTES);
-                    ToolOutput::ok(body, bg.truncated || trunc)
-                }
-                Err(e) => ToolOutput::err(e.to_string()),
-            }
-        })
+            },
+            tracing::info_span!("allen_harness.bash_tool"),
+        ))
     }
 }
 

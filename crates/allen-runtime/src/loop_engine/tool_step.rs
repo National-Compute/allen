@@ -485,6 +485,11 @@ impl<S: AgentStore + 'static> SessionRuntime<S> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[tracing::instrument(
+        name = "allen_runtime.execute_tool_batch",
+        skip_all,
+        fields(session = lease.session_id().as_str(), batch_len = tool_calls.len())
+    )]
     pub(super) async fn execute_tool_batch(
         &self,
         lease: &LeaseToken,
@@ -808,7 +813,16 @@ impl<S: AgentStore + 'static> SessionRuntime<S> {
                                     let (was_claimed, out) = match auth {
                                         Ok((tool, _, permit)) => (
                                             true,
-                                            tool.execute(args, permit, gate, cancel_rx).await,
+                                            tracing::Instrument::instrument(
+                                                tool.execute(args, permit, gate, cancel_rx),
+                                                tracing::info_span!(
+                                                    "allen_runtime.tool_call",
+                                                    tool_name = %tool_name,
+                                                    call_id = %call_id,
+                                                    parallel = true
+                                                ),
+                                            )
+                                            .await,
                                         ),
                                         Err(msg) => (false, ToolOutput::err(msg)),
                                     };
@@ -914,11 +928,19 @@ impl<S: AgentStore + 'static> SessionRuntime<S> {
                 }
                 let (was_claimed, out) = match auth {
                     Ok((tool, _, permit)) => {
-                        let tool_fut = tool.execute(
-                            args,
-                            permit,
-                            Arc::clone(&self.gate),
-                            turn_cancel_rx.clone(),
+                        let tool_fut = tracing::Instrument::instrument(
+                            tool.execute(
+                                args,
+                                permit,
+                                Arc::clone(&self.gate),
+                                turn_cancel_rx.clone(),
+                            ),
+                            tracing::info_span!(
+                                "allen_runtime.tool_call",
+                                tool_name = %tool_name,
+                                call_id = %call_id,
+                                parallel = false
+                            ),
                         );
                         tokio::pin!(tool_fut);
                         let mut tool_cmds_closed = false;

@@ -91,6 +91,11 @@ impl<S: AgentStore + 'static> SessionRuntime<S> {
         Ok(())
     }
 
+    #[tracing::instrument(
+        name = "allen_runtime.apply_control",
+        skip_all,
+        fields(session = lease.session_id().as_str())
+    )]
     pub(super) async fn apply_control_action(
         &self,
         lease: &LeaseToken,
@@ -354,6 +359,11 @@ impl<S: AgentStore + 'static> SessionRuntime<S> {
         Ok(())
     }
 
+    #[tracing::instrument(
+        name = "allen_runtime.flush_steers",
+        skip_all,
+        fields(session = lease.session_id().as_str(), pending = pending_steers.len())
+    )]
     pub(super) async fn flush_pending_steers(
         &self,
         lease: &LeaseToken,
@@ -418,6 +428,11 @@ impl<S: AgentStore + 'static> SessionRuntime<S> {
         Ok(())
     }
 
+    #[tracing::instrument(
+        name = "allen_runtime.commit_unresolved_tools",
+        skip_all,
+        fields(session = lease.session_id().as_str(), count = tool_calls.len(), reason)
+    )]
     pub(super) async fn commit_unresolved_tool_results(
         &self,
         lease: &LeaseToken,
@@ -456,6 +471,11 @@ impl<S: AgentStore + 'static> SessionRuntime<S> {
         Ok(())
     }
 
+    #[tracing::instrument(
+        name = "allen_runtime.append_user_message",
+        skip_all,
+        fields(session = lease.session_id().as_str(), delivery = ?delivery)
+    )]
     pub(super) async fn append_user_message(
         &self,
         lease: &LeaseToken,

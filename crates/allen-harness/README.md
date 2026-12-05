@@ -20,6 +20,7 @@ Reusable, client-agnostic agent harness primitives built on [`allen-runtime`](ht
 
 - `default` (empty): Builds prompt, guard, skill, tool, MCP, profile, settings, catalog, git, and pricing modules with zero JSON Schema codegen dependencies.
 - `schemars`: Derives `schemars::JsonSchema` on `SessionMode`, `TodoItem`, and `TodoStatus` and enables `allen-types/schemars`, `allen-policy/schemars`, `allen-protocol/schemars`, and `allen-runtime/schemars`.
+- `tracy`: Forwards the opt-in Tracy profiling feature to `allen-runtime/tracy` and `allen-http/tracy`.
 
 ## Verification
 

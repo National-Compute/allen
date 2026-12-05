@@ -653,6 +653,14 @@ fn stream_event_approx_bytes(ev: &StreamEvent) -> usize {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(
+    feature = "http",
+    tracing::instrument(
+        name = "allen_model.stream",
+        skip_all,
+        fields(provider = provider_name, model = %request.model_id, protocol = ?request.protocol)
+    )
+)]
 async fn drive_protocol_stream(
     provider_name: &str,
     base_url: &HttpUrl,

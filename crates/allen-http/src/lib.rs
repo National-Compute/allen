@@ -38,3 +38,31 @@ pub use egress::{
     validate_public_http_url,
 };
 pub use pool::{HttpVersion, RequestTimings, TransportMode, clear_http_connection_pool};
+
+/// Builds a `tracing-tracy` subscriber layer when `allen-http` is compiled with `--features tracy`.
+#[cfg(feature = "tracy")]
+#[cfg_attr(docsrs, doc(cfg(feature = "tracy")))]
+#[must_use]
+pub fn tracy_layer() -> tracing_tracy::TracyLayer {
+    tracing_tracy::TracyLayer::default()
+}
+
+/// Emits a primary Tracy continuous frame mark if a Tracy client is running.
+#[cfg(feature = "tracy")]
+#[cfg_attr(docsrs, doc(cfg(feature = "tracy")))]
+#[inline]
+pub fn tracy_frame_mark() {
+    if let Some(client) = tracing_tracy::client::Client::running() {
+        client.frame_mark();
+    }
+}
+
+/// Returns `true` when `allen-http` is built with `tracy` and an external Tracy profiler is
+/// connected.
+#[cfg(feature = "tracy")]
+#[cfg_attr(docsrs, doc(cfg(feature = "tracy")))]
+#[must_use]
+#[inline]
+pub fn is_tracy_connected() -> bool {
+    tracing_tracy::client::Client::is_connected()
+}

@@ -27,6 +27,7 @@ struct Config {
     delay_ms: u64,
     iters: usize,
     concurrency: usize,
+    tracy_wait_ms: u64,
 }
 
 #[derive(Clone)]
@@ -41,6 +42,10 @@ fn parse_args() -> Result<Config, String> {
     let mut delay_ms = 15u64;
     let mut iters = 10usize;
     let mut concurrency = 8usize;
+    let mut tracy_wait_ms = std::env::var("ALLEN_TRACY_WAIT_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -65,6 +70,12 @@ fn parse_args() -> Result<Config, String> {
                     .parse::<usize>()
                     .map_err(|_| format!("invalid --concurrency value: {val}"))?;
             }
+            "--tracy-wait-ms" => {
+                let val = args.next().ok_or("missing value after --tracy-wait-ms")?;
+                tracy_wait_ms = val
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --tracy-wait-ms value: {val}"))?;
+            }
             other => return Err(format!("unknown argument: {other}")),
         }
     }
@@ -79,6 +90,7 @@ fn parse_args() -> Result<Config, String> {
         delay_ms,
         iters: iters.max(2),
         concurrency: concurrency.max(1),
+        tracy_wait_ms,
     })
 }
 
@@ -154,6 +166,8 @@ async fn run_bench_case(
                 return;
             }
         }
+        #[cfg(feature = "tracy")]
+        allen_http::tracy_frame_mark();
     }
     let seq_wall = seq_start.elapsed();
 
@@ -287,6 +301,24 @@ async fn spawn_local_server(
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cfg = parse_args()?;
 
+    #[cfg(feature = "tracy")]
+    {
+        use tracing_subscriber::layer::SubscriberExt;
+        use tracing_subscriber::util::SubscriberInitExt;
+        let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+        let _ = tracing_subscriber::registry()
+            .with(filter)
+            .with(allen_http::tracy_layer())
+            .try_init();
+        if cfg.tracy_wait_ms > 0 && !allen_http::is_tracy_connected() {
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(cfg.tracy_wait_ms);
+            while tokio::time::Instant::now() < deadline && !allen_http::is_tracy_connected() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    }
+
     if cfg.run_local {
         println!(
             "=== Local Loopback Benchmark (delay={}ms, iters={}, concurrency={}) ===",
@@ -316,6 +348,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             println!();
         }
+    }
+
+    #[cfg(feature = "tracy")]
+    if cfg.tracy_wait_ms > 0 && allen_http::is_tracy_connected() {
+        tokio::time::sleep(Duration::from_millis(cfg.tracy_wait_ms.min(500))).await;
     }
 
     Ok(())

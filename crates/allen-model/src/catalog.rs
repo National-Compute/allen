@@ -988,6 +988,11 @@ pub fn parse_provider_models_response(
 /// ```
 #[cfg(feature = "http")]
 #[cfg_attr(docsrs, doc(cfg(feature = "http")))]
+#[tracing::instrument(
+    name = "allen_model.fetch_catalog",
+    skip_all,
+    fields(provider = provider.as_str())
+)]
 pub async fn fetch_provider_models(
     provider: NativeProviderId,
     api_key: Option<&SecretString>,

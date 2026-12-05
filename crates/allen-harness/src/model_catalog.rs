@@ -20,6 +20,7 @@ const SYNC_HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Returns the authoritative model catalog for `agent_dir` in deterministic
 /// `(provider, name, id)` order.
+#[tracing::instrument(name = "allen_harness.read_model_catalog", skip_all)]
 pub fn read_model_catalog(agent_dir: &Path) -> ModelCatalogView {
     let LoadedModelCatalog { catalog, source } = ProfileModelCatalog::load_authoritative(agent_dir);
     let synced = matches!(source, CatalogSource::ProfileFiles);
@@ -96,6 +97,11 @@ fn resolve_provider_api_key(
 /// configured provider (plus OpenRouter, which lists models without auth),
 /// atomically merges results into `<agent_dir>/models.json` and
 /// `<agent_dir>/models-store.json`, and returns the refreshed catalog.
+#[tracing::instrument(
+    name = "allen_harness.sync_model_catalog",
+    skip_all,
+    fields(provider_filter)
+)]
 pub async fn sync_model_catalog(
     agent_dir: &Path,
     provider_filter: Option<&str>,

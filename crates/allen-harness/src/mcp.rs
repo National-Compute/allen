@@ -160,6 +160,7 @@ pub async fn load_profile_mcp_tools(agent_dir: &Path, user_id: Option<&str>) -> 
 /// let _ = std::fs::remove_dir_all(&dir);
 /// # });
 /// ```
+#[tracing::instrument(name = "allen_harness.load_mcp_tools", skip_all)]
 pub async fn load_profile_mcp_tools_with_config(
     agent_dir: &Path,
     user_id: Option<&str>,
@@ -691,6 +692,11 @@ impl HttpMcpClient {
         }
     }
 
+    #[tracing::instrument(
+        name = "allen_harness.mcp_http_rpc",
+        skip_all,
+        fields(server = %self.server_key, method)
+    )]
     async fn rpc(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, String> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let payload = json!({
@@ -751,6 +757,11 @@ impl HttpMcpClient {
         .await;
     }
 
+    #[tracing::instrument(
+        name = "allen_harness.mcp_http_discover",
+        skip_all,
+        fields(server = %self.server_key)
+    )]
     async fn discover(&self) -> Result<Vec<DiscoveredTool>, String> {
         let _ = self
             .rpc("initialize", initialize_params(), DISCOVERY_TIMEOUT)
@@ -762,6 +773,11 @@ impl HttpMcpClient {
         parse_tools_list_result(&self.server_key, &list_result)
     }
 
+    #[tracing::instrument(
+        name = "allen_harness.mcp_http_call",
+        skip_all,
+        fields(server = %self.server_key, tool = raw_tool_name)
+    )]
     async fn call_tool(&self, raw_tool_name: &str, arguments: Value) -> Result<ToolOutput, String> {
         let args = match arguments {
             Value::Object(_) => arguments,
@@ -1138,6 +1154,11 @@ impl StdioMcpClient {
         }
     }
 
+    #[tracing::instrument(
+        name = "allen_harness.mcp_stdio_discover",
+        skip_all,
+        fields(server = %self.server_key)
+    )]
     async fn discover(&self) -> Result<Vec<DiscoveredTool>, String> {
         let mut guard = self.process.lock().await;
         let mut proc =
@@ -1150,6 +1171,11 @@ impl StdioMcpClient {
         Ok(tools)
     }
 
+    #[tracing::instrument(
+        name = "allen_harness.mcp_stdio_call",
+        skip_all,
+        fields(server = %self.server_key, tool = raw_tool_name)
+    )]
     async fn call_tool(
         &self,
         raw_tool_name: &str,

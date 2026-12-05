@@ -43,6 +43,7 @@ PY
 | `--warmup <N>` | `200` | Unmeasured warmup iterations |
 | `--rss-sessions <N>` | unset | Run an in-process RSS measurement for `N` concurrent `SessionRuntime` sessions instead of the full spawned sweep (`0`, `1`, `10`, `100`, `1000`, `sqlite-wal 100`, bare interpreter floors) |
 | `--compare-clis` | off | Auto-detect `pi` and `omp` on `PATH` and compare isolated headless RPC cold-start latency and process-tree RSS against Allen (`--mode rpc --no-session --no-tools`, isolated temp `HOME`, zero API keys, cleanly skipping any absent CLI) |
+| `--tracy-wait-ms <MS>` | `0` | Wait up to `MS` ms before start for `tracy-capture` to attach, and flush up to 500 ms before exit (when built with `--features tracy`) |
 | `--json` | off | Emit structured JSON (`host`, `latency`, `cold_start`, `rss`) to stdout |
 
 Compare Allen child-process cold start and resident memory directly against installed `pi` and `omp` CLIs:
@@ -79,6 +80,26 @@ perf report --stdio
 
 # Head-to-head cold start and resident memory comparison on a pre-built profiling binary
 tools/allen-bench/target/profiling/allen-bench --scenario cold-start --compare-clis
+```
+
+### Live Zone Profiling with Tracy (`--features tracy`)
+
+Build `allen-bench` (or `allen-http`'s `transport_bench` example) with `tracy` and capture spans + frame marks headlessly:
+
+```sh
+cargo build --manifest-path tools/allen-bench/Cargo.toml --profile profiling --features tracy
+
+# Record headless Tracy capture and inspect top zones
+tracy-capture -o bench.tracy -f -a 127.0.0.1 &
+tools/allen-bench/target/profiling/allen-bench --scenario sse --iterations 200 --tracy-wait-ms 5000
+wait
+tracy-csvexport -e bench.tracy | head -n 40
+```
+
+Look at the HTTP/TLS transport example directly with Tracy enabled:
+
+```sh
+cargo run --example transport_bench -p allen-http --profile profiling --features tracy -- --local --iters 50 --tracy-wait-ms 500
 ```
 
 Measure Layer 0 `wasm32-unknown-unknown` release footprint:

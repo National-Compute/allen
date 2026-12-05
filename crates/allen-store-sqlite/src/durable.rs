@@ -154,6 +154,7 @@ impl AuthorityDatabases {
     ///
     /// Returns [`DurableStoreError`] if either SQLite file cannot be opened or its schema
     /// migration fails.
+    #[tracing::instrument(name = "allen_sqlite.authority_open", skip_all)]
     pub async fn open(root: &Path) -> Result<Self, DurableStoreError> {
         let store_path = root.join(SESSIONS_DB_FILE);
         let cfg = SqliteStoreConfig::try_new(store_path)
@@ -185,6 +186,7 @@ impl AuthorityDatabases {
     /// # Errors
     ///
     /// Returns [`DurableStoreError`] if the SQLite query fails or a stored ID fails validation.
+    #[tracing::instrument(name = "allen_sqlite.list_session_ids", skip_all)]
     pub async fn list_session_ids(&self) -> Result<Vec<SessionId>, DurableStoreError> {
         let rows = sqlx::query("SELECT session_id FROM sessions_meta ORDER BY session_id ASC")
             .fetch_all(&self.index_pool)
@@ -325,6 +327,7 @@ impl ActorSessionStore {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[tracing::instrument(name = "allen_sqlite.actor_create", skip_all, fields(session = id.as_str()))]
     async fn create_in_dbs(
         dbs: AuthorityDatabases,
         id: SessionId,
@@ -433,6 +436,7 @@ impl ActorSessionStore {
         Box::pin(async move { Self::open_inner(dbs, id, epoch).await })
     }
 
+    #[tracing::instrument(name = "allen_sqlite.actor_open", skip_all, fields(session = id.as_str()))]
     async fn open_inner(
         dbs: AuthorityDatabases,
         id: SessionId,
@@ -620,6 +624,12 @@ impl ActorSessionStore {
     }
 
     /// Builds a complete wire [`Snapshot`] from the current guard, cursor, capabilities, and facts.
+    #[must_use]
+    #[tracing::instrument(
+        name = "allen_sqlite.snapshot",
+        skip_all,
+        fields(facts_count = self.state.facts.len())
+    )]
     pub fn snapshot(&self) -> Snapshot {
         Snapshot {
             version: VERSION,
@@ -652,6 +662,7 @@ impl ActorSessionStore {
     /// # Errors
     ///
     /// Returns an error if the SQLite update fails.
+    #[tracing::instrument(name = "allen_sqlite.bump_revision", skip_all)]
     pub async fn bump_revision(&mut self) -> Result<Counter, String> {
         let next = Counter(self.state.authority.guard.revision.0 + 1);
         let now = wall_millis();
@@ -681,6 +692,7 @@ impl ActorSessionStore {
     /// # Errors
     ///
     /// Returns an error if the SQLite update fails.
+    #[tracing::instrument(name = "allen_sqlite.persist_lifecycle", skip_all)]
     pub async fn persist_lifecycle(&mut self, lifecycle: SessionLifecycle) -> Result<(), String> {
         let label = match lifecycle {
             SessionLifecycle::Draft => "draft",
@@ -702,6 +714,7 @@ impl ActorSessionStore {
     /// # Errors
     ///
     /// Returns an error if the SQLite update fails.
+    #[tracing::instrument(name = "allen_sqlite.persist_title", skip_all)]
     pub async fn persist_title(&mut self, title: String) -> Result<(), String> {
         self.state.catalog.title = PublicText(title.clone());
         sqlx::query("UPDATE sessions_meta SET title = ?1 WHERE session_id = ?2")
@@ -870,6 +883,11 @@ impl ActorSessionStore {
         self.store_receipt(receipt, &digest).await
     }
 
+    #[tracing::instrument(
+        name = "allen_sqlite.store_receipt",
+        skip_all,
+        fields(command_id = receipt.command_id.as_str())
+    )]
     async fn store_receipt(
         &mut self,
         receipt: &WireCommandReceipt,

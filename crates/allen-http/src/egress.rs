@@ -444,6 +444,7 @@ fn resolve_redirect(base_url: &HttpUrl, location: &str) -> Result<HttpUrl, Inval
     HttpUrl::try_new(joined.as_str())
 }
 
+#[tracing::instrument(name = "allen_http.resolve_ssrf", skip_all, fields(host, port, egress = ?egress))]
 async fn resolve_and_check_addr(
     host: &str,
     port: u16,
@@ -521,13 +522,25 @@ fn map_transport_err_to_safe_http(host: &str, err: TransportError) -> SafeHttpEr
     }
 }
 
+struct PinnedResponse {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+    timings: RequestTimings,
+}
+
+#[tracing::instrument(
+    name = "allen_http.pinned_request",
+    skip_all,
+    fields(method = %method.as_str(), host = %url.host(), port = url.port())
+)]
 async fn single_pinned_request(
     url: &HttpUrl,
     method: HttpMethod,
     headers: &[HeaderPair],
     body: &[u8],
     config: SafeHttpConfig,
-) -> Result<(u16, Vec<(String, String)>, Vec<u8>, RequestTimings), SafeHttpError> {
+) -> Result<PinnedResponse, SafeHttpError> {
     let host = url.host();
     let port = url.port();
     let path = url.path();
@@ -565,7 +578,12 @@ async fn single_pinned_request(
         timings.dns = dns_elapsed;
     }
     if method == HttpMethod::Head {
-        return Ok((status, resp_headers, Vec::new(), timings));
+        return Ok(PinnedResponse {
+            status,
+            headers: resp_headers,
+            body: Vec::new(),
+            timings,
+        });
     }
 
     let decoded = stream.read_all().await.map_err(|err| match err {
@@ -574,7 +592,12 @@ async fn single_pinned_request(
         HttpBodyError::Malformed(msg) => SafeHttpError::MalformedResponse(msg),
         HttpBodyError::Io(e) => SafeHttpError::ReadFailed(e),
     })?;
-    Ok((status, resp_headers, decoded, timings))
+    Ok(PinnedResponse {
+        status,
+        headers: resp_headers,
+        body: decoded,
+        timings,
+    })
 }
 
 /// Executes an SSRF-guarded HTTP/1.1 + TLS request with manual redirect validation.
@@ -606,6 +629,11 @@ async fn single_pinned_request(
 /// # Ok(())
 /// # }
 /// ```
+#[tracing::instrument(
+    name = "allen_http.safe_request",
+    skip_all,
+    fields(method = %method.as_str(), host = %url.host(), port = url.port(), egress = ?config.egress)
+)]
 pub async fn safe_http_request(
     url: &HttpUrl,
     method: HttpMethod,
@@ -619,7 +647,12 @@ pub async fn safe_http_request(
     let mut current_headers = headers.to_vec();
 
     for hop in 0..=config.max_redirects {
-        let (status, resp_headers, resp_body, timings) = single_pinned_request(
+        let PinnedResponse {
+            status,
+            headers: resp_headers,
+            body: resp_body,
+            timings,
+        } = single_pinned_request(
             &current_url,
             current_method,
             &current_headers,

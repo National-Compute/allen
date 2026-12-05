@@ -15,6 +15,7 @@ description = "Headless interactive and batch agent runtime generic over allen-s
 [features]
 default = []
 schemars = ["dep:schemars", "allen-types/schemars", "allen-policy/schemars"]
+tracy = ["dep:tracing-tracy", "allen-http/tracy"]
 
 [dependencies]
 allen-http = { version = "1.2.0", path = "../allen-http" }
@@ -29,6 +30,9 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tracing-tracy = { workspace = true, optional = true }
 
 [dev-dependencies]
 allen-store-sqlite = { version = "1.2.0", path = "../allen-store-sqlite" }

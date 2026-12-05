@@ -834,6 +834,11 @@ pub fn parse_skill_frontmatter(fallback_name: &str, content: &str) -> (String, O
 ///
 /// let _ = std::fs::remove_dir_all(&root);
 /// ```
+#[tracing::instrument(
+    name = "allen_harness.collect_trusted_skills",
+    skip_all,
+    fields(source)
+)]
 pub fn collect_skills_from_trusted_dir(
     skills_dir: &Path,
     source: &'static str,
@@ -1032,6 +1037,7 @@ pub fn collect_guarded_skill_root(
 
 /// Discovers direct child skill directories inside `rel_skills_root` strictly through
 /// `workspace`, rejecting symlink escapes outside the workspace root.
+#[tracing::instrument(name = "allen_harness.collect_workspace_skills", skip_all)]
 pub fn collect_workspace_skills_guarded(
     workspace: &dyn SkillWorkspace,
     rel_skills_root: &SkillRelPath,
@@ -1226,57 +1232,61 @@ impl Tool for ReadSkillTool {
         }
         let skills = Arc::clone(&self.skills);
         let builtins = Arc::clone(&self.builtins);
-        Box::pin(async move {
-            if *cancel.borrow() {
-                return ToolOutput::err("cancelled");
-            }
-            let (name, rel_str, rel) = match parse_read_skill_args(&args) {
-                Ok(parsed) => parsed,
-                Err(e) => return ToolOutput::err(e.to_string()),
-            };
-            let Some(skill_dir) = skills.get(&name) else {
-                if let Some(builtin) = builtins.get(&name) {
-                    if rel_str == "SKILL.md" {
-                        return ToolOutput::ok(builtin.markdown.to_owned(), false);
+        Box::pin(tracing::Instrument::instrument(
+            async move {
+                if *cancel.borrow() {
+                    return ToolOutput::err("cancelled");
+                }
+                let (name, rel_str, rel) = match parse_read_skill_args(&args) {
+                    Ok(parsed) => parsed,
+                    Err(e) => return ToolOutput::err(e.to_string()),
+                };
+                let Some(skill_dir) = skills.get(&name) else {
+                    if let Some(builtin) = builtins.get(&name) {
+                        if rel_str == "SKILL.md" {
+                            return ToolOutput::ok(builtin.markdown.to_owned(), false);
+                        }
+                        return ToolOutput::err(format!(
+                            "could not read '{rel_str}' in skill '{name}': built-in skill only provides SKILL.md"
+                        ));
                     }
+                    let mut known: Vec<&str> = skills
+                        .keys()
+                        .chain(builtins.keys())
+                        .map(String::as_str)
+                        .collect();
+                    known.sort_unstable();
+                    known.dedup();
                     return ToolOutput::err(format!(
-                        "could not read '{rel_str}' in skill '{name}': built-in skill only provides SKILL.md"
+                        "unknown skill '{name}'. Available skills: {}",
+                        known.join(", ")
                     ));
+                };
+                let workspace = match ConfinedFsWorkspace::open(skill_dir) {
+                    Ok(w) => w,
+                    Err(e) => {
+                        return ToolOutput::err(format!(
+                            "could not open skill directory for '{name}': {e}"
+                        ));
+                    }
+                };
+                let (buf, truncated) = match workspace.read_file_capped(&rel, MAX_SKILL_READ_BYTES)
+                {
+                    Ok(data) => data,
+                    Err(e) => {
+                        return ToolOutput::err(format!(
+                            "could not read '{rel_str}' in skill '{name}': {e}"
+                        ));
+                    }
+                };
+                let mut text = String::from_utf8_lossy(&buf).into_owned();
+                if truncated {
+                    text.push_str("\n\n[truncated]");
                 }
-                let mut known: Vec<&str> = skills
-                    .keys()
-                    .chain(builtins.keys())
-                    .map(String::as_str)
-                    .collect();
-                known.sort_unstable();
-                known.dedup();
-                return ToolOutput::err(format!(
-                    "unknown skill '{name}'. Available skills: {}",
-                    known.join(", ")
-                ));
-            };
-            let workspace = match ConfinedFsWorkspace::open(skill_dir) {
-                Ok(w) => w,
-                Err(e) => {
-                    return ToolOutput::err(format!(
-                        "could not open skill directory for '{name}': {e}"
-                    ));
-                }
-            };
-            let (buf, truncated) = match workspace.read_file_capped(&rel, MAX_SKILL_READ_BYTES) {
-                Ok(data) => data,
-                Err(e) => {
-                    return ToolOutput::err(format!(
-                        "could not read '{rel_str}' in skill '{name}': {e}"
-                    ));
-                }
-            };
-            let mut text = String::from_utf8_lossy(&buf).into_owned();
-            if truncated {
-                text.push_str("\n\n[truncated]");
-            }
-            ToolOutput::ok(text, truncated)
-        })
+                ToolOutput::ok(text, truncated)
+            },
+            tracing::info_span!("allen_harness.read_skill"),
+        ))
     }
 }
 

@@ -28,7 +28,16 @@ strum.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time"] }
 tokio-rustls.workspace = true
+tracing.workspace = true
+tracing-tracy = { workspace = true, optional = true }
 url.workspace = true
+
+[features]
+default = []
+tracy = ["dep:tracing-tracy"]
+
+[dev-dependencies]
+tracing-subscriber.workspace = true
 
 [package.metadata.docs.rs]
 all-features = true

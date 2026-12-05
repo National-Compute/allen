@@ -37,6 +37,11 @@ pub(crate) enum CompactionMode {
 /// Projects `branch` and `prompt` into provider-ready [`Message`]s while honoring the latest
 /// [`SessionEntryPayload::CompactionSummary`], enforcing `ToolCall`/`ToolResult` pairing, and
 /// ensuring providers never receive an empty or assistant-leading post-compaction transcript.
+#[tracing::instrument(
+    name = "allen_runtime.project_branch",
+    skip_all,
+    fields(entry_count = branch.len())
+)]
 pub(crate) fn project_branch_messages(
     branch: &[SessionEntry],
     prompt: &PromptPrefix,
@@ -170,6 +175,11 @@ pub(crate) fn project_branch_messages(
 /// Builds a non-destructive [`SessionEntryPayload::CompactionSummary`] entry for `branch`
 /// according to `mode`, preserving tool-call batch boundaries and folding forward any earlier
 /// summary text.
+#[tracing::instrument(
+    name = "allen_runtime.compact_branch",
+    skip_all,
+    fields(session = lease.session_id().as_str(), entry_count = branch.len(), mode = ?mode)
+)]
 pub(crate) async fn build_compaction_entry(
     lease: &LeaseToken,
     branch: &[SessionEntry],

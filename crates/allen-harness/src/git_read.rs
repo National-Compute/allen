@@ -1508,6 +1508,7 @@ impl Tool for GithubWriteTool {
     }
 }
 
+#[tracing::instrument(name = "allen_harness.github_write", skip_all)]
 async fn execute_private_github_write(
     call: ValidatedGithubWriteCall,
     cancel: watch::Receiver<bool>,
@@ -2155,6 +2156,7 @@ async fn read_capped_and_drain<R: AsyncRead + Unpin>(
     (kept, truncated)
 }
 
+#[tracing::instrument(name = "allen_harness.git_readonly_cmd", skip_all, fields(program))]
 async fn run_readonly_command(
     program: &'static str,
     cwd: &Path,
@@ -2178,6 +2180,11 @@ async fn run_readonly_command(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[tracing::instrument(
+    name = "allen_harness.run_command",
+    skip_all,
+    fields(program, has_stdin = stdin_bytes.is_some())
+)]
 async fn run_command_with_stdin(
     program: &'static str,
     cwd: &Path,

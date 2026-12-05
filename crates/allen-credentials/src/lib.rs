@@ -536,6 +536,11 @@ impl LayeredCredentialProvider {
         resolve_config_value(key).ok()
     }
 
+    #[tracing::instrument(
+        name = "allen_credentials.resolve_sync",
+        skip_all,
+        fields(provider = key_name.as_str())
+    )]
     fn resolve_sync(&self, key_name: &ProviderKey) -> Result<ResolvedAuth, ProviderError> {
         if let Some(secret) = self.runtime_overrides.get(key_name) {
             let resolved =
@@ -620,13 +625,17 @@ impl CredentialProvider for LayeredCredentialProvider {
         if let Some(record) = oauth_record {
             let codex_token_url = self.codex_token_url.clone();
             let codex_auth_file = self.codex_auth_file.clone();
-            return Box::pin(async move {
-                let active = if record.is_expired(now_epoch_ms(), skew) {
-                    let refreshed = if let Some(ref r) = refresher {
-                        r.refresh(key_name.as_str(), &record).await?
-                    } else if is_codex {
-                        let url =
-                            match codex_token_url {
+            let span = tracing::info_span!(
+                "allen_credentials.resolve_oauth",
+                provider = key_name.as_str()
+            );
+            return Box::pin(tracing::Instrument::instrument(
+                async move {
+                    let active = if record.is_expired(now_epoch_ms(), skew) {
+                        let refreshed = if let Some(ref r) = refresher {
+                            r.refresh(key_name.as_str(), &record).await?
+                        } else if is_codex {
+                            let url = match codex_token_url {
                                 Some(u) => u,
                                 None => HttpUrl::try_new(codex::CODEX_OAUTH_TOKEN_URL).map_err(
                                     |_| ProviderError {
@@ -638,61 +647,64 @@ impl CredentialProvider for LayeredCredentialProvider {
                                     },
                                 )?,
                             };
-                        let current = codex::CodexAuthRecord {
-                            access_token: record.access_token.clone(),
-                            refresh_token: record.refresh_token.clone(),
-                            id_token: None,
-                            account_id: cached_account_id.clone(),
-                            expires_at_ms: record.expires_at_ms,
+                            let current = codex::CodexAuthRecord {
+                                access_token: record.access_token.clone(),
+                                refresh_token: record.refresh_token.clone(),
+                                id_token: None,
+                                account_id: cached_account_id.clone(),
+                                expires_at_ms: record.expires_at_ms,
+                            };
+                            let refreshed_codex =
+                                codex::refresh_codex_token(&url, &current).await?;
+                            if let Some(ref acct) = refreshed_codex.account_id {
+                                account_map
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .insert(key_name.clone(), acct.clone());
+                            }
+                            if let Some(ref path) = codex_auth_file {
+                                let _ = codex::persist_codex_cli_auth_file(path, &refreshed_codex);
+                            }
+                            refreshed_codex.to_oauth_token_record()
+                        } else {
+                            return Err(ProviderError {
+                                kind: ProviderErrorKind::FatalAuthOrCredit,
+                                http_status: Some(401),
+                                retry_after: None,
+                                safe_message: format!(
+                                    "OAuth token for {:?} expired and no refresher configured",
+                                    key_name.as_str()
+                                ),
+                            });
                         };
-                        let refreshed_codex = codex::refresh_codex_token(&url, &current).await?;
-                        if let Some(ref acct) = refreshed_codex.account_id {
-                            account_map
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .insert(key_name.clone(), acct.clone());
-                        }
-                        if let Some(ref path) = codex_auth_file {
-                            let _ = codex::persist_codex_cli_auth_file(path, &refreshed_codex);
-                        }
-                        refreshed_codex.to_oauth_token_record()
+                        oauth_map
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(key_name.clone(), refreshed.clone());
+                        refreshed
                     } else {
-                        return Err(ProviderError {
-                            kind: ProviderErrorKind::FatalAuthOrCredit,
-                            http_status: Some(401),
-                            retry_after: None,
-                            safe_message: format!(
-                                "OAuth token for {:?} expired and no refresher configured",
-                                key_name.as_str()
-                            ),
-                        });
+                        record
                     };
-                    oauth_map
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(key_name.clone(), refreshed.clone());
-                    refreshed
-                } else {
-                    record
-                };
-                if is_codex {
-                    let acct = account_map
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .get(&key_name)
-                        .cloned()
-                        .or(cached_account_id);
-                    Ok(codex::codex_resolved_auth(
-                        active.access_token,
-                        acct.as_deref(),
-                    ))
-                } else {
-                    Ok(ResolvedAuth {
-                        bearer_or_api_key: active.access_token,
-                        extra_headers: Vec::new(),
-                    })
-                }
-            });
+                    if is_codex {
+                        let acct = account_map
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .get(&key_name)
+                            .cloned()
+                            .or(cached_account_id);
+                        Ok(codex::codex_resolved_auth(
+                            active.access_token,
+                            acct.as_deref(),
+                        ))
+                    } else {
+                        Ok(ResolvedAuth {
+                            bearer_or_api_key: active.access_token,
+                            extra_headers: Vec::new(),
+                        })
+                    }
+                },
+                span,
+            ));
         }
 
         if is_codex {
