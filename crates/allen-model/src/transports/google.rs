@@ -162,11 +162,13 @@ pub(crate) fn parse_google_genai_json(
                     .get("id")
                     .and_then(|v| v.as_str())
                     .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| {
-                        let seq = GOOGLE_CALL_SEQ.fetch_add(1, Ordering::Relaxed);
-                        format!("gcall_{seq}_{idx}")
-                    });
+                    .map_or_else(
+                        || {
+                            let seq = GOOGLE_CALL_SEQ.fetch_add(1, Ordering::Relaxed);
+                            format!("gcall_{seq}_{idx}")
+                        },
+                        str::to_owned,
+                    );
                 content.push(ContentBlock::ToolCall {
                     id: call_id,
                     name,

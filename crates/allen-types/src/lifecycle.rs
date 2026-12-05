@@ -155,16 +155,16 @@ impl StateMachineImpl for SessionLifecycleMachine {
         use TurnState as T;
         match (state, event) {
             (S::Draft, E::BeginOpen) => Some(S::Opening),
-            (S::Opening, E::OpenSucceeded) => Some(S::Ready(T::Idle)),
+            (S::Opening, E::OpenSucceeded)
+            | (S::Ready(T::ApplyingControl), E::ControlSettled)
+            | (S::Ready(T::Running | T::Stopping), E::TurnSettled) => Some(S::Ready(T::Idle)),
             (S::Opening, E::OpenFailed) => Some(S::Draft),
             (S::Ready(T::Idle), E::BeginControl) => Some(S::Ready(T::ApplyingControl)),
-            (S::Ready(T::ApplyingControl), E::ControlSettled) => Some(S::Ready(T::Idle)),
-            (S::Ready(T::Idle), E::SubmitTurn) => Some(S::Ready(T::Running)),
-            (S::Ready(T::Running), E::SteerTurn) => Some(S::Ready(T::Running)),
+            (S::Ready(T::Idle), E::SubmitTurn)
+            | (S::Ready(T::Running), E::SteerTurn)
+            | (S::Ready(T::Waiting), E::HumanResponded) => Some(S::Ready(T::Running)),
             (S::Ready(T::Running), E::AwaitHuman) => Some(S::Ready(T::Waiting)),
-            (S::Ready(T::Waiting), E::HumanResponded) => Some(S::Ready(T::Running)),
             (S::Ready(T::Running | T::Waiting), E::RequestStop) => Some(S::Ready(T::Stopping)),
-            (S::Ready(T::Running | T::Stopping), E::TurnSettled) => Some(S::Ready(T::Idle)),
             (S::Draft | S::Ready(T::Idle), E::Close) => Some(S::Closed),
             _ => None,
         }

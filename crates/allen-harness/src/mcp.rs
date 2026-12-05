@@ -446,8 +446,10 @@ fn parse_tools_list_result(
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| format!("MCP tool {raw_name} from server {server_key}"));
+            .map_or_else(
+                || format!("MCP tool {raw_name} from server {server_key}"),
+                str::to_owned,
+            );
         let input_schema = match item.get("inputSchema") {
             Some(Value::Object(map)) => {
                 let mut normalized = map.clone();
@@ -512,14 +514,11 @@ fn format_mcp_call_output(result: &Value) -> ToolOutput {
 }
 
 fn truncate_utf8(s: &str, max_bytes: usize) -> (String, bool) {
-    if s.len() <= max_bytes {
-        return (s.to_owned(), false);
+    let (prefix, truncated) = allen_types::text::truncate_utf8_prefix(s, max_bytes);
+    if !truncated {
+        return (prefix.to_owned(), false);
     }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    (format!("{}…\n[truncated]", &s[..end]), true)
+    (format!("{prefix}…\n[truncated]"), true)
 }
 
 fn make_tool_declaration(full_name: String, item: &DiscoveredTool) -> ToolDeclaration {
@@ -567,7 +566,7 @@ impl fmt::Debug for HttpMcpClient {
             .field("server_key", &self.server_key)
             .field("url", &self.url)
             .field("headers_count", &self.headers.len())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -1119,7 +1118,7 @@ impl fmt::Debug for StdioMcpClient {
             .field("command", &self.command)
             .field("args_count", &self.args.len())
             .field("env_count", &self.env.len())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 

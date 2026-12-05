@@ -686,8 +686,9 @@ impl<S: AgentStore + 'static> SessionRuntime<S> {
                     let final_status = state
                         .last_outcome
                         .as_ref()
-                        .map(|o| terminal_status_for_stop_reason(o.stop_reason))
-                        .unwrap_or(TerminalRunStatus::Completed);
+                        .map_or(TerminalRunStatus::Completed, |o| {
+                            terminal_status_for_stop_reason(o.stop_reason)
+                        });
                     self.store.finish_run(&lease, final_status, None).await?;
                     self.emit_lifecycle(&state);
                     self.events.emit(RuntimeEvent::CommandSettled {

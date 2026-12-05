@@ -15,6 +15,17 @@ use allen_policy::policy::{ActionDescriptor, EffectClass};
 use allen_runtime::EffectApprovalHook;
 pub use allen_types::session::SessionMode;
 use std::collections::BTreeSet;
+use std::str::FromStr;
+use thiserror::Error;
+
+/// Error returned when parsing a [`HarnessPreset`] string fails.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+#[error("invalid harness preset {0:?}: expected `production` or `eval`")]
+pub struct InvalidHarnessPresetError(
+    /// The unrecognized preset string supplied by the caller.
+    pub String,
+);
 
 /// Behavioral preset separating interactive/production defaults from isolated container execution.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -28,20 +39,26 @@ pub enum HarnessPreset {
     EvalContainer,
 }
 
+impl FromStr for HarnessPreset {
+    type Err = InvalidHarnessPresetError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "production" | "prod" | "default" => Ok(Self::Production),
+            "eval" | "eval-container" | "eval_container" => Ok(Self::EvalContainer),
+            other => Err(InvalidHarnessPresetError(other.to_owned())),
+        }
+    }
+}
+
 impl HarnessPreset {
     /// Parses a CLI or environment preset selector (`"production"` or `"eval"`).
     ///
     /// # Errors
     ///
-    /// Returns a human-readable error message when `raw` does not match a known preset.
-    pub fn parse_str(raw: &str) -> Result<Self, String> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "production" | "prod" | "default" => Ok(Self::Production),
-            "eval" | "eval-container" | "eval_container" => Ok(Self::EvalContainer),
-            other => Err(format!(
-                "invalid harness preset {other:?}: expected `production` or `eval`"
-            )),
-        }
+    /// Returns [`InvalidHarnessPresetError`] when `raw` does not match a known preset.
+    pub fn parse_str(raw: &str) -> Result<Self, InvalidHarnessPresetError> {
+        raw.parse()
     }
 }
 

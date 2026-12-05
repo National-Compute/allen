@@ -630,12 +630,10 @@ fn parse_loose_record(val: &Value, default_provider: Option<&str>) -> Option<Cat
         return None;
     }
     let native = NativeProviderId::from_alias(provider);
-    let default_api = native
-        .map(|p| p.spec().api)
-        .unwrap_or(WireProtocol::OpenAiCompletions);
-    let default_base = native
-        .map(|p| p.spec().default_base_url)
-        .unwrap_or("https://openrouter.ai/api/v1");
+    let default_api = native.map_or(WireProtocol::OpenAiCompletions, |p| p.spec().api);
+    let default_base = native.map_or("https://openrouter.ai/api/v1", |p| {
+        p.spec().default_base_url
+    });
     let api = match obj.get("api") {
         Some(v) => {
             let raw = v.as_str()?.trim();
@@ -663,16 +661,15 @@ fn parse_loose_record(val: &Value, default_provider: Option<&str>) -> Option<Cat
         .get("reasoning")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let input = obj
-        .get("input")
-        .and_then(Value::as_array)
-        .map(|arr| {
+    let input = obj.get("input").and_then(Value::as_array).map_or_else(
+        || vec!["text".to_owned()],
+        |arr| {
             arr.iter()
                 .filter_map(Value::as_str)
                 .map(str::to_owned)
                 .collect()
-        })
-        .unwrap_or_else(|| vec!["text".to_owned()]);
+        },
+    );
     let cost = obj
         .get("cost")
         .and_then(|c| serde_json::from_value(c.clone()).ok())

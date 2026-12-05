@@ -125,7 +125,7 @@ async fn run_one(url: &HttpUrl, mode: TransportMode) -> Result<Sample, String> {
         .await
         .map_err(|e| e.into_message())?;
     let timings = stream.timings.clone();
-    let _ = stream.read_all().await?;
+    let _ = stream.read_all().await.map_err(|e| e.to_string())?;
     Ok(Sample {
         timings,
         full_body: start.elapsed(),

@@ -377,7 +377,7 @@ impl ActionDescriptor {
         }
         let args_str = serde_json::to_string(arguments).unwrap_or_default();
         hasher.update(args_str.as_bytes());
-        hex_digest(hasher.finalize().as_slice())
+        allen_types::text::hex_lower(hasher.finalize().as_slice())
     }
 }
 
@@ -445,6 +445,7 @@ impl PolicyCeiling {
     /// assert_eq!(child.max_spend, Some(MicroUsd::from_usd(2.0)?));
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
+    #[allow(clippy::needless_pass_by_value)]
     pub fn try_new(
         role: ExecutionRole,
         allowed_effects: Vec<EffectClass>,
@@ -588,9 +589,8 @@ impl PolicyCeiling {
 
 fn role_permits_effect(caps: RoleCapabilities, effect: EffectClass) -> bool {
     match effect {
-        EffectClass::WriteFs => caps.can_mutate_workspace,
+        EffectClass::WriteFs | EffectClass::SpawnProcess => caps.can_mutate_workspace,
         EffectClass::Delegate => caps.can_spawn_children,
-        EffectClass::SpawnProcess => caps.can_mutate_workspace,
         EffectClass::NetworkWrite => !caps.is_independent_gate,
         EffectClass::ReadFs | EffectClass::NetworkRead | EffectClass::HumanApproval => true,
     }
@@ -1159,6 +1159,7 @@ impl FrozenQualification {
     /// qual.validate("sha256:abc123")?;
     /// # Ok::<(), allen_policy::policy::PolicyError>(())
     /// ```
+    #[allow(clippy::needless_pass_by_value)]
     pub fn try_new(
         subject_id: impl Into<String>,
         subject_actor_id: impl Into<String>,
@@ -1375,6 +1376,7 @@ impl HandoffArtifact {
     /// or `target` fails [`HandoffTarget::validate`], or
     /// [`PolicyError::RoleViolation`] if `target` pairs a non-gate role with
     /// [`HandoffTarget::Gate`].
+    #[allow(clippy::needless_pass_by_value)]
     pub fn try_new(
         from_role: ExecutionRole,
         target: HandoffTarget,
@@ -1696,15 +1698,6 @@ impl CampaignGrant {
             None => Ok(()),
         }
     }
-}
-
-fn hex_digest(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        use std::fmt::Write as _;
-        let _ = write!(out, "{b:02x}");
-    }
-    out
 }
 
 #[cfg(test)]

@@ -447,15 +447,10 @@ fn advance_owner_fence(cur_epoch: i64) -> Result<(OwnerFence, i64), StoreError> 
 }
 
 fn sha256_hex(sql: &str) -> String {
-    let digest = Sha256::digest(sql.as_bytes());
-    let mut out = String::with_capacity(64);
-    for b in digest {
-        use std::fmt::Write as _;
-        let _ = write!(out, "{b:02x}");
-    }
-    out
+    allen_types::text::hex_lower(&Sha256::digest(sql.as_bytes()))
 }
 
+#[allow(clippy::needless_pass_by_value)]
 fn db_err(e: sqlx::Error) -> StoreError {
     if let sqlx::Error::Database(ref db_err) = e
         && matches!(db_err.code().as_deref(), Some("1555" | "2067"))

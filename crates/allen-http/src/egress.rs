@@ -8,7 +8,7 @@
 //! strips sensitive headers on cross-origin redirects, and enforces explicit timeouts and
 //! response size limits.
 
-use crate::client::ReadBodyError;
+use crate::client::HttpBodyError;
 use crate::pool::{
     RequestTimings, TransportError, TransportMode, TransportRequest, execute_http_request,
 };
@@ -381,24 +381,51 @@ fn is_obfuscated_numeric_ipv4(host: &str) -> bool {
         && trimmed.parse::<std::net::Ipv4Addr>().is_err()
 }
 
+/// Validation error returned by [`validate_public_http_url`].
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+pub enum PublicUrlError {
+    /// Input URL failed syntactic or scheme validation.
+    #[error(transparent)]
+    InvalidUrl(#[from] InvalidUrlError),
+    /// Hostname targets a local or internal domain (`localhost`, `.local`, `.internal`).
+    #[error("refused private or internal host '{host}'")]
+    PrivateHost {
+        /// The rejected hostname.
+        host: String,
+    },
+    /// Literal IP address falls outside globally routable public unicast ranges.
+    #[error("refused non-public IP address '{ip}'")]
+    NonPublicIp {
+        /// The rejected IP address.
+        ip: IpAddr,
+    },
+    /// Hostname matches an obfuscated numeric IPv4 encoding (decimal, hex, or octal).
+    #[error("refused obfuscated numeric IP host '{host}'")]
+    ObfuscatedNumericIp {
+        /// The rejected host string.
+        host: String,
+    },
+}
+
 /// Validates that `raw` is a syntactically well-formed `http://` or `https://` [`HttpUrl`]
 /// whose host is not an internal hostname, obfuscated numeric IP, or literal non-public IP.
 ///
 /// # Errors
 ///
-/// Returns a human-readable validation error if `raw` violates any scheme, host, or SSRF guard.
-pub fn validate_public_http_url(raw: &str) -> Result<HttpUrl, String> {
-    let url = HttpUrl::try_new(raw).map_err(|e| e.to_string())?;
+/// Returns [`PublicUrlError`] if `raw` violates any scheme, host, or SSRF guard.
+pub fn validate_public_http_url(raw: &str) -> Result<HttpUrl, PublicUrlError> {
+    let url = HttpUrl::try_new(raw)?;
     let host = url.host();
     if is_forbidden_hostname(&host) {
-        return Err(format!("refused private or internal host '{host}'"));
+        return Err(PublicUrlError::PrivateHost { host });
     }
     if let Ok(ip) = host.parse::<IpAddr>() {
         if !is_public_ip(ip) {
-            return Err(format!("refused non-public IP address '{ip}'"));
+            return Err(PublicUrlError::NonPublicIp { ip });
         }
     } else if is_obfuscated_numeric_ipv4(&host) {
-        return Err(format!("refused obfuscated numeric IP host '{host}'"));
+        return Err(PublicUrlError::ObfuscatedNumericIp { host });
     }
     Ok(url)
 }
@@ -541,11 +568,11 @@ async fn single_pinned_request(
         return Ok((status, resp_headers, Vec::new(), timings));
     }
 
-    let decoded = stream.read_all_typed().await.map_err(|err| match err {
-        ReadBodyError::Timeout => SafeHttpError::ReadTimeout,
-        ReadBodyError::TooLarge { max_bytes, .. } => SafeHttpError::ResponseTooLarge { max_bytes },
-        ReadBodyError::Malformed(msg) => SafeHttpError::MalformedResponse(msg),
-        ReadBodyError::Io(e) => SafeHttpError::ReadFailed(e),
+    let decoded = stream.read_all().await.map_err(|err| match err {
+        HttpBodyError::Timeout => SafeHttpError::ReadTimeout,
+        HttpBodyError::TooLarge { max_bytes, .. } => SafeHttpError::ResponseTooLarge { max_bytes },
+        HttpBodyError::Malformed(msg) => SafeHttpError::MalformedResponse(msg),
+        HttpBodyError::Io(e) => SafeHttpError::ReadFailed(e),
     })?;
     Ok((status, resp_headers, decoded, timings))
 }

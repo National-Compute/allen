@@ -651,11 +651,9 @@ pub fn load_instructions_runtime_settings(
     if let Some(prompt) = lookup("instructions.basePrompt").and_then(Value::as_str) {
         let trimmed = prompt.trim();
         if !trimmed.is_empty() {
-            let mut end = trimmed.len().min(MAX_BASE_PROMPT_BYTES);
-            while end > 0 && !trimmed.is_char_boundary(end) {
-                end -= 1;
-            }
-            out.base_prompt = trimmed[..end].to_owned();
+            allen_types::text::truncate_utf8_prefix(trimmed, MAX_BASE_PROMPT_BYTES)
+                .0
+                .clone_into(&mut out.base_prompt);
         }
     }
     if let Some(b) = lookup("skills.inheritHostSkills").and_then(Value::as_bool) {
@@ -802,7 +800,7 @@ pub fn parse_skill_frontmatter(fallback_name: &str, content: &str) -> (String, O
                         continue;
                     }
                     if key.eq_ignore_ascii_case("name") {
-                        name = val.to_owned();
+                        val.clone_into(&mut name);
                     } else if key.eq_ignore_ascii_case("description") {
                         description = Some(val.to_owned());
                     }

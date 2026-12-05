@@ -204,8 +204,7 @@ pub fn parse_todo_items(args: &Value) -> Result<Vec<TodoItem>, ToolDescribeError
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| format!("todo-{}", idx + 1));
+            .map_or_else(|| format!("todo-{}", idx + 1), str::to_owned);
         rows.push(TodoItem {
             id,
             label: label.chars().take(240).collect(),
@@ -267,7 +266,7 @@ impl Tool for TodoTool {
             };
             {
                 let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-                *guard = rows.clone();
+                (*guard).clone_from(&rows);
             }
             let summary = json!({
                 "ok": true,

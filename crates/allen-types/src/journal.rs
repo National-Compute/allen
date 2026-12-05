@@ -122,18 +122,13 @@ impl StateMachineImpl for EffectMachine {
     fn transition(state: &EffectState, input: &EffectEvent) -> Option<EffectState> {
         match (state, input) {
             (EffectState::Prepared, EffectEvent::Claim) => Some(EffectState::Claimed),
-            (EffectState::Prepared, EffectEvent::FailBeforeDispatch) => {
+            (EffectState::Prepared | EffectState::Claimed, EffectEvent::FailBeforeDispatch)
+            | (EffectState::Unknown, EffectEvent::ReconcileAbsent) => {
                 Some(EffectState::FailedBeforeDispatch)
             }
-            (EffectState::Claimed, EffectEvent::Observe) => Some(EffectState::Observed),
-            (EffectState::Claimed, EffectEvent::FailBeforeDispatch) => {
-                Some(EffectState::FailedBeforeDispatch)
-            }
+            (EffectState::Claimed, EffectEvent::Observe)
+            | (EffectState::Unknown, EffectEvent::ReconcileObserved) => Some(EffectState::Observed),
             (EffectState::Claimed, EffectEvent::RecoverCrash) => Some(EffectState::Unknown),
-            (EffectState::Unknown, EffectEvent::ReconcileObserved) => Some(EffectState::Observed),
-            (EffectState::Unknown, EffectEvent::ReconcileAbsent) => {
-                Some(EffectState::FailedBeforeDispatch)
-            }
             _ => None,
         }
     }

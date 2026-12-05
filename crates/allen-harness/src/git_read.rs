@@ -1640,10 +1640,10 @@ async fn execute_private_github_write(
         }
         GithubWriteAction::IssueComment | GithubWriteAction::PrComment => {
             let number = call.number.unwrap_or(0);
-            let resource = match call.action {
-                GithubWriteAction::IssueComment => "issue",
-                GithubWriteAction::PrComment => "pr",
-                _ => "issue",
+            let resource = if matches!(call.action, GithubWriteAction::PrComment) {
+                "pr"
+            } else {
+                "issue"
             };
             let args = vec![
                 resource.to_owned(),
@@ -2111,11 +2111,8 @@ fn cap_utf8_output(text: &str, max_bytes: usize, already_truncated: bool) -> (St
     }
     const NOTICE: &str = "\n\n[output truncated at 64 KiB]";
     let budget = max_bytes.saturating_sub(NOTICE.len());
-    let mut end = text.len().min(budget);
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    let slice = &text[..end];
+    let (slice, _) = allen_types::text::truncate_utf8_prefix(text, budget);
+    let end = slice.len();
     let clean_end = slice
         .rfind('\n')
         .filter(|nl| end.saturating_sub(*nl) <= 256)

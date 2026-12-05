@@ -14,12 +14,12 @@ description = "Pure wasm32-ready separation-of-duties policy gates, spend guardr
 
 [dependencies]
 allen-types = { version = "1.2.0", path = "../allen-types" }
-schemars = { version = "1.2", optional = true }
-serde = { version = "1.0", features = ["derive"] }
-serde_json = { version = "1.0", features = ["float_roundtrip"] }
-sha2 = "0.11"
-strum = { version = "0.27", features = ["derive"] }
-thiserror = "2.0"
+schemars = { workspace = true, optional = true }
+serde.workspace = true
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+sha2.workspace = true
+strum.workspace = true
+thiserror.workspace = true
 
 [features]
 default = []

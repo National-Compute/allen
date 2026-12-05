@@ -27,14 +27,14 @@ pub mod egress;
 mod pool;
 
 pub use client::{
-    HttpProxyConfig, HttpResponseParts, HttpResponseStream, HttpStreamError, ProxyEnv,
-    install_default_tls_provider, open_http_stream_classified,
+    HttpBodyError, HttpProxyConfig, HttpResponseParts, HttpResponseStream, HttpStreamError,
+    ProxyEnv, install_default_tls_provider, open_http_stream_classified,
     open_http_stream_classified_with_proxy, open_http_stream_with_mode,
     open_http_stream_with_timeouts, send_http_request,
 };
 pub use egress::{
-    EgressPolicy, HttpMethod, InvalidHttpMethodError, SafeHttpConfig, SafeHttpError,
-    SafeHttpResponse, is_forbidden_hostname, is_public_ip, safe_http_request,
+    EgressPolicy, HttpMethod, InvalidHttpMethodError, PublicUrlError, SafeHttpConfig,
+    SafeHttpError, SafeHttpResponse, is_forbidden_hostname, is_public_ip, safe_http_request,
     validate_public_http_url,
 };
 pub use pool::{HttpVersion, RequestTimings, TransportMode, clear_http_connection_pool};

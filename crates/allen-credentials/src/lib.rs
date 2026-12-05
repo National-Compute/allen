@@ -60,6 +60,7 @@
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 pub mod codex;
 pub mod profile_store;
@@ -413,7 +414,7 @@ impl fmt::Debug for LayeredCredentialProvider {
             .field("org_file", &self.org_file)
             .field("fallback_file", &self.fallback_file)
             .field("codex_auth_file", &self.codex_auth_file)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 

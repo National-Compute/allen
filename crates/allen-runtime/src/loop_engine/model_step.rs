@@ -467,14 +467,13 @@ impl<S: AgentStore + 'static> SessionRuntime<S> {
                         maybe_ev = stream.next() => {
                             let Some(ev) = maybe_ev else { break; };
                             match ev {
-                                StreamEvent::Start => {}
+                                StreamEvent::Start | StreamEvent::ToolCallDelta { .. } => {}
                                 StreamEvent::TextDelta(delta) => {
                                     self.events.emit(RuntimeEvent::TextDelta { delta });
                                 }
                                 StreamEvent::ThinkingDelta(delta) => {
                                     self.events.emit(RuntimeEvent::ThinkingDelta { delta });
                                 }
-                                StreamEvent::ToolCallDelta { .. } => {}
                                 StreamEvent::Done(resp) => {
                                     attempt_resp = Some(resp);
                                 }

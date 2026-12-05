@@ -123,28 +123,50 @@ impl fmt::Debug for HttpResponseStream {
             .field("content_length", &self.content_length)
             .field("body_read", &self.body_read)
             .field("eof", &self.eof)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
-pub(crate) enum ReadBodyError {
-    Timeout,
-    TooLarge {
-        max_bytes: usize,
-        content_length: Option<u64>,
-    },
-    Malformed(String),
-    Io(std::io::Error),
+fn format_too_large(max_bytes: usize, content_length: Option<u64>) -> String {
+    match content_length {
+        Some(cl) => {
+            format!("upstream response Content-Length {cl} exceeds max_response_bytes {max_bytes}")
+        }
+        None => format!("upstream response body exceeds max_response_bytes {max_bytes}"),
+    }
 }
 
-fn classify_hyper_body_error(err: hyper::Error) -> ReadBodyError {
+/// Failure reading or decoding an HTTP response body stream.
+#[non_exhaustive]
+#[derive(Debug, Error)]
+pub enum HttpBodyError {
+    /// Waiting for the next body chunk exceeded `chunk_idle_timeout`.
+    #[error("upstream response body timed out")]
+    Timeout,
+    /// Declared `Content-Length` or decoded body bytes exceeded `max_response_bytes`.
+    #[error("{}", format_too_large(*max_bytes, *content_length))]
+    TooLarge {
+        /// Configured byte cap (`HttpTimeouts::max_response_bytes`).
+        max_bytes: usize,
+        /// Upstream `Content-Length`, if declared upfront.
+        content_length: Option<u64>,
+    },
+    /// Upstream returned truncated, closed, or malformed HTTP framing.
+    #[error("{0}")]
+    Malformed(String),
+    /// Underlying transport read error.
+    #[error("read response failed: {0}")]
+    Io(#[source] std::io::Error),
+}
+
+fn classify_hyper_body_error(err: hyper::Error) -> HttpBodyError {
     if err.is_parse()
         || err.is_parse_status()
         || err.is_incomplete_message()
         || err.is_closed()
         || err.is_canceled()
     {
-        return ReadBodyError::Malformed(err.to_string());
+        return HttpBodyError::Malformed(err.to_string());
     }
     if let Some(io_err) = err
         .source()
@@ -152,12 +174,12 @@ fn classify_hyper_body_error(err: hyper::Error) -> ReadBodyError {
     {
         return match io_err.kind() {
             std::io::ErrorKind::InvalidData | std::io::ErrorKind::UnexpectedEof => {
-                ReadBodyError::Malformed(format!("{err}: {io_err}"))
+                HttpBodyError::Malformed(format!("{err}: {io_err}"))
             }
-            _ => ReadBodyError::Io(std::io::Error::new(io_err.kind(), io_err.to_string())),
+            _ => HttpBodyError::Io(std::io::Error::new(io_err.kind(), io_err.to_string())),
         };
     }
-    ReadBodyError::Io(std::io::Error::other(err))
+    HttpBodyError::Io(std::io::Error::other(err))
 }
 
 impl HttpResponseStream {
@@ -226,14 +248,14 @@ impl HttpResponseStream {
             .is_some_and(|v| v.to_ascii_lowercase().contains("text/event-stream"))
     }
 
-    async fn next_frame_data(&mut self) -> Result<Option<Bytes>, ReadBodyError> {
+    async fn next_frame_data(&mut self) -> Result<Option<Bytes>, HttpBodyError> {
         loop {
             if self.eof {
                 return Ok(None);
             }
             let frame_res = tokio::time::timeout(self.chunk_idle_timeout, self.body.frame())
                 .await
-                .map_err(|_| ReadBodyError::Timeout)?;
+                .map_err(|_| HttpBodyError::Timeout)?;
             match frame_res {
                 None => {
                     self.finish_h1_return();
@@ -262,27 +284,25 @@ impl HttpResponseStream {
     ///
     /// # Errors
     ///
-    /// Returns an error string on idle timeout, I/O error, premature truncation, or malformed
+    /// Returns [`HttpBodyError`] on idle timeout, I/O error, premature truncation, or malformed
     /// chunked transfer framing.
-    pub async fn next_chunk(&mut self) -> Result<Option<Vec<u8>>, String> {
+    pub async fn next_chunk(&mut self) -> Result<Option<Vec<u8>>, HttpBodyError> {
         self.next_frame_data()
             .await
             .map(|opt| opt.map(|bytes| bytes.to_vec()))
-            .map_err(|err| match err {
-                ReadBodyError::Timeout => "upstream response body timed out".to_owned(),
-                ReadBodyError::TooLarge { max_bytes, .. } => {
-                    format!("upstream response body exceeds max_response_bytes {max_bytes}")
-                }
-                ReadBodyError::Malformed(msg) => msg,
-                ReadBodyError::Io(e) => format!("read response failed: {e}"),
-            })
     }
 
-    pub(crate) async fn read_all_typed(mut self) -> Result<Vec<u8>, ReadBodyError> {
+    /// Reads the entire remaining response body into memory, enforcing `max_response_bytes`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HttpBodyError::TooLarge`] if the declared or decoded body exceeds
+    /// `max_response_bytes`, or [`HttpBodyError`] on timeout, framing error, or I/O error.
+    pub async fn read_all(mut self) -> Result<Vec<u8>, HttpBodyError> {
         if let Some(cl) = self.content_length
             && cl > self.max_response_bytes as u64
         {
-            return Err(ReadBodyError::TooLarge {
+            return Err(HttpBodyError::TooLarge {
                 max_bytes: self.max_response_bytes,
                 content_length: Some(cl),
             });
@@ -290,7 +310,7 @@ impl HttpResponseStream {
         let mut out = Vec::new();
         while let Some(chunk) = self.next_frame_data().await? {
             if out.len().saturating_add(chunk.len()) > self.max_response_bytes {
-                return Err(ReadBodyError::TooLarge {
+                return Err(HttpBodyError::TooLarge {
                     max_bytes: self.max_response_bytes,
                     content_length: None,
                 });
@@ -298,30 +318,6 @@ impl HttpResponseStream {
             out.extend_from_slice(&chunk);
         }
         Ok(out)
-    }
-
-    /// Reads the entire remaining response body into memory, enforcing `max_response_bytes`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error string if the declared or decoded body exceeds `max_response_bytes`
-    /// or if reading the stream fails.
-    pub async fn read_all(self) -> Result<Vec<u8>, String> {
-        self.read_all_typed().await.map_err(|err| match err {
-            ReadBodyError::TooLarge {
-                max_bytes,
-                content_length: Some(cl),
-            } => format!(
-                "upstream response Content-Length {cl} exceeds max_response_bytes {max_bytes}"
-            ),
-            ReadBodyError::TooLarge {
-                max_bytes,
-                content_length: None,
-            } => format!("upstream response body exceeds max_response_bytes {max_bytes}"),
-            ReadBodyError::Timeout => "upstream response body timed out".to_owned(),
-            ReadBodyError::Malformed(msg) => msg,
-            ReadBodyError::Io(e) => format!("read response failed: {e}"),
-        })
     }
 }
 
@@ -339,6 +335,12 @@ pub enum HttpStreamError {
     /// Failure occurred after the request was written to upstream (cost may have been incurred).
     #[error("{0}")]
     PostSend(String),
+}
+
+impl From<HttpBodyError> for HttpStreamError {
+    fn from(err: HttpBodyError) -> Self {
+        Self::PostSend(err.to_string())
+    }
 }
 
 impl HttpStreamError {
@@ -940,22 +942,19 @@ pub async fn open_http_stream_with_mode(
     .map_err(map_transport_err_to_stream_err)
 }
 
-/// Opens an HTTP/1.1 (+ optional `rustls` TLS) request stream directly with explicit [`HttpTimeouts`],
-/// returning a plain string diagnostic on failure.
+/// Opens an HTTP/1.1 (+ optional `rustls` TLS) request stream directly with explicit [`HttpTimeouts`].
 ///
 /// # Errors
 ///
-/// Returns a secret-safe error message if request setup, connect, TLS, write, or header parsing fails.
+/// Returns [`HttpStreamError`] if request setup, connect, TLS, write, or header parsing fails.
 pub async fn open_http_stream_with_timeouts(
     url: &HttpUrl,
     method: &str,
     headers: &[HeaderPair],
     body: &[u8],
     timeouts: HttpTimeouts,
-) -> Result<HttpResponseStream, String> {
-    open_http_stream_classified(url, method, headers, body, timeouts)
-        .await
-        .map_err(HttpStreamError::into_message)
+) -> Result<HttpResponseStream, HttpStreamError> {
+    open_http_stream_classified(url, method, headers, body, timeouts).await
 }
 
 /// Sends an HTTP/1.1 (+ optional `rustls` TLS) request with default [`HttpTimeouts`] and
@@ -963,13 +962,13 @@ pub async fn open_http_stream_with_timeouts(
 ///
 /// # Errors
 ///
-/// Returns a safe diagnostic message on connection, TLS, timeout, framing, or size-limit errors.
+/// Returns [`HttpStreamError`] on connection, TLS, timeout, framing, or size-limit errors.
 pub async fn send_http_request(
     url: &HttpUrl,
     method: &str,
     headers: &[HeaderPair],
     body: &[u8],
-) -> Result<HttpResponseParts, String> {
+) -> Result<HttpResponseParts, HttpStreamError> {
     let stream =
         open_http_stream_with_timeouts(url, method, headers, body, HttpTimeouts::default()).await?;
     let status = stream.status;
@@ -1010,7 +1009,7 @@ mod tests {
         )
         .await
         .expect_err("stalled upstream must time out");
-        assert!(to_err.contains("timed out"));
+        assert!(to_err.to_string().contains("timed out"));
         assert!(started.elapsed() < Duration::from_secs(2));
         stall_task.abort();
 
@@ -1046,7 +1045,7 @@ mod tests {
         .await
         .unwrap();
         let size_err = stream.read_all().await.unwrap_err();
-        assert!(size_err.contains("max_response_bytes"));
+        assert!(size_err.to_string().contains("max_response_bytes"));
         big_task.abort();
     }
 

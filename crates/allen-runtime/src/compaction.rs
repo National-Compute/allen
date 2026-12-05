@@ -62,8 +62,7 @@ pub(crate) fn project_branch_messages(
         branch
             .iter()
             .position(|e| &e.entry_id == summarizes_up_to)
-            .map(|pos| pos + 1)
-            .unwrap_or(comp_idx + 1)
+            .map_or(comp_idx + 1, |pos| pos + 1)
     } else {
         0
     };
@@ -189,8 +188,7 @@ pub(crate) async fn build_compaction_entry(
     });
     let start_idx = prev_summary
         .and_then(|(id, _)| branch.iter().position(|e| &e.entry_id == id))
-        .map(|idx| idx + 1)
-        .unwrap_or(0);
+        .map_or(0, |idx| idx + 1);
     let uncompacted: Vec<SessionEntry> = branch[start_idx..]
         .iter()
         .filter(|e| !matches!(e.payload, SessionEntryPayload::CompactionSummary { .. }))
@@ -289,8 +287,7 @@ pub(crate) async fn build_compaction_entry(
     let to_summarize = &uncompacted[..compact_count];
     let summarizes_up_to = to_summarize
         .last()
-        .map(|e| e.entry_id.clone())
-        .unwrap_or_else(|| last_id.clone());
+        .map_or_else(|| last_id.clone(), |e| e.entry_id.clone());
 
     let base_summary = if let Some(custom) = options
         .compaction

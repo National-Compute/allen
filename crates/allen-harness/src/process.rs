@@ -1002,8 +1002,7 @@ impl LocalProcessManager {
             .shared
             .state
             .lock()
-            .map(|g| g.backoff_idx)
-            .unwrap_or(0)
+            .map_or(0, |g| g.backoff_idx)
             .min(DEFAULT_WAIT_BACKOFF_SECS.len() - 1);
         Duration::from_secs(DEFAULT_WAIT_BACKOFF_SECS[idx])
     }
@@ -1175,7 +1174,7 @@ impl ProcessManager for LocalProcessManager {
             let mut merged_env = shared.config.allowlisted_env.clone();
             for (k, v) in &req.allowlisted_env {
                 if let Some(existing) = merged_env.iter_mut().find(|(ek, _)| ek == k) {
-                    existing.1 = v.clone();
+                    existing.1.clone_from(v);
                 } else {
                     merged_env.push((k.clone(), v.clone()));
                 }
@@ -1727,8 +1726,7 @@ impl ProcessManager for LocalProcessManager {
         self.shared
             .state
             .lock()
-            .map(|g| g.active_non_daemon_count())
-            .unwrap_or(0)
+            .map_or(0, |g| g.active_non_daemon_count())
     }
 
     fn mark_notified(&self, job_id: &str) -> bool {

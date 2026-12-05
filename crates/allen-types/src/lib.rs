@@ -12,6 +12,7 @@
 //! | --- | --- |
 //! | [`ids`] | Validated multi-tenant string identifiers ([`ids::TenantId`], [`ids::SessionId`], [`ids::RunId`], [`ids::CommandId`], [`ids::EntryId`], [`ids::EffectId`], [`ids::ModelId`], [`ids::ProviderId`]), [`ids::OwnerFence`], [`ids::SessionRevision`], and [`ids::ScopeEpochs`]. |
 //! | [`secret`] | Zero-dependency redacted [`secret::SecretString`] wrapper (`Debug`/`Display` emit `"[REDACTED]"`, never implements `Serialize`). |
+//! | [`text`] | Shared pure [`text::hex_lower`] and UTF-8 boundary [`text::truncate_utf8_prefix`] helpers. |
 //! | [`time`] | Strictly positive [`time::PositiveDuration`] wrapper for timeouts, retry intervals, and lease TTLs. |
 //! | [`http`] | Validated [`http::HttpUrl`], CRLF/NUL-safe [`http::HeaderPair`], and [`http::HttpTimeouts`]. |
 //! | [`money`] | Checked integer [`money::MicroUsd`], [`money::BasisPoints`], [`money::TokenUsage`], [`money::ModelPricing`], [`money::PricingCatalog`], [`money::SpendCategory`], and [`money::BillingClass`]. |
@@ -41,5 +42,6 @@ pub mod prelude;
 pub mod residency;
 pub mod secret;
 pub mod session;
+pub mod text;
 pub mod time;
 pub mod tool;

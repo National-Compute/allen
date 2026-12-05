@@ -222,6 +222,7 @@ fn schema_fields() -> Vec<FieldSpec> {
 
 impl SettingsService {
     /// Creates a [`SettingsService`] rooted at `agent_dir`.
+    #[must_use]
     pub fn for_agent_dir(agent_dir: impl Into<PathBuf>) -> Self {
         Self {
             agent_dir: agent_dir.into(),
@@ -231,6 +232,7 @@ impl SettingsService {
     /// Creates a [`SettingsService`] when `agent_dir` is an absolute path, ignoring `_repo_root`.
     ///
     /// Returns `None` if `agent_dir` is relative.
+    #[must_use]
     pub fn from_repo(_repo_root: &Path, agent_dir: &Path) -> Option<Self> {
         if !agent_dir.is_absolute() {
             return None;

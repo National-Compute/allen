@@ -203,18 +203,18 @@ pub(super) async fn stream_openai_responses_live(
                                 .and_then(|v| v.as_str())
                                 && !cid.is_empty()
                             {
-                                entry.0 = cid.to_owned();
+                                cid.clone_into(&mut entry.0);
                             }
                             if let Some(name) = val.pointer("/item/name").and_then(|v| v.as_str())
                                 && !name.is_empty()
                             {
-                                entry.1 = name.to_owned();
+                                name.clone_into(&mut entry.1);
                             }
                             if entry.2.is_empty()
                                 && let Some(args) =
                                     val.pointer("/item/arguments").and_then(|v| v.as_str())
                             {
-                                entry.2 = args.to_owned();
+                                args.clone_into(&mut entry.2);
                             }
                         }
                         Some("message") => {
@@ -775,18 +775,18 @@ pub(crate) fn parse_openai_responses_sse(
                             .and_then(|v| v.as_str())
                             && !cid.is_empty()
                         {
-                            entry.0 = cid.to_owned();
+                            cid.clone_into(&mut entry.0);
                         }
                         if let Some(name) = val.pointer("/item/name").and_then(|v| v.as_str())
                             && !name.is_empty()
                         {
-                            entry.1 = name.to_owned();
+                            name.clone_into(&mut entry.1);
                         }
                         if entry.2.is_empty()
                             && let Some(args) =
                                 val.pointer("/item/arguments").and_then(|v| v.as_str())
                         {
-                            entry.2 = args.to_owned();
+                            args.clone_into(&mut entry.2);
                         }
                     }
                     Some("message") => {
@@ -831,7 +831,7 @@ pub(crate) fn parse_openai_responses_sse(
             }
             "response.completed" | "response.done" | "response.incomplete" => {
                 if let Some(m) = val.pointer("/response/model").and_then(|v| v.as_str()) {
-                    model_id = m.to_owned();
+                    m.clone_into(&mut model_id);
                 }
                 if let Some(u) = val.pointer("/response/usage") {
                     usage = parse_openai_responses_usage(u);

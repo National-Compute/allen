@@ -4,7 +4,7 @@ HTTP/1.1 + HTTP/2 + `rustls` (`aws-lc-rs`, post-quantum `X25519MLKEM768`) connec
 
 - **Boundary:** `#![forbid(unsafe_code)]`, `#![warn(missing_docs)]`, depends only on [`allen-types`](https://crates.io/crates/allen-types) plus Tokio/`hyper`/`rustls`/`httparse`/`url`/`base64`, zero LLM dialect or persistence dependencies.
 - **Specification:** [Layer 1 — Persistence, Transport & Protocol](https://github.com/National-Compute/allen/blob/main/docs/standard/layer-1-store.md)
-- **Modules:** `client` (`open_http_stream_classified`, `open_http_stream_classified_with_proxy`, `open_http_stream_with_mode`, `send_http_request`, `HttpResponseStream`, `HttpProxyConfig`, `ProxyEnv`, `install_default_tls_provider`), `egress` (`safe_http_request`, `is_public_ip`, `EgressPolicy`, `SafeHttpConfig`, `SafeHttpError`, `SafeHttpResponse`, `HttpMethod`), crate-root timing/pool exports (`RequestTimings`, `TransportMode`, `HttpVersion`, `clear_http_connection_pool`).
+- **Modules:** `client` (`open_http_stream_classified`, `open_http_stream_classified_with_proxy`, `open_http_stream_with_mode`, `send_http_request`, `HttpBodyError`, `HttpResponseStream`, `HttpProxyConfig`, `ProxyEnv`, `install_default_tls_provider`), `egress` (`safe_http_request`, `validate_public_http_url`, `is_public_ip`, `EgressPolicy`, `PublicUrlError`, `SafeHttpConfig`, `SafeHttpError`, `SafeHttpResponse`, `HttpMethod`), crate-root timing/pool exports (`RequestTimings`, `TransportMode`, `HttpVersion`, `clear_http_connection_pool`).
 - **License:** Dual-licensed under [MIT](https://github.com/National-Compute/allen/blob/main/LICENSE-MIT) OR [Apache-2.0](https://github.com/National-Compute/allen/blob/main/LICENSE-APACHE)
 
 ## Verification

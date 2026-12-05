@@ -1008,11 +1008,11 @@ async fn execute_openai_chat_completion(
         })?;
     let (status, _resp_headers, resp_body) = send_http_request(&url, "POST", &headers, &body_bytes)
         .await
-        .map_err(|msg| ProviderError {
+        .map_err(|err| ProviderError {
             kind: ProviderErrorKind::TransientUpstream,
             http_status: None,
             retry_after: None,
-            safe_message: msg,
+            safe_message: err.into_message(),
         })?;
 
     if status == 402 {

@@ -101,7 +101,7 @@ impl<S: AgentStore + 'static> SessionRuntime<S> {
     ) -> Result<Option<SessionEntry>, StoreError> {
         let payload = match control {
             ControlAction::SetModel { provider, model_id } => {
-                state.model_id = model_id.clone();
+                state.model_id.clone_from(&model_id);
                 Some(SessionEntryPayload::ModelChange { provider, model_id })
             }
             ControlAction::SetThinking { level } => {

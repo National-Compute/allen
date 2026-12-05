@@ -601,6 +601,7 @@ pub struct CodexOAuthRefresher {
 impl CodexOAuthRefresher {
     /// Creates a refresher targeting the default OpenAI OAuth endpoint (`https://auth.openai.com/oauth/token`).
     #[must_use]
+    #[allow(clippy::expect_used)]
     pub fn new() -> Self {
         Self {
             token_url: HttpUrl::try_new(CODEX_OAUTH_TOKEN_URL)

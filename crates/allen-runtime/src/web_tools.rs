@@ -167,14 +167,11 @@ fn find_ignore_ascii_case(haystack: &str, needle: &str) -> Option<usize> {
 }
 
 fn truncate_utf8(input: &str, max_bytes: usize) -> (String, bool) {
-    if input.len() <= max_bytes {
-        return (input.to_owned(), false);
+    let (prefix, truncated) = allen_types::text::truncate_utf8_prefix(input, max_bytes);
+    if !truncated {
+        return (prefix.to_owned(), false);
     }
-    let mut end = max_bytes;
-    while end > 0 && !input.is_char_boundary(end) {
-        end -= 1;
-    }
-    (format!("{}…\n[truncated]", &input[..end]), true)
+    (format!("{prefix}…\n[truncated]"), true)
 }
 
 /// SSRF-hardened `web_fetch` [`Tool`] that retrieves a public HTTP/HTTPS URL and returns
@@ -321,8 +318,7 @@ impl Tool for WebFetchTool {
             let cap = arguments
                 .get("max_bytes")
                 .and_then(Value::as_u64)
-                .map(|v| (v as usize).min(max_output_bytes))
-                .unwrap_or(max_output_bytes);
+                .map_or(max_output_bytes, |v| (v as usize).min(max_output_bytes));
             let accept = match HeaderPair::try_new(
                 "Accept",
                 "text/markdown, text/plain, text/html, application/json;q=0.9",
@@ -1150,8 +1146,7 @@ impl Tool for WebSearchTool {
             let max_results = arguments
                 .get("max_results")
                 .and_then(Value::as_u64)
-                .map(|n| n.clamp(1, 10))
-                .unwrap_or(5);
+                .map_or(5, |n| n.clamp(1, 10));
 
             let backend_res = tokio::select! {
                 biased;

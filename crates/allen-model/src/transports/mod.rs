@@ -223,8 +223,7 @@ impl StateMachineImpl for ProviderStreamMachine {
         use ProviderStreamEvent as E;
         use ProviderStreamState as S;
         match (state, event) {
-            (S::Idle, E::Begin) => Some(S::Streaming),
-            (S::Streaming, E::Chunk) => Some(S::Streaming),
+            (S::Idle, E::Begin) | (S::Streaming, E::Chunk) => Some(S::Streaming),
             (S::Streaming, E::Complete) => Some(S::Completed),
             _ => None,
         }
@@ -625,7 +624,7 @@ async fn next_chunk_or_closed(
     tokio::select! {
         biased;
         _ = tx.closed() => None,
-        res = resp.next_chunk() => Some(res),
+        res = resp.next_chunk() => Some(res.map_err(|e| e.to_string())),
     }
 }
 
@@ -828,13 +827,13 @@ async fn drive_protocol_stream(
         res = open_http_stream_with_timeouts(&url, "POST", &headers, &body_bytes, timeouts) => res,
     } {
         Ok(s) => s,
-        Err(msg) => {
+        Err(err) => {
             let _ = tx
                 .send(StreamEvent::Error(ProviderError {
                     kind: ProviderErrorKind::TransientUpstream,
                     http_status: None,
                     retry_after: None,
-                    safe_message: msg,
+                    safe_message: err.into_message(),
                 }))
                 .await;
             return;
@@ -896,13 +895,13 @@ async fn drive_protocol_stream(
                 res = resp_stream.read_all() => res,
             } {
                 Ok(b) => b,
-                Err(msg) => {
+                Err(err) => {
                     let _ = tx
                         .send(StreamEvent::Error(ProviderError {
                             kind: ProviderErrorKind::TransientUpstream,
                             http_status: None,
                             retry_after: None,
-                            safe_message: msg,
+                            safe_message: err.to_string(),
                         }))
                         .await;
                     return;
