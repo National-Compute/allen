@@ -28,6 +28,9 @@
 //! - **Interactive `ask` and `todo` tools ([`tools`]):** Validates structured human dialogs
 //!   ([`tools::AskTool`]) and shared in-memory checklists ([`tools::TodoTool`]) before
 //!   policy authorization.
+//! - **Async process management & shell tools ([`process`]):** Runs workspace `bash`
+//!   commands through [`process::ProcessManager`] / [`process::LocalProcessManager`] with
+//!   process-group isolation, automatic backgrounding, and [`process::JobsTool`] supervision.
 //! - **Deterministic profile layout ([`profile`]), settings ([`settings`]), and catalog ([`model_catalog`]):**
 //!   Resolves validated organization and per-user profile paths and seeds non-secret defaults
 //!   (`settings.json`, `models.json`, `models-store.json`) without copying `auth.json`.
@@ -73,6 +76,9 @@
 //!   and [`mcp::load_profile_mcp_tools_with_config`].
 //! - [`pricing`]: [`pricing::catalog_cost_to_model_pricing`] and
 //!   [`pricing::build_profile_pricing_catalog`].
+//! - [`process`]: [`process::ProcessManager`], [`process::LocalProcessManager`],
+//!   [`process::BashTool`], [`process::JobsTool`], [`process::BashToolConfig`], and
+//!   [`process::ProcessManagerConfig`].
 //! - [`prelude`]: Re-exports the primary types and constructors for ergonomic wiring.
 //!
 //! # Quick Start

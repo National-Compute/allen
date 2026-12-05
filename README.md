@@ -56,16 +56,16 @@ Add the Allen crates you need from [crates.io](https://crates.io) in `Cargo.toml
 
 ```toml
 [dependencies]
-allen-types = "1.1"
-allen-policy = "1.1"
-allen-store = "1.1"
-allen-model = "1.1"
-allen-runtime = "1.1"
-allen-harness = "1.1"
+allen-types = "1.2"
+allen-policy = "1.2"
+allen-store = "1.2"
+allen-model = "1.2"
+allen-runtime = "1.2"
+allen-harness = "1.2"
 tokio = { version = "1.48", features = ["rt", "macros", "sync"] }
 ```
 
-Add `allen-store-sqlite = "1.1"` when persisting sessions to SQLite instead of `InMemoryStore`.
+Add `allen-store-sqlite = "1.2"` when persisting sessions to SQLite instead of `InMemoryStore`.
 
 ### Minimal Runtime and Harness Example
 
