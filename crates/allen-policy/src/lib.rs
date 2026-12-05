@@ -11,7 +11,7 @@
 //! | --- | --- |
 //! | [`policy`] | Three-way separation of duties ([`policy::ExecutionRole`]), monotonic [`policy::PolicyCeiling`] narrowing, unforgeable [`policy::Permit`] verification, [`policy::CampaignGrant`], and [`policy::FrozenQualification`]. |
 //! | [`spend`] | [`spend::BudgetLimits`], [`spend::BudgetSnapshot`], conservative model-family pricing, sub-floor bypass rejection, and multi-scope spend guardrails. |
-//! | [`policy_codec`] | Pure chat-completions request validation/rewriting (preserving lone UTF-16 surrogates) and JSON/SSE metadata extraction. |
+//! | [`policy_codec`] | Pure chat-completions request validation/rewriting (preserving lone UTF-16 surrogates), `RequestHook`/`SettlementHook` contracts, and JSON/SSE metadata extraction. |
 //! | [`prelude`] | Convenience re-exports of the primary policy, guardrail, and codec types. |
 //!
 //! # Feature Flags

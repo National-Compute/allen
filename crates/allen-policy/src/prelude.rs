@@ -7,9 +7,10 @@ pub use crate::policy::{
     ToolIdentity,
 };
 pub use crate::policy_codec::{
-    PreparedChatRequest, RequestBody, RequestRewriteError, RequestRewritePolicy, ResponseMetadata,
-    SseMetadataAccumulator, build_provider_policy_object, extract_json_metadata,
-    extract_sse_metadata, rewrite_chat_completions_request,
+    HookRejection, PreparedChatRequest, RequestBody, RequestContext, RequestHook,
+    RequestRewriteError, RequestRewritePolicy, ResponseMetadata, SettledCallEvent,
+    SettledCallOutcome, SettlementHook, SseMetadataAccumulator, build_provider_policy_object,
+    extract_json_metadata, extract_sse_metadata, rewrite_chat_completions_request,
 };
 pub use crate::spend::{
     BudgetLimits, BudgetScope, BudgetSnapshot, BurnRateSample, ContainResourcesAction,

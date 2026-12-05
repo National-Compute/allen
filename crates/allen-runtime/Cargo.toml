@@ -17,11 +17,11 @@ default = []
 schemars = ["dep:schemars", "allen-types/schemars", "allen-policy/schemars"]
 
 [dependencies]
-allen-http = { version = "1.0.0", path = "../allen-http" }
-allen-model = { version = "1.0.0", path = "../allen-model" }
-allen-policy = { version = "1.0.0", path = "../allen-policy" }
-allen-store = { version = "1.0.0", path = "../allen-store" }
-allen-types = { version = "1.0.0", path = "../allen-types" }
+allen-http = { version = "1.1.0", path = "../allen-http" }
+allen-model = { version = "1.1.0", path = "../allen-model" }
+allen-policy = { version = "1.1.0", path = "../allen-policy" }
+allen-store = { version = "1.1.0", path = "../allen-store" }
+allen-types = { version = "1.1.0", path = "../allen-types" }
 futures-util = "0.3"
 getrandom = "0.4"
 schemars = { version = "1.2", optional = true }
@@ -30,7 +30,7 @@ serde_json = "1.0"
 tokio = { version = "1.48", features = ["rt-multi-thread", "macros", "sync", "time"] }
 
 [dev-dependencies]
-allen-store-sqlite = { version = "1.0.0", path = "../allen-store-sqlite" }
+allen-store-sqlite = { version = "1.1.0", path = "../allen-store-sqlite" }
 tokio = { version = "1.48", features = ["net", "io-util"] }
 
 [package.metadata.docs.rs]

@@ -6,10 +6,11 @@ use allen_policy::policy::{
     Allowlist, ApprovalPolicy, EffectClass, ExecutionRole, HandoffTarget, PolicyError,
     QualificationVerdict,
 };
+use allen_policy::policy_codec::{SettledCallEvent, SettledCallOutcome};
 use allen_policy::spend::{
     BudgetLimits, BudgetSnapshot, BurnRateSample, ScopeSpendDelta, SpendVerdict,
 };
-use allen_types::money::MicroUsd;
+use allen_types::money::{CostBasis, MicroUsd, SettledCost, TokenUsage};
 
 fn assert_json_roundtrip<T>(value: &T, expected: serde_json::Value)
 where
@@ -93,6 +94,77 @@ fn policy_and_spend_guardrail_wire_formats_are_stable() {
             "reserved_in_flight": 0,
             "committed_tokens": 1_000,
             "verdict": "allow"
+        }),
+    );
+
+    assert_json_roundtrip(
+        &SettledCallOutcome::Succeeded,
+        serde_json::json!("succeeded"),
+    );
+    assert_json_roundtrip(
+        &SettledCallOutcome::ResidencyRefused,
+        serde_json::json!("residency_refused"),
+    );
+    assert_json_roundtrip(
+        &SettledCallOutcome::UpstreamHttpError,
+        serde_json::json!("upstream_http_error"),
+    );
+    assert_json_roundtrip(
+        &SettledCallOutcome::UpstreamRedirectRefused,
+        serde_json::json!("upstream_redirect_refused"),
+    );
+    assert_json_roundtrip(
+        &SettledCallOutcome::TruncatedStream,
+        serde_json::json!("truncated_stream"),
+    );
+    assert_json_roundtrip(
+        &SettledCallOutcome::TransportError,
+        serde_json::json!("transport_error"),
+    );
+    assert_json_roundtrip(
+        &SettledCallOutcome::DownstreamStalled,
+        serde_json::json!("downstream_stalled"),
+    );
+    assert_json_roundtrip(
+        &SettledCallEvent {
+            call_id: 7,
+            started_at_ms: 1_700_000_000_000,
+            finished_at_ms: 1_700_000_000_500,
+            model_id: "openai/o3".to_owned(),
+            answering_provider: Some("OpenAI".to_owned()),
+            http_status: Some(200),
+            usage: Some(TokenUsage {
+                input_tokens: 100,
+                output_tokens: 25,
+                cache_read_tokens: 10,
+                cache_write_tokens: 0,
+            }),
+            settled: SettledCost {
+                amount: MicroUsd::try_from_micros(2_000).unwrap(),
+                basis: CostBasis::ProviderReported,
+            },
+            reserved_micro_usd: MicroUsd::try_from_micros(10_000).unwrap(),
+            outcome: SettledCallOutcome::Succeeded,
+        },
+        serde_json::json!({
+            "call_id": 7,
+            "started_at_ms": 1_700_000_000_000_i64,
+            "finished_at_ms": 1_700_000_000_500_i64,
+            "model_id": "openai/o3",
+            "answering_provider": "OpenAI",
+            "http_status": 200,
+            "usage": {
+                "input_tokens": 100,
+                "output_tokens": 25,
+                "cache_read_tokens": 10,
+                "cache_write_tokens": 0
+            },
+            "settled": {
+                "amount": 2_000,
+                "basis": "provider_reported"
+            },
+            "reserved_micro_usd": 10_000,
+            "outcome": "succeeded"
         }),
     );
 }

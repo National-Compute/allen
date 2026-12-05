@@ -17,7 +17,7 @@ default = []
 schemars = ["dep:schemars", "allen-types/schemars"]
 
 [dependencies]
-allen-types = { version = "1.0.0", path = "../allen-types" }
+allen-types = { version = "1.1.0", path = "../allen-types" }
 schemars = { version = "1.2", optional = true }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["float_roundtrip"] }
