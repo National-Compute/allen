@@ -186,28 +186,20 @@ mod tests {
     use super::*;
     use allen_model::catalog::all_builtin_fallback_models;
     use serde_json::json;
-    use std::fs;
-    use std::time::{SystemTime, UNIX_EPOCH};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    fn unique_temp_dir(label: &str) -> std::path::PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
+    fn unique_temp_dir(label: &str) -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .prefix(&format!("allen-model-catalog-{label}-"))
+            .tempdir()
             .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "allen-model-catalog-{label}-{}-{nanos}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        dir
     }
 
     #[test]
     fn empty_dir_returns_unsynced_builtin_fallback() {
         let dir = unique_temp_dir("empty");
-        let view = read_model_catalog(&dir);
+        let view = read_model_catalog(dir.path());
         assert!(!view.synced);
         let expected: Vec<String> = all_builtin_fallback_models()
             .into_iter()
@@ -220,7 +212,6 @@ mod tests {
                 "missing {spec}"
             );
         }
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -251,7 +242,7 @@ mod tests {
         });
 
         let base = format!("http://{addr}");
-        let res = sync_model_catalog(&dir, Some("openrouter"), Some(&base), None)
+        let res = sync_model_catalog(dir.path(), Some("openrouter"), Some(&base), None)
             .await
             .unwrap();
         srv.await.unwrap();
@@ -265,6 +256,5 @@ mod tests {
                 .iter()
                 .any(|m| m.spec == "openrouter/anthropic/claude-sonnet-4.5")
         );
-        let _ = fs::remove_dir_all(&dir);
     }
 }

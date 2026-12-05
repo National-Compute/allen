@@ -14,6 +14,7 @@ use allen_types::session::{ContentBlock, ThinkingLevel};
 use std::fmt;
 use std::num::{NonZeroU32, NonZeroU64};
 use std::sync::Arc;
+use thiserror::Error;
 use tokio::sync::watch;
 
 /// System prompt split into a cacheable stable prefix and an optional dynamic suffix.
@@ -183,10 +184,15 @@ impl fmt::Debug for CompactionConfig {
 
 /// Error returned when [`LeaseHeartbeat::try_new`] receives an invalid renewal cadence.
 #[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
 pub enum LeaseHeartbeatError {
     /// Renewal interval is greater than or equal to the lease TTL, so a renewal would fire
     /// after or at lease expiration.
+    #[error(
+        "lease heartbeat interval ({:?}) must be strictly less than lease TTL ({:?})",
+        .interval.get(),
+        .ttl.get()
+    )]
     IntervalNotLessThanTtl {
         /// Requested background renewal interval.
         interval: PositiveDuration,
@@ -194,21 +200,6 @@ pub enum LeaseHeartbeatError {
         ttl: PositiveDuration,
     },
 }
-
-impl fmt::Display for LeaseHeartbeatError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::IntervalNotLessThanTtl { interval, ttl } => write!(
-                f,
-                "lease heartbeat interval ({:?}) must be strictly less than lease TTL ({:?})",
-                interval.get(),
-                ttl.get()
-            ),
-        }
-    }
-}
-
-impl std::error::Error for LeaseHeartbeatError {}
 
 /// Validated background lease-renewal cadence enforcing `0 < interval < ttl`.
 ///

@@ -16,8 +16,8 @@ use allen_policy::policy::{ActionDescriptor, EffectClass, Permit, PolicyGate, To
 use allen_types::tool::ToolDeclaration;
 use futures_util::future::BoxFuture;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
 use std::sync::{Arc, PoisonError, RwLock};
+use thiserror::Error;
 
 /// Concurrency scheduling hint reported by [`Tool::mode`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,11 +32,13 @@ pub enum ExecutionMode {
 
 /// Typed argument validation error returned by [`Tool::describe`].
 #[non_exhaustive]
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum ToolDescribeError {
     /// Required JSON argument was omitted or set to `null`.
+    #[error("missing required argument '{0}'")]
     MissingArgument(&'static str),
     /// Provided JSON argument had an invalid type or value.
+    #[error("invalid argument '{name}': {reason}")]
     InvalidArgument {
         /// Parameter key from the tool's JSON schema.
         name: &'static str,
@@ -44,40 +46,18 @@ pub enum ToolDescribeError {
         reason: String,
     },
     /// Whole-payload JSON deserialization failed (for example, in [`TypedToolAdapter`]).
+    #[error("invalid arguments: {0}")]
     InvalidArguments(String),
 }
 
-impl fmt::Display for ToolDescribeError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::MissingArgument(name) => write!(f, "missing required argument '{name}'"),
-            Self::InvalidArgument { name, reason } => {
-                write!(f, "invalid argument '{name}': {reason}")
-            }
-            Self::InvalidArguments(reason) => write!(f, "invalid arguments: {reason}"),
-        }
-    }
-}
-
-impl std::error::Error for ToolDescribeError {}
-
 /// Error returned when constructing a [`StaticToolRegistry`].
 #[non_exhaustive]
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum ToolRegistryError {
     /// Two or more supplied tools declared the same [`ToolDeclaration::name`].
+    #[error("duplicate tool name '{0}'")]
     DuplicateTool(String),
 }
-
-impl fmt::Display for ToolRegistryError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::DuplicateTool(name) => write!(f, "duplicate tool name '{name}'"),
-        }
-    }
-}
-
-impl std::error::Error for ToolRegistryError {}
 
 /// Outcome returned by [`Tool::execute`], distinguishing successful (possibly truncated)
 /// tool output from policy, argument, cancellation, or backend errors.

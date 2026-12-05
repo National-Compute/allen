@@ -1294,20 +1294,14 @@ mod tests {
     use super::*;
     use allen_http::EgressPolicy;
     use allen_policy::policy::{Allowlist, ExecutionRole, PolicyCeiling, StaticPolicyGate};
-    use std::path::PathBuf;
-    use std::time::{SystemTime, UNIX_EPOCH};
     use tokio::io::AsyncReadExt;
     use tokio::net::TcpListener;
 
-    fn scratch_dir(label: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
+    fn scratch_dir(label: &str) -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .prefix(&format!("allen-mcp-{label}-"))
+            .tempdir()
             .unwrap()
-            .as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("allen-mcp-{label}-{}-{nanos}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
     }
 
     async fn read_http_request(stream: &mut tokio::net::TcpStream) -> (String, Vec<u8>) {
@@ -1484,7 +1478,8 @@ mod tests {
             saw_methods
         });
 
-        let agent_dir = scratch_dir("http");
+        let temp = scratch_dir("http");
+        let agent_dir = temp.path();
         // Org config uses a stale token; personal config overrides the duplicate key.
         std::fs::write(
             agent_dir.join("mcp.json"),
@@ -1521,7 +1516,7 @@ mod tests {
             egress: EgressPolicy::AllowPrivateLoopback,
             ..SafeHttpConfig::default()
         };
-        let loaded = load_profile_mcp_tools_with_config(&agent_dir, Some("usr-1"), cfg).await;
+        let loaded = load_profile_mcp_tools_with_config(agent_dir, Some("usr-1"), cfg).await;
         assert!(
             loaded.warnings.is_empty(),
             "warnings: {:?}",
@@ -1567,13 +1562,12 @@ mod tests {
                 "tools/call"
             ]
         );
-
-        let _ = std::fs::remove_dir_all(&agent_dir);
     }
 
     #[tokio::test]
     async fn stdio_mcp_discovers_and_calls_tools_with_isolated_env() {
-        let agent_dir = scratch_dir("stdio");
+        let temp = scratch_dir("stdio");
+        let agent_dir = temp.path();
         let script = r#"
 while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
@@ -1608,7 +1602,7 @@ done
         )
         .unwrap();
 
-        let loaded = load_profile_mcp_tools(&agent_dir, None).await;
+        let loaded = load_profile_mcp_tools(agent_dir, None).await;
         assert!(
             loaded.warnings.is_empty(),
             "warnings: {:?}",
@@ -1643,8 +1637,6 @@ done
         let output = tool.execute(args, permit, gate, cancel).await;
         assert!(!output.is_error(), "unexpected error: {}", output.text());
         assert_eq!(output.text(), "declared=tok-9988");
-
-        let _ = std::fs::remove_dir_all(&agent_dir);
     }
 
     #[test]

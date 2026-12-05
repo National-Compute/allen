@@ -59,6 +59,7 @@
 use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
 
 /// Interval in milliseconds (five minutes) between periodic goal reminders in a session runtime.
 pub const GOAL_REMINDER_INTERVAL_MS: u64 = 5 * 60 * 1000;
@@ -66,16 +67,9 @@ pub const GOAL_REMINDER_INTERVAL_MS: u64 = 5 * 60 * 1000;
 include!(concat!(env!("OUT_DIR"), "/text_catalog.rs"));
 
 /// Error returned by [`TextId::from_str`] when a string does not match any compiled catalog identifier.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
+#[error("unknown text catalog id")]
 pub struct ParseTextIdError;
-
-impl std::fmt::Display for ParseTextIdError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("unknown text catalog id")
-    }
-}
-
-impl std::error::Error for ParseTextIdError {}
 
 /// Prompt slot where a runtime inserts a rendered [`TextEntry`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -175,15 +169,19 @@ impl TextEntry {
 }
 
 /// Failure returned by [`render_with`] when a catalog entry cannot be rendered with the supplied parameters.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum RenderError {
     /// The supplied [`TextId`] had no corresponding slot in [`CATALOG`].
+    #[error("unknown text catalog entry `{0}`")]
     UnknownEntry(TextId),
     /// The entry uses [`Template::NotExtracted`] and has no inline text compiled into this module.
+    #[error("text catalog entry `{0}` is not extracted")]
     NotExtracted(TextId),
     /// The entry uses [`Template::List`] rather than [`Template::Inline`].
+    #[error("text catalog entry `{0}` is a template list, not an inline template")]
     List(TextId),
     /// The inline template referenced `{name}`, which the caller did not supply.
+    #[error("missing parameter `{name}` for text catalog entry `{id}`")]
     MissingParam {
         /// Identifier of the entry being rendered.
         id: TextId,
@@ -191,6 +189,7 @@ pub enum RenderError {
         name: String,
     },
     /// The caller supplied a parameter name not declared in the entry's [`TextEntry::params`].
+    #[error("unknown parameter `{name}` for text catalog entry `{id}`")]
     UnknownParam {
         /// Identifier of the entry being rendered.
         id: TextId,
@@ -198,33 +197,6 @@ pub enum RenderError {
         name: String,
     },
 }
-
-impl std::fmt::Display for RenderError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::UnknownEntry(id) => write!(f, "unknown text catalog entry `{id}`"),
-            Self::NotExtracted(id) => write!(f, "text catalog entry `{id}` is not extracted"),
-            Self::List(id) => write!(
-                f,
-                "text catalog entry `{id}` is a template list, not an inline template"
-            ),
-            Self::MissingParam { id, name } => {
-                write!(
-                    f,
-                    "missing parameter `{name}` for text catalog entry `{id}`"
-                )
-            }
-            Self::UnknownParam { id, name } => {
-                write!(
-                    f,
-                    "unknown parameter `{name}` for text catalog entry `{id}`"
-                )
-            }
-        }
-    }
-}
-
-impl std::error::Error for RenderError {}
 
 /// Looks up the static [`TextEntry`] for `id` in constant time.
 ///

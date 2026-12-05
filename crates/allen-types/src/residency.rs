@@ -5,8 +5,8 @@
 
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeMap;
-use std::fmt;
 use std::sync::OnceLock;
+use thiserror::Error;
 
 /// Jurisdictional data residency region for strictly enforced routing policies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -153,8 +153,20 @@ impl Default for CachePolicy {
 }
 
 /// Typed upstream provider routing preference (for example OpenRouter `provider.sort`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Hash,
+    Serialize,
+    Deserialize,
+    strum::IntoStaticStr,
+    strum::Display,
+)]
 #[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "lowercase")]
 pub enum ProviderSort {
     /// Prefer the lowest-priced upstream inference provider.
     Price,
@@ -167,18 +179,8 @@ pub enum ProviderSort {
 impl ProviderSort {
     /// Returns the lowercase wire string (`"price"`, `"throughput"`, or `"latency"`).
     #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Price => "price",
-            Self::Throughput => "throughput",
-            Self::Latency => "latency",
-        }
-    }
-}
-
-impl fmt::Display for ProviderSort {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+    pub fn as_str(self) -> &'static str {
+        self.into()
     }
 }
 
@@ -260,21 +262,14 @@ pub fn normalize_provider_identity(raw: &str) -> String {
 }
 
 /// Error returned when an answering provider fails [`ProviderPolicy::verify_answering_provider`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+#[error("{safe_message}")]
 pub struct ResidencyError {
     /// Raw answering provider name or placeholder (such as `"<missing>"`).
     pub provider: String,
     /// Secret-safe diagnostic summary suitable for logs and error responses.
     pub safe_message: String,
 }
-
-impl fmt::Display for ResidencyError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.safe_message)
-    }
-}
-
-impl std::error::Error for ResidencyError {}
 
 /// Pluggable registry mapping canonicalized provider identities to their vetted
 /// headquarters or operating [`RestrictedRegion`].

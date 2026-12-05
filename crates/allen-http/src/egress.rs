@@ -8,10 +8,11 @@
 
 use crate::client::{ResponseHeadError, build_tls_client_config, read_response_head};
 use allen_types::http::{HeaderPair, HttpTimeouts, HttpUrl, InvalidUrlError};
-use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::num::NonZeroUsize;
 use std::str::FromStr;
+use strum::VariantArray as _;
+use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -28,7 +29,18 @@ pub enum EgressPolicy {
 }
 
 /// HTTP request methods supported by [`safe_http_request`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Hash,
+    strum::IntoStaticStr,
+    strum::Display,
+    strum::VariantArray,
+)]
+#[strum(serialize_all = "UPPERCASE")]
 pub enum HttpMethod {
     /// HTTP `GET` request.
     Get,
@@ -47,15 +59,8 @@ pub enum HttpMethod {
 impl HttpMethod {
     /// Returns the uppercase HTTP method token (for example `"GET"` or `"POST"`).
     #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Get => "GET",
-            Self::Head => "HEAD",
-            Self::Post => "POST",
-            Self::Put => "PUT",
-            Self::Patch => "PATCH",
-            Self::Delete => "DELETE",
-        }
+    pub fn as_str(self) -> &'static str {
+        self.into()
     }
 
     /// Returns `true` when `Content-Length: 0` should be sent even for an empty body
@@ -66,61 +71,49 @@ impl HttpMethod {
     }
 }
 
-impl fmt::Display for HttpMethod {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
 /// Error returned when parsing an unsupported HTTP method string with [`HttpMethod::from_str`].
 #[non_exhaustive]
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+#[error("unsupported HTTP method {0:?}")]
 pub struct InvalidHttpMethodError(
     /// The unrecognized method string supplied by the caller.
     pub String,
 );
 
-impl fmt::Display for InvalidHttpMethodError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "unsupported HTTP method {:?}", self.0)
-    }
-}
-
-impl std::error::Error for InvalidHttpMethodError {}
-
 impl FromStr for HttpMethod {
     type Err = InvalidHttpMethodError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_uppercase().as_str() {
-            "GET" => Ok(Self::Get),
-            "HEAD" => Ok(Self::Head),
-            "POST" => Ok(Self::Post),
-            "PUT" => Ok(Self::Put),
-            "PATCH" => Ok(Self::Patch),
-            "DELETE" => Ok(Self::Delete),
-            _ => Err(InvalidHttpMethodError(s.to_owned())),
-        }
+        let trimmed = s.trim();
+        Self::VARIANTS
+            .iter()
+            .copied()
+            .find(|m| m.as_str().eq_ignore_ascii_case(trimmed))
+            .ok_or_else(|| InvalidHttpMethodError(s.to_owned()))
     }
 }
 
 /// Typed failure returned by [`safe_http_request`].
 #[non_exhaustive]
-#[derive(Debug)]
+#[derive(Debug, Error)]
 pub enum SafeHttpError {
     /// A redirect `Location` header could not be resolved into a valid [`HttpUrl`].
-    InvalidRedirectUrl(InvalidUrlError),
+    #[error("invalid redirect URL: {0}")]
+    InvalidRedirectUrl(#[from] InvalidUrlError),
     /// A hostname matching a forbidden local or internal suffix (`localhost`, `.local`, `.internal`) was refused under [`EgressPolicy::PublicOnly`].
+    #[error("refused private/internal hostname: {host}")]
     PrivateHostRefused {
         /// The rejected hostname.
         host: String,
     },
     /// A literal non-public IP address was refused under [`EgressPolicy::PublicOnly`].
+    #[error("refused non-public IP address: {ip}")]
     NonPublicIpRefused {
         /// The rejected IP address.
         ip: IpAddr,
     },
     /// DNS resolution for `host` yielded at least one non-public IP address under [`EgressPolicy::PublicOnly`].
+    #[error("refused DNS target {host} resolving to non-public IP {ip}")]
     DnsNonPublicIpRefused {
         /// The hostname whose DNS answer contained a non-public address.
         host: String,
@@ -128,6 +121,7 @@ pub enum SafeHttpError {
         ip: IpAddr,
     },
     /// DNS lookup failed for `host`.
+    #[error("DNS resolution failed for {host}: {source}")]
     DnsFailed {
         /// The hostname that failed to resolve.
         host: String,
@@ -135,111 +129,62 @@ pub enum SafeHttpError {
         source: std::io::Error,
     },
     /// DNS lookup succeeded but returned zero socket addresses for `host`.
+    #[error("DNS resolution returned no addresses for {host}")]
     DnsNoAddresses {
         /// The hostname with an empty DNS result.
         host: String,
     },
     /// Establishing the TCP connection exceeded [`HttpTimeouts::connect`].
+    #[error("connect timed out")]
     ConnectTimeout,
     /// Establishing the TCP connection failed with an I/O error.
-    ConnectFailed(std::io::Error),
+    #[error("connect failed: {0}")]
+    ConnectFailed(#[source] std::io::Error),
     /// Building the process `rustls` client configuration failed.
+    #[error("TLS configuration failed: {0}")]
     TlsConfig(String),
     /// The target hostname is not a valid TLS SNI server name.
+    #[error("invalid TLS server name: {host}")]
     InvalidTlsServerName {
         /// The invalid SNI hostname.
         host: String,
     },
     /// Completing the TLS handshake exceeded [`HttpTimeouts::connect`].
+    #[error("TLS handshake timed out")]
     TlsHandshakeTimeout,
     /// Completing the TLS handshake failed with an I/O or TLS error.
-    TlsHandshakeFailed(std::io::Error),
+    #[error("TLS handshake failed: {0}")]
+    TlsHandshakeFailed(#[source] std::io::Error),
     /// Writing the HTTP request exceeded [`HttpTimeouts::connect`].
+    #[error("write request timed out")]
     WriteTimeout,
     /// Writing or flushing the HTTP request failed with an I/O error.
-    WriteFailed(std::io::Error),
+    #[error("write request failed: {0}")]
+    WriteFailed(#[source] std::io::Error),
     /// Waiting for response headers or the next body chunk exceeded the configured timeout.
+    #[error("response timed out")]
     ReadTimeout,
     /// Reading from the response socket failed with an I/O error.
-    ReadFailed(std::io::Error),
+    #[error("read response failed: {0}")]
+    ReadFailed(#[source] std::io::Error),
     /// The response header block exceeded the 64 KiB safety cap.
+    #[error("response headers exceed 64 KiB")]
     HeadersTooLarge,
     /// The server returned syntactically invalid, truncated, or conflicting HTTP/1.1 framing.
+    #[error("{0}")]
     MalformedResponse(String),
     /// The decoded response body exceeded [`HttpTimeouts::max_response_bytes`].
+    #[error("response body exceeds max_response_bytes {max_bytes}")]
     ResponseTooLarge {
         /// The configured byte limit that was exceeded.
         max_bytes: usize,
     },
     /// The response chain exceeded [`SafeHttpConfig::max_redirects`] hops.
+    #[error("exceeded maximum redirect hops ({max_redirects})")]
     TooManyRedirects {
         /// The configured redirect hop limit.
         max_redirects: usize,
     },
-}
-
-impl fmt::Display for SafeHttpError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidRedirectUrl(err) => write!(f, "invalid redirect URL: {err}"),
-            Self::PrivateHostRefused { host } => {
-                write!(f, "refused private/internal hostname: {host}")
-            }
-            Self::NonPublicIpRefused { ip } => {
-                write!(f, "refused non-public IP address: {ip}")
-            }
-            Self::DnsNonPublicIpRefused { host, ip } => {
-                write!(
-                    f,
-                    "refused DNS target {host} resolving to non-public IP {ip}"
-                )
-            }
-            Self::DnsFailed { host, source } => {
-                write!(f, "DNS resolution failed for {host}: {source}")
-            }
-            Self::DnsNoAddresses { host } => {
-                write!(f, "DNS resolution returned no addresses for {host}")
-            }
-            Self::ConnectTimeout => f.write_str("connect timed out"),
-            Self::ConnectFailed(err) => write!(f, "connect failed: {err}"),
-            Self::TlsConfig(msg) => write!(f, "TLS configuration failed: {msg}"),
-            Self::InvalidTlsServerName { host } => write!(f, "invalid TLS server name: {host}"),
-            Self::TlsHandshakeTimeout => f.write_str("TLS handshake timed out"),
-            Self::TlsHandshakeFailed(err) => write!(f, "TLS handshake failed: {err}"),
-            Self::WriteTimeout => f.write_str("write request timed out"),
-            Self::WriteFailed(err) => write!(f, "write request failed: {err}"),
-            Self::ReadTimeout => f.write_str("response timed out"),
-            Self::ReadFailed(err) => write!(f, "read response failed: {err}"),
-            Self::HeadersTooLarge => f.write_str("response headers exceed 64 KiB"),
-            Self::MalformedResponse(msg) => f.write_str(msg),
-            Self::ResponseTooLarge { max_bytes } => {
-                write!(f, "response body exceeds max_response_bytes {max_bytes}")
-            }
-            Self::TooManyRedirects { max_redirects } => {
-                write!(f, "exceeded maximum redirect hops ({max_redirects})")
-            }
-        }
-    }
-}
-
-impl std::error::Error for SafeHttpError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::InvalidRedirectUrl(err) => Some(err),
-            Self::DnsFailed { source, .. }
-            | Self::ConnectFailed(source)
-            | Self::TlsHandshakeFailed(source)
-            | Self::WriteFailed(source)
-            | Self::ReadFailed(source) => Some(source),
-            _ => None,
-        }
-    }
-}
-
-impl From<InvalidUrlError> for SafeHttpError {
-    fn from(err: InvalidUrlError) -> Self {
-        Self::InvalidRedirectUrl(err)
-    }
 }
 
 /// Configuration for [`safe_http_request`], including timeouts, redirect bounds, and SSRF egress policy.
@@ -450,23 +395,17 @@ pub fn validate_public_http_url(raw: &str) -> Result<HttpUrl, String> {
 }
 
 fn resolve_redirect(base_url: &HttpUrl, location: &str) -> Result<HttpUrl, InvalidUrlError> {
-    if location.starts_with("http://") || location.starts_with("https://") {
-        return HttpUrl::try_new(location);
+    if location.bytes().any(|b| b.is_ascii_control()) {
+        return Err(InvalidUrlError::ControlCharacters);
     }
-    let scheme = base_url.scheme();
-    if let Some(rest) = location.strip_prefix("//") {
-        return HttpUrl::try_new(format!("{scheme}://{rest}"));
+    let base = url::Url::parse(base_url.as_str()).map_err(|_| InvalidUrlError::InvalidHost)?;
+    let joined = base
+        .join(location)
+        .map_err(|_| InvalidUrlError::InvalidPath)?;
+    if !matches!(joined.scheme(), "http" | "https") {
+        return Err(InvalidUrlError::UnsupportedScheme);
     }
-    let authority = base_url.host_header();
-    if location.starts_with('/') {
-        return HttpUrl::try_new(format!("{scheme}://{authority}{location}"));
-    }
-    let base_path = base_url.path();
-    let base_dir = match base_path.rfind('/') {
-        Some(idx) => &base_path[..=idx],
-        None => "/",
-    };
-    HttpUrl::try_new(format!("{scheme}://{authority}{base_dir}{location}"))
+    HttpUrl::try_new(joined.as_str())
 }
 
 async fn resolve_and_check_addr(
@@ -896,6 +835,44 @@ mod tests {
         assert!(
             !target_req.to_ascii_lowercase().contains("authorization"),
             "cross-origin redirect must strip Authorization header: {target_req}"
+        );
+    }
+
+    #[test]
+    fn resolve_redirect_handles_relative_forms_and_rejects_unsafe_targets() {
+        let base = HttpUrl::try_new("https://example.com/v1/docs/page?foo=1").unwrap();
+
+        assert_eq!(
+            resolve_redirect(&base, "http://other.example/next")
+                .unwrap()
+                .as_str(),
+            "http://other.example/next"
+        );
+        assert_eq!(
+            resolve_redirect(&base, "//other.example/p")
+                .unwrap()
+                .as_str(),
+            "https://other.example/p"
+        );
+        assert_eq!(
+            resolve_redirect(&base, "/v2").unwrap().as_str(),
+            "https://example.com/v2"
+        );
+        assert_eq!(
+            resolve_redirect(&base, "../sibling").unwrap().as_str(),
+            "https://example.com/v1/sibling"
+        );
+        assert_eq!(
+            resolve_redirect(&base, "?page=2").unwrap().as_str(),
+            "https://example.com/v1/docs/page?page=2"
+        );
+        assert_eq!(
+            resolve_redirect(&base, "ftp://example.com/file"),
+            Err(InvalidUrlError::UnsupportedScheme)
+        );
+        assert_eq!(
+            resolve_redirect(&base, "/next\r\nEvil: 1"),
+            Err(InvalidUrlError::ControlCharacters)
         );
     }
 }

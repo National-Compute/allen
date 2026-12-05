@@ -154,6 +154,7 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::str::FromStr;
 use std::time::Duration;
+use thiserror::Error;
 
 pub use memory::InMemoryStore;
 
@@ -253,8 +254,20 @@ store_string_id!(
 ///
 /// Restricting the parameter type to this enum excludes non-terminal states
 /// (`Queued`, `Running`, `WaitingApproval`) at compile time.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Hash,
+    Serialize,
+    Deserialize,
+    strum::IntoStaticStr,
+    strum::Display,
+)]
 #[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
 pub enum TerminalRunStatus {
     /// The run reached its intended completion state without unrecovered errors.
     Completed,
@@ -280,20 +293,14 @@ impl TerminalRunStatus {
 
     /// Returns the canonical `snake_case` wire and database representation of this status.
     #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        self.as_run_status().as_str()
+    pub fn as_str(self) -> &'static str {
+        self.into()
     }
 }
 
 impl From<TerminalRunStatus> for RunStatus {
     fn from(status: TerminalRunStatus) -> Self {
         status.as_run_status()
-    }
-}
-
-impl fmt::Display for TerminalRunStatus {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
     }
 }
 
@@ -523,13 +530,16 @@ pub struct LoadedBranch {
 
 /// Failure returned by [`AgentStore`] operations across all backends.
 #[non_exhaustive]
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum StoreError {
     /// A referenced session, run, entry, or effect does not exist.
+    #[error("{0}")]
     NotFound(String),
     /// A caller supplied a tenant or session scope that does not match the target record.
+    #[error("tenant mismatch")]
     TenantMismatch,
     /// The supplied [`LeaseToken`] carries an older [`OwnerFence`] than the persisted run.
+    #[error("stale owner fence: expected {expected}, actual {actual}")]
     StaleFence {
         /// Fence carried by the caller's stale [`LeaseToken`].
         expected: OwnerFence,
@@ -537,6 +547,7 @@ pub enum StoreError {
         actual: OwnerFence,
     },
     /// Optimistic compare-and-swap in [`CommandStore::commit_step`] observed a newer revision.
+    #[error("session revision conflict: expected {expected}, actual {actual}")]
     RevisionConflict {
         /// Revision expected by the caller's [`StepCommit`].
         expected: SessionRevision,
@@ -544,56 +555,23 @@ pub enum StoreError {
         actual: SessionRevision,
     },
     /// Another owner holds an unexpired lease on the target session or run.
+    #[error("lease held by another owner until {expires_at_ms}")]
     LeaseHeldByOther {
         /// Unix epoch timestamp in milliseconds when the competing lease expires.
         expires_at_ms: i64,
     },
     /// An [`EffectTransition`] violated the Layer 0 effect state machine.
-    IllegalTransition(IllegalEffectTransition),
+    #[error(transparent)]
+    IllegalTransition(#[from] IllegalEffectTransition),
     /// A unique session ID, run ID, command receipt, effect ID, or effect idempotency key already exists.
+    #[error("{0}")]
     DuplicateIdempotencyKey(String),
     /// Startup migration verification detected a checksum or name mismatch against an applied SQL migration.
+    #[error("{0}")]
     SchemaDrift(String),
     /// Backend-specific storage, serialization, invariant, or lifecycle error.
+    #[error("{0}")]
     Backend(String),
-}
-
-impl From<IllegalEffectTransition> for StoreError {
-    fn from(err: IllegalEffectTransition) -> Self {
-        Self::IllegalTransition(err)
-    }
-}
-
-impl fmt::Display for StoreError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::NotFound(msg)
-            | Self::DuplicateIdempotencyKey(msg)
-            | Self::SchemaDrift(msg)
-            | Self::Backend(msg) => f.write_str(msg),
-            Self::IllegalTransition(err) => err.fmt(f),
-            Self::TenantMismatch => f.write_str("tenant mismatch"),
-            Self::StaleFence { expected, actual } => {
-                write!(f, "stale owner fence: expected {expected}, actual {actual}")
-            }
-            Self::RevisionConflict { expected, actual } => write!(
-                f,
-                "session revision conflict: expected {expected}, actual {actual}"
-            ),
-            Self::LeaseHeldByOther { expires_at_ms } => {
-                write!(f, "lease held by another owner until {expires_at_ms}")
-            }
-        }
-    }
-}
-
-impl std::error::Error for StoreError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::IllegalTransition(err) => Some(err),
-            _ => None,
-        }
-    }
 }
 
 /// Sub-trait 1: Exclusive run and session leasing for interactive sessions and pull-queue workers.

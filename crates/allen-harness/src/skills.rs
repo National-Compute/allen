@@ -13,16 +13,17 @@ use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
+use thiserror::Error;
 use tokio::sync::watch;
 
 /// Validation or containment error returned by [`SkillRelPath`] and [`SkillWorkspace`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+#[error("{0}")]
 pub struct SkillWorkspaceError(String);
 
 impl SkillWorkspaceError {
@@ -32,14 +33,6 @@ impl SkillWorkspaceError {
         Self(message.into())
     }
 }
-
-impl fmt::Display for SkillWorkspaceError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for SkillWorkspaceError {}
 
 /// Single directory entry returned by [`SkillWorkspace::read_dir_entries`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -160,11 +153,83 @@ pub trait SkillWorkspace: Send + Sync {
     ) -> Result<(Vec<u8>, bool), SkillWorkspaceError>;
 }
 
-/// Pure-stdlib `#![forbid(unsafe_code)]` [`SkillWorkspace`] enforcing segment-by-segment
-/// symlink rejection via `std::fs::symlink_metadata` and canonical root containment.
+/// Kernel-enforced `#![forbid(unsafe_code)]` [`SkillWorkspace`] confining reads inside a
+/// canonical root via `openat` + `O_NOFOLLOW` on Unix (and `std::fs::symlink_metadata` on
+/// non-Unix targets).
 #[derive(Clone, Debug)]
 pub struct ConfinedFsWorkspace {
     root: PathBuf,
+    #[cfg(unix)]
+    root_fd: Arc<std::os::fd::OwnedFd>,
+}
+
+#[cfg(unix)]
+fn map_unix_open_err(
+    parent_fd: &std::os::fd::OwnedFd,
+    seg: &std::ffi::OsStr,
+    err: rustix::io::Errno,
+) -> SkillWorkspaceError {
+    if err == rustix::io::Errno::LOOP {
+        return SkillWorkspaceError::new("symlinks are disallowed inside workspace skill paths");
+    }
+    if err == rustix::io::Errno::NOTDIR {
+        if let Ok(st) = rustix::fs::statat(parent_fd, seg, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
+            && rustix::fs::FileType::from_raw_mode(st.st_mode) == rustix::fs::FileType::Symlink
+        {
+            return SkillWorkspaceError::new(
+                "symlinks are disallowed inside workspace skill paths",
+            );
+        }
+        return SkillWorkspaceError::new("path is not a directory");
+    }
+    SkillWorkspaceError::new(err.to_string())
+}
+
+#[cfg(unix)]
+fn collect_normal_segments(
+    rel: &SkillRelPath,
+) -> Result<Vec<&std::ffi::OsStr>, SkillWorkspaceError> {
+    let mut out = Vec::new();
+    for comp in rel.as_path().components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(seg) => out.push(seg),
+            _ => return Err(SkillWorkspaceError::new("unsupported path component")),
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(unix)]
+fn open_dir_segments(
+    root_fd: &std::os::fd::OwnedFd,
+    segments: &[&std::ffi::OsStr],
+) -> Result<std::os::fd::OwnedFd, SkillWorkspaceError> {
+    use rustix::fs::{Mode, OFlags, openat};
+
+    let mut owned: Option<std::os::fd::OwnedFd> = None;
+    for seg in segments {
+        let parent = owned.as_ref().unwrap_or(root_fd);
+        owned = Some(
+            openat(
+                parent,
+                *seg,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|err| map_unix_open_err(parent, seg, err))?,
+        );
+    }
+    match owned {
+        Some(fd) => Ok(fd),
+        None => openat(
+            root_fd,
+            ".",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| SkillWorkspaceError::new(e.to_string())),
+    }
 }
 
 impl ConfinedFsWorkspace {
@@ -176,16 +241,41 @@ impl ConfinedFsWorkspace {
     pub fn open(root: impl AsRef<Path>) -> Result<Self, SkillWorkspaceError> {
         let canon = std::fs::canonicalize(root.as_ref())
             .map_err(|e| SkillWorkspaceError::new(e.to_string()))?;
-        let meta =
-            std::fs::metadata(&canon).map_err(|e| SkillWorkspaceError::new(e.to_string()))?;
-        if !meta.is_dir() {
-            return Err(SkillWorkspaceError::new(
-                "skill workspace root is not a directory",
-            ));
+        #[cfg(unix)]
+        {
+            let fd = rustix::fs::open(
+                &canon,
+                rustix::fs::OFlags::RDONLY
+                    | rustix::fs::OFlags::DIRECTORY
+                    | rustix::fs::OFlags::CLOEXEC,
+                rustix::fs::Mode::empty(),
+            )
+            .map_err(|e| {
+                if e == rustix::io::Errno::NOTDIR {
+                    SkillWorkspaceError::new("skill workspace root is not a directory")
+                } else {
+                    SkillWorkspaceError::new(e.to_string())
+                }
+            })?;
+            Ok(Self {
+                root: canon,
+                root_fd: Arc::new(fd),
+            })
         }
-        Ok(Self { root: canon })
+        #[cfg(not(unix))]
+        {
+            let meta =
+                std::fs::metadata(&canon).map_err(|e| SkillWorkspaceError::new(e.to_string()))?;
+            if !meta.is_dir() {
+                return Err(SkillWorkspaceError::new(
+                    "skill workspace root is not a directory",
+                ));
+            }
+            Ok(Self { root: canon })
+        }
     }
 
+    #[cfg(not(unix))]
     fn walk_no_symlink(
         &self,
         rel: &SkillRelPath,
@@ -231,30 +321,99 @@ impl ConfinedFsWorkspace {
 
 impl SkillWorkspace for ConfinedFsWorkspace {
     fn resolve_canonical_dir(&self, rel: &SkillRelPath) -> Result<PathBuf, SkillWorkspaceError> {
-        self.walk_no_symlink(rel, true)
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+
+            let segments = collect_normal_segments(rel)?;
+            let dir_fd = open_dir_segments(&self.root_fd, &segments)?;
+            let fd_stat =
+                rustix::fs::fstat(&dir_fd).map_err(|e| SkillWorkspaceError::new(e.to_string()))?;
+            let mut cur = self.root.clone();
+            for seg in &segments {
+                cur.push(seg);
+            }
+            let canon =
+                std::fs::canonicalize(&cur).map_err(|e| SkillWorkspaceError::new(e.to_string()))?;
+            if !canon.starts_with(&self.root) {
+                return Err(SkillWorkspaceError::new(
+                    "resolved path escaped confined workspace root",
+                ));
+            }
+            let canon_meta =
+                std::fs::metadata(&canon).map_err(|e| SkillWorkspaceError::new(e.to_string()))?;
+            if i128::from(canon_meta.dev()) != i128::from(fd_stat.st_dev)
+                || i128::from(canon_meta.ino()) != i128::from(fd_stat.st_ino)
+            {
+                return Err(SkillWorkspaceError::new(
+                    "resolved directory changed concurrently or escaped confined root",
+                ));
+            }
+            Ok(canon)
+        }
+        #[cfg(not(unix))]
+        {
+            self.walk_no_symlink(rel, true)
+        }
     }
 
     fn read_dir_entries(
         &self,
         rel: &SkillRelPath,
     ) -> Result<Vec<SkillDirEntry>, SkillWorkspaceError> {
-        let dir = self.walk_no_symlink(rel, true)?;
-        let entries =
-            std::fs::read_dir(&dir).map_err(|e| SkillWorkspaceError::new(e.to_string()))?;
-        let mut out = Vec::new();
-        for entry in entries.flatten() {
-            let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
-                continue;
-            };
-            let is_dir = !meta.file_type().is_symlink() && meta.is_dir();
-            if let Some(name) = entry.file_name().to_str() {
+        #[cfg(unix)]
+        {
+            let segments = collect_normal_segments(rel)?;
+            let dir_fd = open_dir_segments(&self.root_fd, &segments)?;
+            let dir = rustix::fs::Dir::read_from(&dir_fd)
+                .map_err(|e| SkillWorkspaceError::new(e.to_string()))?;
+            let mut out = Vec::new();
+            for entry in dir {
+                let Ok(entry) = entry else {
+                    continue;
+                };
+                let Ok(name) = entry.file_name().to_str() else {
+                    continue;
+                };
+                if name == "." || name == ".." {
+                    continue;
+                }
+                let Ok(st) = rustix::fs::statat(
+                    &dir_fd,
+                    entry.file_name(),
+                    rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+                ) else {
+                    continue;
+                };
+                let is_dir = rustix::fs::FileType::from_raw_mode(st.st_mode)
+                    == rustix::fs::FileType::Directory;
                 out.push(SkillDirEntry {
                     name: name.to_owned(),
                     is_dir,
                 });
             }
+            Ok(out)
         }
-        Ok(out)
+        #[cfg(not(unix))]
+        {
+            let dir = self.walk_no_symlink(rel, true)?;
+            let entries =
+                std::fs::read_dir(&dir).map_err(|e| SkillWorkspaceError::new(e.to_string()))?;
+            let mut out = Vec::new();
+            for entry in entries.flatten() {
+                let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+                    continue;
+                };
+                let is_dir = !meta.file_type().is_symlink() && meta.is_dir();
+                if let Some(name) = entry.file_name().to_str() {
+                    out.push(SkillDirEntry {
+                        name: name.to_owned(),
+                        is_dir,
+                    });
+                }
+            }
+            Ok(out)
+        }
     }
 
     fn read_file_capped(
@@ -262,9 +421,42 @@ impl SkillWorkspace for ConfinedFsWorkspace {
         rel: &SkillRelPath,
         max_bytes: usize,
     ) -> Result<(Vec<u8>, bool), SkillWorkspaceError> {
-        let file_path = self.walk_no_symlink(rel, false)?;
-        let mut file =
-            std::fs::File::open(&file_path).map_err(|e| SkillWorkspaceError::new(e.to_string()))?;
+        #[cfg(unix)]
+        let mut file = {
+            let segments = collect_normal_segments(rel)?;
+            let Some((leaf, parents)) = segments.split_last() else {
+                return Err(SkillWorkspaceError::new("path is not a regular file"));
+            };
+            let parent_fd = open_dir_segments(&self.root_fd, parents)?;
+            let file_fd = rustix::fs::openat(
+                &parent_fd,
+                *leaf,
+                rustix::fs::OFlags::RDONLY
+                    | rustix::fs::OFlags::NOFOLLOW
+                    | rustix::fs::OFlags::NONBLOCK
+                    | rustix::fs::OFlags::CLOEXEC,
+                rustix::fs::Mode::empty(),
+            )
+            .map_err(|e| {
+                if e == rustix::io::Errno::LOOP {
+                    SkillWorkspaceError::new("symlinks are disallowed inside workspace skill paths")
+                } else {
+                    SkillWorkspaceError::new(e.to_string())
+                }
+            })?;
+            let st =
+                rustix::fs::fstat(&file_fd).map_err(|e| SkillWorkspaceError::new(e.to_string()))?;
+            if rustix::fs::FileType::from_raw_mode(st.st_mode) != rustix::fs::FileType::RegularFile
+            {
+                return Err(SkillWorkspaceError::new("path is not a regular file"));
+            }
+            std::fs::File::from(file_fd)
+        };
+        #[cfg(not(unix))]
+        let mut file = {
+            let file_path = self.walk_no_symlink(rel, false)?;
+            std::fs::File::open(&file_path).map_err(|e| SkillWorkspaceError::new(e.to_string()))?
+        };
         let mut buf = Vec::new();
         file.by_ref()
             .take((max_bytes.saturating_add(1)) as u64)
@@ -1096,19 +1288,12 @@ mod tests {
     use allen_policy::policy::{Allowlist, ExecutionRole, PolicyCeiling, StaticPolicyGate};
     #[cfg(unix)]
     use std::os::unix::fs::symlink;
-    use std::time::SystemTime;
 
-    fn scratch(label: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
+    fn scratch(label: &str) -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .prefix(&format!("allen-skill-tool-{label}-"))
+            .tempdir()
             .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "allen-skill-tool-{label}-{}-{nanos}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
     }
 
     fn make_gate() -> Arc<dyn PolicyGate> {
@@ -1128,7 +1313,8 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn discovers_nested_symlinked_skills_and_read_skill_blocks_traversal() {
-        let root = scratch("nested");
+        let temp = scratch("nested");
+        let root = temp.path();
         let logan = root.join("logan-skills");
         let rust_dir = logan.join("engineering-skills/rust");
         let nested_inside_skill = rust_dir.join("sub");
@@ -1204,14 +1390,13 @@ mod tests {
             .execute(bad_args, valid_permit, Arc::clone(&gate), cancel)
             .await;
         assert!(matches!(bad, ToolOutput::Err { .. }), "got {bad:?}");
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[cfg(unix)]
     #[test]
     fn workspace_skill_scan_rejects_symlinks_and_loads_regular_skills() {
-        let root = scratch("ws-guarded");
+        let temp = scratch("ws-guarded");
+        let root = temp.path();
         let ws = root.join("workspace");
         let outside = root.join("outside-skill");
         std::fs::create_dir_all(ws.join(".agents/skills/local")).unwrap();
@@ -1238,13 +1423,12 @@ mod tests {
             !found.contains_key("escaped"),
             "workspace skill scan must not follow symlinks"
         );
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn loads_instruction_settings_with_host_fallback_and_fingerprints_changes() {
-        let root = scratch("settings");
+        let temp = scratch("settings");
+        let root = temp.path();
         let host = root.join("host");
         let org = root.join("org");
         std::fs::create_dir_all(&host).unwrap();
@@ -1270,8 +1454,6 @@ mod tests {
         std::fs::write(org.join("AGENTS.md"), "Org rules").unwrap();
         let fp2 = profile_prompt_fingerprint(&org, Some(&host));
         assert_ne!(fp1, fp2);
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]
@@ -1289,7 +1471,8 @@ mod tests {
             },
         ];
 
-        let root = scratch("custom-builtins");
+        let temp = scratch("custom-builtins");
+        let root = temp.path();
         let ws = root.join("ws");
         std::fs::create_dir_all(ws.join(".agents/skills/custom-lint")).unwrap();
         std::fs::write(
@@ -1393,14 +1576,13 @@ mod tests {
             )
             .await;
         assert!(matches!(enabled_out, ToolOutput::Ok { .. }));
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[cfg(unix)]
     #[test]
     fn guarded_skill_root_discovers_root_and_nested_skills_without_symlinks() {
-        let root = scratch("proj-repo-skills");
+        let temp = scratch("proj-repo-skills");
+        let root = temp.path();
         let repo_root = root.join("repo");
         let outside = root.join("outside");
         std::fs::create_dir_all(repo_root.join(".agents/skills/nested")).unwrap();
@@ -1442,8 +1624,47 @@ mod tests {
         assert_eq!(found["repo-root"].source, "project");
         assert!(found.contains_key("nested"));
         assert!(!found.contains_key("escaped"));
+    }
 
-        let _ = std::fs::remove_dir_all(&root);
+    #[cfg(unix)]
+    #[test]
+    fn confined_fs_workspace_rejects_internal_symlinks_and_omits_dot_entries() {
+        let temp = scratch("internal-symlinks");
+        let root = temp.path();
+        std::fs::create_dir_all(root.join("real_dir")).unwrap();
+        std::fs::write(root.join("real_dir/secret.txt"), "top-secret").unwrap();
+        symlink(root.join("real_dir/secret.txt"), root.join("link.txt")).unwrap();
+        symlink(root.join("real_dir"), root.join("link_dir")).unwrap();
+
+        let ws = ConfinedFsWorkspace::open(root).unwrap();
+
+        let err_file = ws
+            .read_file_capped(&SkillRelPath::parse("link.txt").unwrap(), 1024)
+            .unwrap_err();
+        assert!(err_file.to_string().contains("symlinks"), "{err_file}");
+
+        let err_dir = ws
+            .resolve_canonical_dir(&SkillRelPath::parse("link_dir").unwrap())
+            .unwrap_err();
+        assert!(err_dir.to_string().contains("symlinks"), "{err_dir}");
+
+        let err_nested = ws
+            .read_file_capped(&SkillRelPath::parse("link_dir/secret.txt").unwrap(), 1024)
+            .unwrap_err();
+        assert!(err_nested.to_string().contains("symlinks"), "{err_nested}");
+
+        let entries = ws
+            .read_dir_entries(&SkillRelPath::parse(".").unwrap())
+            .unwrap();
+        assert!(!entries.iter().any(|e| e.name == "." || e.name == ".."));
+        assert!(
+            entries.iter().any(|e| e.name == "real_dir" && e.is_dir),
+            "entries={entries:?}"
+        );
+        assert!(
+            entries.iter().any(|e| e.name == "link_dir" && !e.is_dir),
+            "symlinked dir must report is_dir=false: {entries:?}"
+        );
     }
 
     #[test]

@@ -14,7 +14,7 @@ All entity identifiers, boundary primitives, and session records are typed newty
 | Module | Key Types | Role |
 | --- | --- | --- |
 | `ids` | `TenantId`, `SessionId`, `RunId`, `CommandId`, `EntryId`, `EffectId`, `ModelId`, `ProviderId`, `OwnerFence(u64)`, `SessionRevision(u64)`, `ScopeEpochs { branch_epoch, activity_epoch }` | Explicit multi-tenant & DAG entity keys, monotonic fencing epochs (`StoreError::StaleFence`), optimistic CAS revisions, and `/tree` branch vs. activity epoch separation |
-| `secret` | `SecretString` | Zero-dependency redacted secret wrapper (`Debug`/`Display` emit `"[REDACTED]"`, never implements `Serialize`) |
+| `secret` | `SecretString` | Redacted secret wrapper (`Debug`/`Display` emit `"[REDACTED]"`, never implements `Serialize`, drop-time memory scrubbing via `zeroize`) |
 | `time` | `PositiveDuration` | Strictly non-zero duration wrapper for timeouts, retry intervals, and lease TTLs |
 | `http` | `HttpUrl`, `HeaderPair`, `HttpTimeouts` | Validated URLs, CRLF/NUL-safe headers, and explicit `connect` / `response_headers` / `idle_read` bounds |
 | `residency` | `ResidencyPolicy`, `ProviderPolicy`, `ProviderRegistry`, `CachePolicy` | Jurisdictional residency, ZDR, prompt-cache retention/warming, and post-response provider verification |

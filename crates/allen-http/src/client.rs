@@ -3,9 +3,11 @@
 
 use allen_types::http::{HeaderPair, HttpTimeouts, HttpUrl, InvalidUrlError};
 use allen_types::secret::SecretString;
+use base64::Engine as _;
 use std::fmt;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
+use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -263,23 +265,15 @@ impl HttpResponseStream {
 /// use [`Self::is_post_send`] to distinguish zero-cost pre-connect failures from post-send
 /// failures where upstream may have already billed the request.
 #[non_exhaustive]
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum HttpStreamError {
     /// Failure occurred before any request bytes were flushed to upstream.
+    #[error("{0}")]
     PreSend(String),
     /// Failure occurred after the request was written to upstream (cost may have been incurred).
+    #[error("{0}")]
     PostSend(String),
 }
-
-impl fmt::Display for HttpStreamError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::PreSend(msg) | Self::PostSend(msg) => f.write_str(msg),
-        }
-    }
-}
-
-impl std::error::Error for HttpStreamError {}
 
 impl HttpStreamError {
     /// Consumes the error and returns its human-readable diagnostic message.
@@ -330,56 +324,37 @@ impl HttpProxyConfig {
         if trimmed.bytes().any(|b| b.is_ascii_control()) {
             return Err(InvalidUrlError::ControlCharacters);
         }
-        let rest = trimmed
-            .strip_prefix("http://")
-            .ok_or(InvalidUrlError::UnsupportedScheme)?;
-        let authority = match rest.find(['/', '?', '#']) {
-            Some(idx) => &rest[..idx],
-            None => rest,
-        };
-        let (userinfo, hostport) = match authority.rsplit_once('@') {
-            Some((u, hp)) => (Some(u), hp),
-            None => (None, authority),
-        };
-        let (host, port) = if let Some(after_open) = hostport.strip_prefix('[') {
-            let Some(close_idx) = after_open.find(']') else {
-                return Err(InvalidUrlError::UnclosedIpv6Bracket);
-            };
-            let ipv6 = &after_open[..close_idx];
-            let tail = &after_open[close_idx + 1..];
-            let port = if tail.is_empty() {
-                80
-            } else if let Some(p_str) = tail.strip_prefix(':') {
-                p_str
-                    .parse::<u16>()
-                    .map_err(|_| InvalidUrlError::InvalidPort)?
-            } else {
-                return Err(InvalidUrlError::InvalidHost);
-            };
-            (ipv6.to_owned(), port)
-        } else {
-            match hostport.rsplit_once(':') {
-                Some((h, p)) => {
-                    let port = p.parse::<u16>().map_err(|_| InvalidUrlError::InvalidPort)?;
-                    (h.to_owned(), port)
-                }
-                None => (hostport.to_owned(), 80),
-            }
-        };
-        if host.is_empty()
-            || host.bytes().any(|b| {
-                b.is_ascii_whitespace()
-                    || b.is_ascii_control()
-                    || b == b'@'
-                    || b == b'/'
-                    || b == b'\\'
-            })
-        {
-            return Err(InvalidUrlError::InvalidHost);
+        if !trimmed.starts_with("http://") {
+            return Err(InvalidUrlError::UnsupportedScheme);
         }
-        let basic_auth_header = match userinfo {
+        let parsed = url::Url::parse(trimmed).map_err(|err| match err {
+            url::ParseError::InvalidPort => InvalidUrlError::InvalidPort,
+            url::ParseError::InvalidIpv6Address => {
+                if trimmed.contains('[') && !trimmed.contains(']') {
+                    InvalidUrlError::UnclosedIpv6Bracket
+                } else {
+                    InvalidUrlError::InvalidHost
+                }
+            }
+            _ => InvalidUrlError::InvalidHost,
+        })?;
+        let host = match parsed.host() {
+            Some(url::Host::Domain(d)) if !d.is_empty() => d.to_owned(),
+            Some(url::Host::Ipv4(ip)) => ip.to_string(),
+            Some(url::Host::Ipv6(ip)) => ip.to_string(),
+            _ => return Err(InvalidUrlError::InvalidHost),
+        };
+        let port = parsed.port_or_known_default().unwrap_or(80);
+        let creds = if let Some(pw) = parsed.password() {
+            Some(format!("{}:{pw}", parsed.username()))
+        } else if !parsed.username().is_empty() {
+            Some(parsed.username().to_owned())
+        } else {
+            None
+        };
+        let basic_auth_header = match creds {
             Some(creds) if !creds.is_empty() => {
-                let encoded = encode_base64(creds.as_bytes());
+                let encoded = base64::engine::general_purpose::STANDARD.encode(creds.as_bytes());
                 Some(
                     SecretString::try_new(format!("Basic {encoded}"))
                         .map_err(|_| InvalidUrlError::InvalidHost)?,
@@ -550,38 +525,6 @@ fn host_matches_no_proxy(target_host: &str, target_port: u16, no_proxy: &str) ->
         }
     }
     false
-}
-
-fn encode_base64(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = u32::from(chunk[0]);
-        let b1 = if chunk.len() > 1 {
-            u32::from(chunk[1])
-        } else {
-            0
-        };
-        let b2 = if chunk.len() > 2 {
-            u32::from(chunk[2])
-        } else {
-            0
-        };
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
-        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(TABLE[(triple & 0x3f) as usize] as char);
-        } else {
-            out.push('=');
-        }
-    }
-    out
 }
 
 pub(crate) struct ResponseHead {
@@ -1143,5 +1086,56 @@ mod tests {
         assert!(!rej_err.is_post_send());
         assert!(rej_err.to_string().contains("407"));
         rej_srv.abort();
+    }
+
+    #[test]
+    fn proxy_config_parses_ipv6_default_port_auth_and_rejects_invalid_inputs() {
+        let ipv6 = HttpProxyConfig::parse("http://[::1]:3128").unwrap();
+        assert_eq!(ipv6.host(), "::1");
+        assert_eq!(ipv6.port(), 3128);
+        assert!(ipv6.basic_auth_header.is_none());
+
+        let default_port = HttpProxyConfig::parse("http://proxy.internal").unwrap();
+        assert_eq!(default_port.host(), "proxy.internal");
+        assert_eq!(default_port.port(), 80);
+
+        let user_only = HttpProxyConfig::parse("http://tokenonly@proxy.internal:8080").unwrap();
+        assert_eq!(
+            user_only
+                .basic_auth_header
+                .as_ref()
+                .map(SecretString::expose_secret),
+            Some("Basic dG9rZW5vbmx5")
+        );
+
+        let user_pass = HttpProxyConfig::parse("http://alice:pw@proxy.internal:8080").unwrap();
+        assert_eq!(
+            user_pass
+                .basic_auth_header
+                .as_ref()
+                .map(SecretString::expose_secret),
+            Some("Basic YWxpY2U6cHc=")
+        );
+
+        assert_eq!(
+            HttpProxyConfig::parse("http://proxy.internal\r\n:3128"),
+            Err(InvalidUrlError::ControlCharacters)
+        );
+        assert_eq!(
+            HttpProxyConfig::parse("https://proxy.internal:3128"),
+            Err(InvalidUrlError::UnsupportedScheme)
+        );
+        assert_eq!(
+            HttpProxyConfig::parse("HTTP://proxy.internal:3128"),
+            Err(InvalidUrlError::UnsupportedScheme)
+        );
+        assert_eq!(
+            HttpProxyConfig::parse("http://[::1:3128"),
+            Err(InvalidUrlError::UnclosedIpv6Bracket)
+        );
+        assert_eq!(
+            HttpProxyConfig::parse("http://proxy.internal:99999"),
+            Err(InvalidUrlError::InvalidPort)
+        );
     }
 }

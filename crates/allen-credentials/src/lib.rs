@@ -77,6 +77,7 @@ use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use thiserror::Error;
 
 /// Default expiry-skew window (60 seconds) applied before [`LayeredCredentialProvider`]
 /// refreshes an [`OAuthTokenRecord`].
@@ -84,66 +85,38 @@ pub const DEFAULT_OAUTH_SKEW: Duration = Duration::from_secs(60);
 
 /// Failure returned when validating a [`ProviderKey`], validating a [`SecretString`],
 /// or expanding a configuration value with [`resolve_config_value`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum CredentialError {
     /// The input string was empty or contained only whitespace.
+    #[error("config value is empty")]
     EmptyValue,
     /// The input string contained shell command substitution syntax (`$(...)` or backticks).
+    #[error("shell command substitution is forbidden in config values")]
     ForbiddenShellSubstitution,
     /// A `$VAR` or `${VAR}` reference used characters outside `[A-Za-z0-9_]` or was empty.
+    #[error("invalid environment variable name {name:?}")]
     InvalidEnvVarName {
         /// The invalid environment variable name extracted from the reference.
         name: String,
     },
     /// The referenced environment variable is not set in the current process.
+    #[error("environment variable {name} is not set")]
     EnvVarNotSet {
         /// Name of the missing environment variable.
         name: String,
     },
     /// The referenced environment variable is set but contains only whitespace.
+    #[error("environment variable {name} is empty")]
     EnvVarEmpty {
         /// Name of the empty environment variable.
         name: String,
     },
     /// A [`ProviderKey`] was empty or contained ASCII whitespace or control characters.
+    #[error("provider key must be non-empty and contain no whitespace or control characters")]
     InvalidProviderKey,
     /// A resolved or supplied secret failed [`SecretString`] validation.
-    InvalidSecret(SecretError),
-}
-
-impl fmt::Display for CredentialError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::EmptyValue => f.write_str("config value is empty"),
-            Self::ForbiddenShellSubstitution => {
-                f.write_str("shell command substitution is forbidden in config values")
-            }
-            Self::InvalidEnvVarName { name } => {
-                write!(f, "invalid environment variable name {name:?}")
-            }
-            Self::EnvVarNotSet { name } => write!(f, "environment variable {name} is not set"),
-            Self::EnvVarEmpty { name } => write!(f, "environment variable {name} is empty"),
-            Self::InvalidProviderKey => f.write_str(
-                "provider key must be non-empty and contain no whitespace or control characters",
-            ),
-            Self::InvalidSecret(err) => fmt::Display::fmt(err, f),
-        }
-    }
-}
-
-impl std::error::Error for CredentialError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::InvalidSecret(err) => Some(err),
-            _ => None,
-        }
-    }
-}
-
-impl From<SecretError> for CredentialError {
-    fn from(err: SecretError) -> Self {
-        Self::InvalidSecret(err)
-    }
+    #[error(transparent)]
+    InvalidSecret(#[from] SecretError),
 }
 
 /// Validated, normalized (trimmed lowercase) model-provider identifier.
@@ -843,9 +816,8 @@ mod tests {
 
     #[tokio::test]
     async fn resolves_layered_override_then_file_and_redacts_debug() {
-        let dir = std::env::temp_dir().join(format!("allen-creds-test-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-        let org_path = dir.join("org-creds.json");
+        let dir = tempfile::tempdir().unwrap();
+        let org_path = dir.path().join("org-creds.json");
         std::fs::write(
             &org_path,
             r#"{"providers":{"openrouter":{"apiKey":"sk-or-org-key"}}}"#,
@@ -873,8 +845,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(or.bearer_or_api_key.expose_secret(), "sk-or-org-key");
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     struct FakeRefresher {
@@ -975,14 +945,8 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
-        let dir = std::env::temp_dir().join(format!(
-            "allen-codex-refresh-test-{}-{}",
-            std::process::id(),
-            now_epoch_ms()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let codex_auth_path = dir.join("auth.json");
+        let dir = tempfile::tempdir().unwrap();
+        let codex_auth_path = dir.path().join("auth.json");
 
         // Expired JWT (exp: 1000) with account_id in file
         let expired_jwt = "eyJhbGciOiJSUzI1NiJ9.eyJleHAiOjEwMDB9.sig";
@@ -1076,7 +1040,5 @@ mod tests {
                 & 0o777;
             assert_eq!(mode, 0o600);
         }
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

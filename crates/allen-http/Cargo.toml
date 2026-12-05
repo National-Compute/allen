@@ -14,12 +14,16 @@ description = "HTTP/1.1 + rustls transport streams, CONNECT proxy support, and S
 
 [dependencies]
 allen-types = { version = "1.2.0", path = "../allen-types" }
+base64 = "0.22"
 httparse = "1.10"
 rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
 rustls-native-certs = "0.8"
 rustls-pki-types = { version = "1.11", features = ["std"] }
+strum = { version = "0.27", features = ["derive"] }
+thiserror = "2.0"
 tokio = { version = "1.48", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["tls12"] }
+url = "2.5"
 
 [package.metadata.docs.rs]
 all-features = true

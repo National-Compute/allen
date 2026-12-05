@@ -16,6 +16,7 @@ description = "Headless LLM wire protocols, provider transports, residency/ZDR/c
 default = ["http"]
 http = [
     "dep:allen-http",
+    "dep:base64",
     "dep:futures-util",
     "dep:rust-fsm",
     "dep:tokio",
@@ -24,10 +25,13 @@ http = [
 [dependencies]
 allen-http = { version = "1.2.0", path = "../allen-http", optional = true }
 allen-types = { version = "1.2.0", path = "../allen-types" }
+base64 = { version = "0.22", optional = true }
 futures-util = { version = "0.3", optional = true }
 rust-fsm = { version = "0.8", default-features = false, features = ["std"], optional = true }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["float_roundtrip"] }
+strum = { version = "0.27", features = ["derive"] }
+thiserror = "2.0"
 tokio = { version = "1.48", features = ["rt-multi-thread", "macros", "sync", "time"], optional = true }
 
 [dev-dependencies]

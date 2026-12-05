@@ -35,27 +35,19 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::num::NonZeroU64;
 use std::str::FromStr;
+use thiserror::Error;
 
 /// Error returned when a caller constructs a string identifier from invalid text.
 #[non_exhaustive]
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum InvalidIdError {
     /// The input string is empty or contains only Unicode whitespace.
+    #[error("identifier must not be empty or whitespace-only")]
     Empty,
     /// The input string contains an interior NUL (`'\0'`) byte.
+    #[error("identifier must not contain NUL bytes")]
     ContainsNul,
 }
-
-impl fmt::Display for InvalidIdError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Empty => f.write_str("identifier must not be empty or whitespace-only"),
-            Self::ContainsNul => f.write_str("identifier must not contain NUL bytes"),
-        }
-    }
-}
-
-impl std::error::Error for InvalidIdError {}
 
 macro_rules! string_id {
     ($(#[$meta:meta])* $name:ident) => {

@@ -65,8 +65,9 @@ const MAX_BLAME_LINE: u32 = 1_000_000;
 const MAX_BLAME_SPAN: u32 = 400;
 
 /// Supported strictly read-only actions for [`GitReadTool`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, strum::IntoStaticStr)]
 #[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
 pub enum GitReadAction {
     /// Working tree branch and short status (`git status --short --branch`).
     Status,
@@ -95,26 +96,15 @@ pub enum GitReadAction {
 impl GitReadAction {
     /// Returns the wire-format `snake_case` action name.
     #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Status => "status",
-            Self::Log => "log",
-            Self::Show => "show",
-            Self::Diff => "diff",
-            Self::Branch => "branch",
-            Self::Tags => "tags",
-            Self::Blame => "blame",
-            Self::Shortlog => "shortlog",
-            Self::RevParse => "rev_parse",
-            Self::LsTree => "ls_tree",
-            Self::ShowFile => "show_file",
-        }
+    pub fn as_str(self) -> &'static str {
+        self.into()
     }
 }
 
 /// Supported strictly read-only actions for [`GithubReadTool`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, strum::IntoStaticStr)]
 #[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
 pub enum GithubReadAction {
     /// Repository metadata (`gh repo view`).
     RepoInfo,
@@ -141,25 +131,15 @@ pub enum GithubReadAction {
 impl GithubReadAction {
     /// Returns the wire-format `snake_case` action name.
     #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::RepoInfo => "repo_info",
-            Self::PrList => "pr_list",
-            Self::PrView => "pr_view",
-            Self::PrChecks => "pr_checks",
-            Self::CiRuns => "ci_runs",
-            Self::CiRunView => "ci_run_view",
-            Self::Releases => "releases",
-            Self::IssueList => "issue_list",
-            Self::IssueView => "issue_view",
-            Self::IssueComments => "issue_comments",
-        }
+    pub fn as_str(self) -> &'static str {
+        self.into()
     }
 }
 
 /// Supported write actions for [`GithubWriteTool`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, strum::IntoStaticStr)]
 #[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
 pub enum GithubWriteAction {
     /// Create a new repository issue (`gh issue create`).
     IssueCreate,
@@ -174,19 +154,15 @@ pub enum GithubWriteAction {
 impl GithubWriteAction {
     /// Returns the wire-format `snake_case` action name.
     #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::IssueCreate => "issue_create",
-            Self::IssueEdit => "issue_edit",
-            Self::IssueComment => "issue_comment",
-            Self::PrComment => "pr_comment",
-        }
+    pub fn as_str(self) -> &'static str {
+        self.into()
     }
 }
 
 /// Lifecycle state supported when editing a GitHub issue via [`GithubWriteTool`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, strum::IntoStaticStr)]
 #[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
 pub enum GithubWriteState {
     /// Reopen or keep the issue open.
     Open,
@@ -197,11 +173,8 @@ pub enum GithubWriteState {
 impl GithubWriteState {
     /// Returns the wire-format `snake_case` state name.
     #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Open => "open",
-            Self::Closed => "closed",
-        }
+    pub fn as_str(self) -> &'static str {
+        self.into()
     }
 }
 
@@ -219,8 +192,9 @@ pub struct RepoWriteMeta {
 }
 
 /// Pull request state filter accepted by [`GithubReadAction::PrList`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, strum::IntoStaticStr)]
 #[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
 pub enum GithubPrListState {
     /// Open pull requests.
     #[default]
@@ -234,13 +208,8 @@ pub enum GithubPrListState {
 }
 
 impl GithubPrListState {
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::Open => "open",
-            Self::Closed => "closed",
-            Self::Merged => "merged",
-            Self::All => "all",
-        }
+    fn as_str(self) -> &'static str {
+        self.into()
     }
 }
 
@@ -2313,24 +2282,20 @@ mod tests {
     use allen_policy::policy::{Allowlist, ExecutionRole, PolicyCeiling, StaticPolicyGate};
     use std::fs;
     use std::process::Command as StdCommand;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
 
     struct TempRepo {
+        _temp: tempfile::TempDir,
         dir: PathBuf,
     }
 
     impl TempRepo {
         fn new(tag: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!(
-                "allen-git-read-{tag}-{}-{}",
-                std::process::id(),
-                COUNTER.fetch_add(1, Ordering::Relaxed)
-            ));
-            let _ = fs::remove_dir_all(&dir);
-            fs::create_dir_all(&dir).unwrap();
-            let repo = Self { dir };
+            let temp = tempfile::Builder::new()
+                .prefix(&format!("allen-git-read-{tag}-"))
+                .tempdir()
+                .unwrap();
+            let dir = temp.path().to_path_buf();
+            let repo = Self { _temp: temp, dir };
             repo.git(&["init", "-b", "main"]);
             repo.git(&["config", "user.name", "Ada Lovelace"]);
             repo.git(&["config", "user.email", "ada@example.com"]);
@@ -2360,12 +2325,6 @@ mod tests {
                 fs::create_dir_all(parent).unwrap();
             }
             fs::write(path, content).unwrap();
-        }
-    }
-
-    impl Drop for TempRepo {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.dir);
         }
     }
 

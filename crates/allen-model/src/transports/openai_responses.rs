@@ -12,6 +12,7 @@ use crate::provider::{
 use allen_http::HttpResponseStream;
 use allen_types::money::TokenUsage;
 use allen_types::session::{ContentBlock, ThinkingLevel};
+use base64::Engine as _;
 use rust_fsm::StateMachine;
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -460,32 +461,12 @@ pub(super) fn build_openai_responses_body(
     payload
 }
 
-/// Decodes an unpadded or padded RFC 4648 base64url byte slice without external dependencies.
+/// Decodes an unpadded or padded RFC 4648 base64url string.
 fn decode_base64url(input: &str) -> Option<Vec<u8>> {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity((bytes.len() * 3) / 4);
-    let mut buf: u32 = 0;
-    let mut bits: u8 = 0;
-    for &b in bytes {
-        if b == b'=' {
-            break;
-        }
-        let val: u8 = match b {
-            b'A'..=b'Z' => b - b'A',
-            b'a'..=b'z' => b - b'a' + 26,
-            b'0'..=b'9' => b - b'0' + 52,
-            b'-' | b'+' => 62,
-            b'_' | b'/' => 63,
-            _ => return None,
-        };
-        buf = (buf << 6) | u32::from(val);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push(((buf >> bits) & 0xFF) as u8);
-        }
-    }
-    Some(out)
+    base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(input)
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(input))
+        .ok()
 }
 
 /// Extracts `chatgpt_account_id` from a ChatGPT OAuth JWT payload (`https://api.openai.com/auth`),

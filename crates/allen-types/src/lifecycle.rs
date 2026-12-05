@@ -34,7 +34,7 @@
 
 use rust_fsm::{StateMachine, StateMachineImpl};
 use serde::{Deserialize, Serialize};
-use std::fmt;
+use thiserror::Error;
 
 /// Outer lifecycle state of a session.
 ///
@@ -129,25 +129,14 @@ pub enum SubmitAdmission {
 }
 
 /// Error returned by [`transition_session_lifecycle`] when `event` is not legal from `from`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+#[error("illegal session lifecycle transition from {from:?} on {event:?}")]
 pub struct IllegalLifecycleTransition {
     /// Lifecycle state before the rejected transition.
     pub from: SessionLifecycleState,
     /// Event rejected from [`Self::from`].
     pub event: SessionLifecycleEvent,
 }
-
-impl fmt::Display for IllegalLifecycleTransition {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "illegal session lifecycle transition from {:?} on {:?}",
-            self.from, self.event
-        )
-    }
-}
-
-impl std::error::Error for IllegalLifecycleTransition {}
 
 pub(crate) struct SessionLifecycleMachine;
 

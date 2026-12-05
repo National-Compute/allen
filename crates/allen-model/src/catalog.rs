@@ -15,31 +15,36 @@ use crate::provider::{HeaderPair, HttpUrl, SecretString};
 use allen_http::{EgressPolicy, HttpMethod, SafeHttpConfig, SafeHttpError, safe_http_request};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::fmt;
 #[cfg(feature = "http")]
 use std::num::NonZeroUsize;
+use thiserror::Error;
 
 #[cfg(feature = "http")]
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 
 /// Typed error returned by provider model catalog parsing and remote `/models` discovery.
 #[non_exhaustive]
-#[derive(Debug)]
+#[derive(Debug, Error)]
 pub enum CatalogError {
     /// The provider requires authentication to list models, and no API key was supplied.
+    #[error("{} requires an API key to list models", .provider.display_name())]
     MissingApiKey {
         /// The native provider that requires an API key.
         provider: NativeProviderId,
     },
     /// Constructing or joining the provider `/models` URL failed validation.
-    InvalidUrl(InvalidUrlError),
+    #[error("invalid provider models URL: {0}")]
+    InvalidUrl(#[from] InvalidUrlError),
     /// Constructing an HTTP request header (such as an API key header) failed validation.
-    InvalidHeader(HeaderError),
+    #[error("invalid provider models header: {0}")]
+    InvalidHeader(#[from] HeaderError),
     /// The outbound SSRF-guarded HTTP request failed.
     #[cfg(feature = "http")]
     #[cfg_attr(docsrs, doc(cfg(feature = "http")))]
-    Http(SafeHttpError),
+    #[error("provider models HTTP request failed: {0}")]
+    Http(#[from] SafeHttpError),
     /// The provider `/models` endpoint returned an HTTP error status (`>= 400`).
+    #[error("{} /models returned HTTP {status}", .provider.display_name())]
     UpstreamStatus {
         /// The native provider that returned the error status.
         provider: NativeProviderId,
@@ -47,6 +52,7 @@ pub enum CatalogError {
         status: u16,
     },
     /// The provider `/models` response body was not valid JSON.
+    #[error("Invalid {} /models JSON response: {source}", .provider.display_name())]
     InvalidJson {
         /// The native provider whose payload failed JSON decoding.
         provider: NativeProviderId,
@@ -54,6 +60,7 @@ pub enum CatalogError {
         source: serde_json::Error,
     },
     /// The decoded JSON object lacked the expected top-level array field (for example `"data"` or `"models"`).
+    #[error("{} /models response missing \"{field}\" array", .provider.display_name())]
     MissingField {
         /// The native provider whose response omitted the expected field.
         provider: NativeProviderId,
@@ -62,94 +69,52 @@ pub enum CatalogError {
     },
 }
 
-impl fmt::Display for CatalogError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::MissingApiKey { provider } => {
-                write!(
-                    f,
-                    "{} requires an API key to list models",
-                    provider.display_name()
-                )
-            }
-            Self::InvalidUrl(err) => write!(f, "invalid provider models URL: {err}"),
-            Self::InvalidHeader(err) => write!(f, "invalid provider models header: {err}"),
-            #[cfg(feature = "http")]
-            Self::Http(err) => write!(f, "provider models HTTP request failed: {err}"),
-            Self::UpstreamStatus { provider, status } => {
-                write!(
-                    f,
-                    "{} /models returned HTTP {status}",
-                    provider.display_name()
-                )
-            }
-            Self::InvalidJson { provider, source } => {
-                write!(
-                    f,
-                    "Invalid {} /models JSON response: {source}",
-                    provider.display_name()
-                )
-            }
-            Self::MissingField { provider, field } => {
-                write!(
-                    f,
-                    "{} /models response missing \"{field}\" array",
-                    provider.display_name()
-                )
-            }
-        }
-    }
-}
-
-impl std::error::Error for CatalogError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::InvalidUrl(err) => Some(err),
-            Self::InvalidHeader(err) => Some(err),
-            #[cfg(feature = "http")]
-            Self::Http(err) => Some(err),
-            Self::InvalidJson { source, .. } => Some(source),
-            Self::MissingApiKey { .. }
-            | Self::UpstreamStatus { .. }
-            | Self::MissingField { .. } => None,
-        }
-    }
-}
-
-impl From<InvalidUrlError> for CatalogError {
-    fn from(err: InvalidUrlError) -> Self {
-        Self::InvalidUrl(err)
-    }
-}
-
-impl From<HeaderError> for CatalogError {
-    fn from(err: HeaderError) -> Self {
-        Self::InvalidHeader(err)
-    }
-}
-
-#[cfg(feature = "http")]
-#[cfg_attr(docsrs, doc(cfg(feature = "http")))]
-impl From<SafeHttpError> for CatalogError {
-    fn from(err: SafeHttpError) -> Self {
-        Self::Http(err)
-    }
-}
-
 /// Canonical identifier for Allen's built-in native model providers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    strum::IntoStaticStr,
+    strum::Display,
+    strum::EnumString,
+)]
 #[serde(rename_all = "lowercase")]
+#[strum(ascii_case_insensitive)]
 pub enum NativeProviderId {
     /// OpenRouter aggregator (`https://openrouter.ai/api/v1`, OpenAI Completions wire protocol).
+    #[strum(to_string = "openrouter", serialize = "open-router")]
     OpenRouter,
     /// Anthropic direct API (`https://api.anthropic.com`, Anthropic Messages wire protocol).
+    #[strum(to_string = "anthropic", serialize = "claude")]
     Anthropic,
     /// Google AI Studio / Gemini API (`https://generativelanguage.googleapis.com/v1beta`).
+    #[strum(
+        to_string = "google",
+        serialize = "gemini",
+        serialize = "google-ai-studio",
+        serialize = "google-generative-ai",
+        serialize = "ai-studio",
+        serialize = "google-ai",
+        serialize = "aistudio"
+    )]
     Google,
     /// OpenAI direct API (`https://api.openai.com/v1`, OpenAI Responses wire protocol).
+    #[strum(to_string = "openai", serialize = "open-ai", serialize = "gpt")]
     OpenAi,
     /// ChatGPT Codex subscription backend (`https://chatgpt.com/backend-api`, OpenAI Codex Responses wire protocol).
     #[serde(rename = "openai-codex")]
+    #[strum(
+        to_string = "openai-codex",
+        serialize = "codex",
+        serialize = "chatgpt-codex"
+    )]
     OpenAiCodex,
 }
 
@@ -165,14 +130,8 @@ impl NativeProviderId {
 
     /// Returns the lowercase canonical provider slug (for example `"anthropic"` or `"openai"`).
     #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::OpenRouter => "openrouter",
-            Self::Anthropic => "anthropic",
-            Self::Google => "google",
-            Self::OpenAi => "openai",
-            Self::OpenAiCodex => "openai-codex",
-        }
+    pub fn as_str(self) -> &'static str {
+        self.into()
     }
 
     /// Returns the human-readable provider display name (for example `"Google AI Studio"`).
@@ -192,20 +151,7 @@ impl NativeProviderId {
     /// Returns `None` if `alias` does not match a built-in native provider.
     #[must_use]
     pub fn from_alias(alias: &str) -> Option<Self> {
-        match alias.trim().to_ascii_lowercase().as_str() {
-            "openrouter" | "open-router" => Some(Self::OpenRouter),
-            "anthropic" | "claude" => Some(Self::Anthropic),
-            "google"
-            | "gemini"
-            | "google-ai-studio"
-            | "google-generative-ai"
-            | "ai-studio"
-            | "google-ai"
-            | "aistudio" => Some(Self::Google),
-            "openai" | "open-ai" | "gpt" => Some(Self::OpenAi),
-            "openai-codex" | "codex" | "chatgpt-codex" => Some(Self::OpenAiCodex),
-            _ => None,
-        }
+        alias.trim().parse().ok()
     }
 
     /// Returns the static [`ProviderSpec`] describing endpoints, wire protocol, and environment variables.
@@ -218,12 +164,6 @@ impl NativeProviderId {
             Self::OpenAi => &OPENAI_SPEC,
             Self::OpenAiCodex => &OPENAI_CODEX_SPEC,
         }
-    }
-}
-
-impl fmt::Display for NativeProviderId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
     }
 }
 

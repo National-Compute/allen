@@ -12,13 +12,14 @@ use allen_types::tool::ToolDeclaration;
 use futures_util::future::BoxFuture;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, VecDeque};
-use std::fmt::{self, Write as _};
+use std::fmt::Write as _;
 use std::fs::{File, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
+use thiserror::Error;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::process::ChildStdin;
 use tokio::sync::{Mutex as AsyncMutex, broadcast, oneshot, watch};
@@ -56,8 +57,6 @@ const DEFAULT_JOBS_TAIL_BYTES: usize = 16 * 1024;
 const MIN_JOBS_TAIL_BYTES: u64 = 256;
 const MAX_JOBS_TAIL_BYTES: u64 = 64 * 1024;
 const MAX_JOBS_WAIT_SECS: u64 = 300;
-
-static NEXT_MANAGER_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Exit disposition reported for a synchronously completed workspace command.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -406,42 +405,32 @@ pub enum WaitOutcome {
 }
 
 /// Errors produced while starting, inspecting, signaling, waiting on, or writing to jobs.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum ProcessManagerError {
     /// Referenced `job_id` is unknown in this session.
+    #[error("unknown job '{0}'")]
     JobNotFound(String),
     /// Maximum concurrent active job limit was reached.
+    #[error(
+        "concurrency limit reached: {limit} background jobs already running; wait or kill unneeded jobs first"
+    )]
     ConcurrencyLimitReached {
         /// Configured ceiling.
         limit: usize,
     },
     /// Operation requires a live process, but the job already terminated.
+    #[error("job '{0}' is no longer running")]
     JobNotRunning(String),
     /// Child `stdin` pipe has already been closed.
+    #[error("stdin for job '{0}' is already closed")]
     StdinClosed(String),
     /// Underlying workspace confinement error.
-    Workspace(SkillWorkspaceError),
+    #[error("workspace path error: {0}")]
+    Workspace(#[source] SkillWorkspaceError),
     /// Underlying OS or I/O failure.
+    #[error("process manager I/O error: {0}")]
     Io(String),
 }
-
-impl fmt::Display for ProcessManagerError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::JobNotFound(id) => write!(f, "unknown job '{id}'"),
-            Self::ConcurrencyLimitReached { limit } => write!(
-                f,
-                "concurrency limit reached: {limit} background jobs already running; wait or kill unneeded jobs first"
-            ),
-            Self::JobNotRunning(id) => write!(f, "job '{id}' is no longer running"),
-            Self::StdinClosed(id) => write!(f, "stdin for job '{id}' is already closed"),
-            Self::Workspace(err) => write!(f, "workspace path error: {err}"),
-            Self::Io(msg) => write!(f, "process manager I/O error: {msg}"),
-        }
-    }
-}
-
-impl std::error::Error for ProcessManagerError {}
 
 /// Session-scoped contract for foreground-backed and backgrounded workspace processes.
 pub trait ProcessManager: Send + Sync {
@@ -817,6 +806,7 @@ struct ManagerState {
     next_job_num: u64,
     backoff_idx: usize,
     log_dir: Option<PathBuf>,
+    owned_log_dir: Option<tempfile::TempDir>,
     jobs: BTreeMap<String, JobEntry>,
 }
 
@@ -826,6 +816,7 @@ impl ManagerState {
             next_job_num: 1,
             backoff_idx: 0,
             log_dir,
+            owned_log_dir: None,
             jobs: BTreeMap::new(),
         }
     }
@@ -974,10 +965,13 @@ impl LocalProcessManager {
             if let Some(ref existing) = guard.log_dir {
                 existing.clone()
             } else {
-                let seq = NEXT_MANAGER_SEQ.fetch_add(1, Ordering::Relaxed);
-                let created =
-                    std::env::temp_dir().join(format!("allen-jobs-{}-{seq}", std::process::id()));
+                let tempdir = tempfile::Builder::new()
+                    .prefix("allen-jobs-")
+                    .tempdir()
+                    .ok()?;
+                let created = tempdir.path().to_path_buf();
                 guard.log_dir = Some(created.clone());
+                guard.owned_log_dir = Some(tempdir);
                 created
             }
         };
@@ -1071,7 +1065,9 @@ impl Drop for LocalProcessManager {
                 handle.abort();
             }
         }
-        if let Some(ref dir) = guard.log_dir {
+        if guard.owned_log_dir.take().is_none()
+            && let Some(ref dir) = guard.log_dir
+        {
             let _ = std::fs::remove_dir_all(dir);
         }
     }
@@ -2586,19 +2582,12 @@ mod tests {
     use super::*;
     use allen_policy::policy::{Allowlist, ExecutionRole, PolicyCeiling, StaticPolicyGate};
     use serde_json::json;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
-    fn scratch_dir(label: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
+    fn scratch_dir(label: &str) -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .prefix(&format!("allen-harness-proc-{label}-"))
+            .tempdir()
             .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "allen-harness-proc-{label}-{}-{nanos}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
     }
 
     fn spawn_gate() -> Arc<dyn PolicyGate> {
@@ -2619,8 +2608,9 @@ mod tests {
     #[tokio::test]
     async fn bash_auto_backgrounds_supports_piped_stdin_wait_list_and_kills_process_group() {
         let root = scratch_dir("async");
-        let pm =
-            Arc::new(LocalProcessManager::open(&root, ProcessManagerConfig::default()).unwrap());
+        let pm = Arc::new(
+            LocalProcessManager::open(root.path(), ProcessManagerConfig::default()).unwrap(),
+        );
         let tools = process_tools_with_manager(
             Arc::clone(&pm) as Arc<dyn ProcessManager>,
             BashToolConfig::eval_container(),
@@ -2703,7 +2693,6 @@ mod tests {
         assert_eq!(pm.active_non_daemon_count(), 0);
 
         let _ = pm.shutdown_all().await;
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[cfg(unix)]
@@ -2711,7 +2700,7 @@ mod tests {
     async fn process_manager_enforces_concurrent_job_ceiling() {
         let root = scratch_dir("cap");
         let cfg = ProcessManagerConfig::default().with_max_concurrent_jobs(2);
-        let pm = LocalProcessManager::open(&root, cfg).unwrap();
+        let pm = LocalProcessManager::open(root.path(), cfg).unwrap();
         let (_tx, cancel) = watch::channel(false);
 
         for idx in 0..2 {
@@ -2758,6 +2747,5 @@ mod tests {
 
         let stopped = pm.shutdown_all().await;
         assert_eq!(stopped, 2);
-        let _ = std::fs::remove_dir_all(&root);
     }
 }

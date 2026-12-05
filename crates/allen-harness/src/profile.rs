@@ -175,19 +175,12 @@ pub fn ensure_org_profile_dir(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
-    fn temp_dir(label: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
+    fn temp_dir(label: &str) -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .prefix(&format!("allen-profile-paths-{label}-"))
+            .tempdir()
             .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "allen-profile-paths-{label}-{}-{nanos}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        dir
     }
 
     #[test]
@@ -210,7 +203,8 @@ mod tests {
 
     #[test]
     fn ensure_org_profile_seeds_non_secret_files_and_never_copies_auth() {
-        let base = temp_dir("seed");
+        let temp = temp_dir("seed");
+        let base = temp.path();
         fs::write(
             base.join("settings.json"),
             r#"{"model.id":"claude-sonnet-4"}"#,
@@ -223,7 +217,7 @@ mod tests {
         )
         .unwrap();
 
-        let org_dir = ensure_org_profile_dir(&base, Some("org_alpha")).unwrap();
+        let org_dir = ensure_org_profile_dir(base, Some("org_alpha")).unwrap();
         assert_eq!(org_dir, base.join("orgs/org_alpha"));
         assert!(org_dir.join("settings.json").is_file());
         assert!(org_dir.join("models.json").is_file());
@@ -231,7 +225,5 @@ mod tests {
             !org_dir.join("auth.json").exists(),
             "host auth.json must never be duplicated into tenant profile directories"
         );
-
-        let _ = fs::remove_dir_all(&base);
     }
 }

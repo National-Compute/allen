@@ -8,40 +8,32 @@ use std::fmt;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::str::FromStr;
 use std::time::Duration;
+use thiserror::Error;
 
 // ---------------------------------------------------------------- HttpUrl
 
 /// Validation error returned when constructing or joining an [`HttpUrl`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
 pub enum InvalidUrlError {
     /// The URL contained ASCII control characters (including CR, LF, or NUL).
+    #[error("URL contains forbidden control characters")]
     ControlCharacters,
     /// The URL did not start with `http://` or `https://`.
+    #[error("URL must start with http:// or https://")]
     UnsupportedScheme,
     /// The path, query, or fragment portion contained ASCII whitespace or control characters.
+    #[error("URL path contains whitespace or control characters")]
     InvalidPath,
     /// An IPv6 literal host started with `[` without a matching closing `]`.
+    #[error("unclosed IPv6 bracket in URL")]
     UnclosedIpv6Bracket,
     /// The host component was empty or contained whitespace, control bytes, `@`, `/`, or `\`.
+    #[error("empty or invalid host in URL")]
     InvalidHost,
     /// The explicit port segment could not be parsed as a valid `u16`.
+    #[error("invalid port in URL")]
     InvalidPort,
 }
-
-impl fmt::Display for InvalidUrlError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::ControlCharacters => f.write_str("URL contains forbidden control characters"),
-            Self::UnsupportedScheme => f.write_str("URL must start with http:// or https://"),
-            Self::InvalidPath => f.write_str("URL path contains whitespace or control characters"),
-            Self::UnclosedIpv6Bracket => f.write_str("unclosed IPv6 bracket in URL"),
-            Self::InvalidHost => f.write_str("empty or invalid host in URL"),
-            Self::InvalidPort => f.write_str("invalid port in URL"),
-        }
-    }
-}
-
-impl std::error::Error for InvalidUrlError {}
 
 /// Validated `http://` or `https://` URL with a non-empty host, valid port, IPv6 bracket support,
 /// and no ASCII control or whitespace characters in the request target.
@@ -307,31 +299,18 @@ fn parse_http_url(url: &str) -> Result<ParsedUrl, InvalidUrlError> {
 // ---------------------------------------------------------------- HeaderPair
 
 /// Validation error returned when constructing an HTTP [`HeaderPair`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
 pub enum HeaderError {
     /// The header name was empty.
+    #[error("HTTP header name must not be empty")]
     EmptyName,
     /// The header name contained whitespace, `:`, CR, LF, NUL, or another ASCII control byte.
+    #[error("HTTP header name contains forbidden whitespace, colon, or control characters")]
     InvalidName,
     /// The header value contained CR, LF, or NUL bytes.
+    #[error("HTTP header value contains forbidden CRLF or NUL characters")]
     InvalidValue,
 }
-
-impl fmt::Display for HeaderError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::EmptyName => f.write_str("HTTP header name must not be empty"),
-            Self::InvalidName => f.write_str(
-                "HTTP header name contains forbidden whitespace, colon, or control characters",
-            ),
-            Self::InvalidValue => {
-                f.write_str("HTTP header value contains forbidden CRLF or NUL characters")
-            }
-        }
-    }
-}
-
-impl std::error::Error for HeaderError {}
 
 #[derive(Serialize, Deserialize)]
 struct HeaderPairWire {
@@ -458,31 +437,14 @@ impl From<HeaderPair> for HeaderPairWire {
 // ---------------------------------------------------------------- HttpTimeouts
 
 /// Validation error returned when constructing [`HttpTimeouts`] from raw values.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
 pub enum HttpTimeoutsError {
     /// One of `connect`, `response_headers`, or `chunk_idle` was zero.
-    ZeroTimeout(DurationError),
+    #[error(transparent)]
+    ZeroTimeout(#[from] DurationError),
     /// `max_response_bytes` was zero.
+    #[error("max_response_bytes must be greater than zero")]
     ZeroMaxResponseBytes,
-}
-
-impl fmt::Display for HttpTimeoutsError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::ZeroTimeout(err) => fmt::Display::fmt(err, f),
-            Self::ZeroMaxResponseBytes => {
-                f.write_str("max_response_bytes must be greater than zero")
-            }
-        }
-    }
-}
-
-impl std::error::Error for HttpTimeoutsError {}
-
-impl From<DurationError> for HttpTimeoutsError {
-    fn from(err: DurationError) -> Self {
-        Self::ZeroTimeout(err)
-    }
 }
 
 /// Explicit non-zero network timeouts and response size caps for all HTTP/TLS calls.

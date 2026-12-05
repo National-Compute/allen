@@ -9,19 +9,17 @@ use allen_protocol::contracts::{Digest, PublicText, SettingField, SettingsView};
 use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
 use std::collections::HashMap;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 #[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::DirBuilderExt;
 
 const SETTINGS_FILE: &str = "settings.json";
 
 static SETTINGS_WRITE_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
-static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 fn lock_for_settings_path(path: &Path) -> Arc<Mutex<()>> {
     let table = SETTINGS_WRITE_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
@@ -291,25 +289,22 @@ impl SettingsService {
             .map_err(|e| SettingsFailure::new("unavailable", format!("create profile dir: {e}")))?;
 
         let path = self.settings_path();
-        let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
         let bytes = serde_json::to_vec_pretty(&Value::Object(map.clone()))
             .map_err(|e| SettingsFailure::new("unavailable", format!("encode settings: {e}")))?;
-        let mut opts = OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        opts.mode(0o600);
-        let mut file = opts.open(&tmp).map_err(|e| {
-            SettingsFailure::new("unavailable", format!("write temp settings: {e}"))
-        })?;
-        file.write_all(&bytes)
-            .and_then(|_| file.sync_all())
+        let mut tmp = tempfile::Builder::new()
+            .prefix(".settings-tmp-")
+            .tempfile_in(&self.agent_dir)
+            .map_err(|e| {
+                SettingsFailure::new("unavailable", format!("write temp settings: {e}"))
+            })?;
+        tmp.as_file_mut()
+            .write_all(&bytes)
+            .and_then(|_| tmp.as_file().sync_all())
             .map_err(|e| SettingsFailure::new("unavailable", format!("sync temp settings: {e}")))?;
-        drop(file);
-        #[cfg(unix)]
-        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
-        fs::rename(&tmp, &path)
-            .map_err(|e| SettingsFailure::new("unavailable", format!("replace settings.json: {e}")))
+        tmp.persist(&path).map_err(|e| {
+            SettingsFailure::new("unavailable", format!("replace settings.json: {e}"))
+        })?;
+        Ok(())
     }
 
     /// Reads every resolved setting and its current SHA-256 revision.
@@ -489,19 +484,11 @@ fn validate_value(spec: &FieldSpec, value: &Value) -> Result<(), SettingsFailure
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
     fn native_settings_service_reads_writes_and_rejects_stale_revisions() {
-        let scratch = std::env::temp_dir().join(format!(
-            "allen-native-settings-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let service = SettingsService::for_agent_dir(&scratch);
+        let scratch = tempfile::tempdir().unwrap();
+        let service = SettingsService::for_agent_dir(scratch.path());
         let initial = service.read().expect("initial settings read");
         let todo = initial
             .fields
@@ -528,7 +515,5 @@ mod tests {
             .write("todo.eager", Some(Value::Bool(true)), &initial.revision)
             .expect_err("stale revision must be rejected");
         assert_eq!(stale.code, "stale_revision");
-
-        let _ = fs::remove_dir_all(&scratch);
     }
 }

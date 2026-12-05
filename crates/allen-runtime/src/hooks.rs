@@ -19,7 +19,7 @@ use allen_types::ids::SessionId;
 use allen_types::money::{CostBasis, MicroUsd, TokenUsage};
 use allen_types::session::{ContentBlock, SessionEntry, SessionEntryPayload};
 use futures_util::future::BoxFuture;
-use std::fmt;
+use thiserror::Error;
 
 /// Mutable context passed to [`RuntimeHook::on_before_model_call`] before dispatching a
 /// [`CompletionRequest`] to the model provider.
@@ -317,48 +317,23 @@ pub trait FinalAnswerCheck: Send + Sync {
 
 /// Typed error returned by [`ChildOrchestrator`] delegation and approval-relay operations.
 #[non_exhaustive]
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum OrchestratorError {
     /// Child delegation is not enabled in this runtime (returned by [`NoopChildOrchestrator`]).
+    #[error("child delegation disabled in this runtime")]
     Disabled,
     /// Delegated child ceiling or action violated policy rules.
-    PolicyDenied(PolicyError),
+    #[error("child delegation policy denied: {0}")]
+    PolicyDenied(#[from] PolicyError),
     /// Referenced child session does not exist or is unknown to the orchestrator.
+    #[error("child session not found: {0}")]
     ChildNotFound(SessionId),
     /// Orchestrator failed to allocate or start the child session.
+    #[error("failed to spawn child session: {0}")]
     SpawnFailed(String),
     /// Orchestrator failed to relay a parent approval decision to the child session.
+    #[error("failed to relay child approval: {0}")]
     RelayFailed(String),
-}
-
-impl fmt::Display for OrchestratorError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Disabled => f.write_str("child delegation disabled in this runtime"),
-            Self::PolicyDenied(err) => write!(f, "child delegation policy denied: {err}"),
-            Self::ChildNotFound(id) => write!(f, "child session not found: {id}"),
-            Self::SpawnFailed(msg) => write!(f, "failed to spawn child session: {msg}"),
-            Self::RelayFailed(msg) => write!(f, "failed to relay child approval: {msg}"),
-        }
-    }
-}
-
-impl std::error::Error for OrchestratorError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::PolicyDenied(err) => Some(err),
-            Self::Disabled
-            | Self::ChildNotFound(_)
-            | Self::SpawnFailed(_)
-            | Self::RelayFailed(_) => None,
-        }
-    }
-}
-
-impl From<PolicyError> for OrchestratorError {
-    fn from(err: PolicyError) -> Self {
-        Self::PolicyDenied(err)
-    }
 }
 
 /// Port for spawning policy-bounded child sessions and relaying parent human approvals.
