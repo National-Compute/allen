@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Preflight verification and resumable topological publisher for all 10 Allen crates.
-# Defaults to dry-run (`cargo publish --workspace --dry-run --locked`). Pass `--execute`
+# Preflight verification and resumable topological publisher for Allen workspace crates.
+# Defaults to dry-run (`cargo publish ... --dry-run --locked`). Pass `--execute`
 # to publish crates in topological order using Cargo's existing local authentication.
+# Pass `--crate <name>` for single-crate additive publishing verified against `<name>-v<VERSION>`.
 
 CRATES=(
   allen-types
@@ -16,11 +17,13 @@ CRATES=(
   allen-credentials
   allen-runtime
   allen-harness
+  allen-agent
 )
 
 EXECUTE=0
 VERIFY_OWNER=""
 WAIT_RATE_LIMIT=0
+SINGLE_CRATE=""
 
 usage() {
   cat <<'EOF'
@@ -30,6 +33,7 @@ Verify workspace gates and publish Allen crates in topological order.
 Runs in dry-run mode unless --execute is explicitly supplied.
 
 Options:
+  --crate <name>           Target one workspace crate for additive release (`<name>-v<VERSION>`)
   --execute                Publish unpublished crates to crates.io in topological order
   --verify-owner <login>   Verify <login> is listed as a crate owner on crates.io
   --wait-rate-limit        Sleep until Retry-After and retry when crates.io returns HTTP 429
@@ -39,6 +43,22 @@ EOF
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --crate)
+      if [[ $# -lt 2 || -z "$2" ]]; then
+        echo "error: --crate requires a workspace crate name" >&2
+        exit 2
+      fi
+      SINGLE_CRATE="$2"
+      shift 2
+      ;;
+    --crate=*)
+      SINGLE_CRATE="${1#--crate=}"
+      if [[ -z "${SINGLE_CRATE}" ]]; then
+        echo "error: --crate requires a workspace crate name" >&2
+        exit 2
+      fi
+      shift
+      ;;
     --execute)
       EXECUTE=1
       shift
@@ -256,15 +276,39 @@ print(f"WAIT_SECONDS={wait_seconds}")
 PY
 }
 
+if [[ -n "${SINGLE_CRATE}" ]]; then
+  found_single=0
+  for c in "${CRATES[@]}"; do
+    if [[ "${c}" == "${SINGLE_CRATE}" ]]; then
+      found_single=1
+      break
+    fi
+  done
+  if [[ "${found_single}" -eq 0 ]]; then
+    echo "error: unknown workspace crate '${SINGLE_CRATE}' (expected one of: ${CRATES[*]})" >&2
+    exit 2
+  fi
+  TARGET_CRATES=("${SINGLE_CRATE}")
+  EXPECTED_TAG="${SINGLE_CRATE}-v${VERSION}"
+else
+  TARGET_CRATES=("${CRATES[@]}")
+  EXPECTED_TAG="v${VERSION}"
+fi
+
 run_preflight_checks() {
   echo "Running preflight verification checks for Allen ${VERSION}..."
   bash scripts/check-boundaries.sh
   cargo fmt --all --check
   cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+  cargo clippy --locked -p allen-agent --no-default-features --all-targets -- -D warnings
   RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps --all-features
+  RUSTDOCFLAGS="-D warnings" cargo doc --locked -p allen-agent --no-deps --no-default-features
   cargo test --locked --workspace --all-features
   cargo test --locked --workspace --doc --all-features
   cargo test --locked -p allen-store-sqlite
+  cargo test --locked -p allen-agent --no-default-features
+  cargo test --locked -p allen-agent
+  cargo test --locked -p allen-agent --doc --no-default-features
 }
 
 if [[ "${EXECUTE}" -eq 1 ]]; then
@@ -274,15 +318,15 @@ if [[ "${EXECUTE}" -eq 1 ]]; then
   fi
 
   head_commit="$(git rev-parse HEAD)"
-  tag_ref="refs/tags/v${VERSION}"
+  tag_ref="refs/tags/${EXPECTED_TAG}"
   tag_commit="$(git rev-parse -q --verify "${tag_ref}^{commit}" || true)"
   if [[ -z "${tag_commit}" ]]; then
-    echo "error: release tag v${VERSION} does not exist locally." >&2
-    echo "Run on merged main: git tag -a \"v${VERSION}\" -m \"Allen v${VERSION}\" && git push origin \"v${VERSION}\"" >&2
+    echo "error: release tag ${EXPECTED_TAG} does not exist locally." >&2
+    echo "Run on merged main: git tag -a \"${EXPECTED_TAG}\" -m \"Release ${EXPECTED_TAG}\" && git push origin \"${EXPECTED_TAG}\"" >&2
     exit 1
   fi
   if [[ "${tag_commit}" != "${head_commit}" ]]; then
-    echo "error: release tag v${VERSION} points to ${tag_commit}, but HEAD is ${head_commit}." >&2
+    echo "error: release tag ${EXPECTED_TAG} points to ${tag_commit}, but HEAD is ${head_commit}." >&2
     exit 1
   fi
 
@@ -291,12 +335,12 @@ if [[ "${EXECUTE}" -eq 1 ]]; then
     remote_tag_commit="$(git ls-remote --tags origin "${tag_ref}" | awk 'NR==1 {print $1}')"
   fi
   if [[ -z "${remote_tag_commit}" ]]; then
-    echo "error: release tag v${VERSION} has not been pushed to origin." >&2
-    echo "Run: git push origin \"v${VERSION}\"" >&2
+    echo "error: release tag ${EXPECTED_TAG} has not been pushed to origin." >&2
+    echo "Run: git push origin \"${EXPECTED_TAG}\"" >&2
     exit 1
   fi
   if [[ "${remote_tag_commit}" != "${head_commit}" ]]; then
-    echo "error: origin tag v${VERSION} points to ${remote_tag_commit}, expected HEAD ${head_commit}." >&2
+    echo "error: origin tag ${EXPECTED_TAG} points to ${remote_tag_commit}, expected HEAD ${head_commit}." >&2
     exit 1
   fi
 fi
@@ -305,15 +349,20 @@ run_preflight_checks
 
 if [[ "${EXECUTE}" -eq 0 ]]; then
   dry_run_log="${SCRATCH_DIR}/dry-run.log"
-  echo "Running workspace dry-run publish check..."
-  cargo publish --workspace --dry-run --locked 2>&1 | tee "${dry_run_log}"
+  if [[ -n "${SINGLE_CRATE}" ]]; then
+    echo "Running dry-run publish check for ${SINGLE_CRATE}..."
+    cargo publish --locked -p "${SINGLE_CRATE}" --dry-run 2>&1 | tee "${dry_run_log}"
+  else
+    echo "Running workspace dry-run publish check..."
+    cargo publish --workspace --dry-run --locked 2>&1 | tee "${dry_run_log}"
+  fi
   if grep -qiE 'warning: package `[^`]+` in Cargo\.lock is yanked' "${dry_run_log}"; then
     echo "error: yanked package warning detected during cargo publish --dry-run" >&2
     exit 1
   fi
 
   if [[ -n "${VERIFY_OWNER}" ]]; then
-    for crate in "${CRATES[@]}"; do
+    for crate in "${TARGET_CRATES[@]}"; do
       code="$(crate_version_http_code "${crate}")"
       if [[ "${code}" == "200" ]]; then
         verify_crate_owner "${crate}" "${VERIFY_OWNER}"
@@ -326,15 +375,15 @@ if [[ "${EXECUTE}" -eq 0 ]]; then
     done
   fi
 
-  echo "OK: dry-run verification succeeded for all ${#CRATES[@]} Allen crates (${VERSION})."
+  echo "OK: dry-run verification succeeded for ${#TARGET_CRATES[@]} Allen crate(s) (${VERSION})."
   exit 0
 fi
 
 published_crates=()
-total="${#CRATES[@]}"
+total="${#TARGET_CRATES[@]}"
 
-for idx in "${!CRATES[@]}"; do
-  crate="${CRATES[$idx]}"
+for idx in "${!TARGET_CRATES[@]}"; do
+  crate="${TARGET_CRATES[$idx]}"
   step=$((idx + 1))
   echo ""
   echo "=== [${step}/${total}] ${crate} ${VERSION} ==="
@@ -396,7 +445,7 @@ for idx in "${!CRATES[@]}"; do
     done < <(parse_rate_limit_info "${publish_log}")
 
     if [[ "${IS_RATE_LIMIT}" -eq 1 ]]; then
-      remaining=("${CRATES[@]:idx}")
+      remaining=("${TARGET_CRATES[@]:idx}")
       echo "" >&2
       echo "RATE_LIMITED: crates.io returned HTTP 429 while publishing ${crate} ${VERSION}." >&2
       if [[ ${#published_crates[@]} -gt 0 ]]; then
@@ -421,7 +470,7 @@ for idx in "${!CRATES[@]}"; do
       exit 75
     fi
 
-    remaining=("${CRATES[@]:idx}")
+    remaining=("${TARGET_CRATES[@]:idx}")
     echo "error: cargo publish failed for ${crate} ${VERSION} (exit ${publish_status})." >&2
     echo "Remaining crates: ${remaining[*]}" >&2
     exit "${publish_status}"
@@ -429,4 +478,4 @@ for idx in "${!CRATES[@]}"; do
 done
 
 echo ""
-echo "OK: published and verified all ${#CRATES[@]} Allen crates at version ${VERSION}."
+echo "OK: published and verified ${#TARGET_CRATES[@]} Allen crate(s) at version ${VERSION}."

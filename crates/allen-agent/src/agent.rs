@@ -1,0 +1,2611 @@
+//! Fluent high-level [`Agent`], [`AgentBuilder`], and [`AgentSession`] wrappers built on
+//! [`allen_runtime::SessionRuntime`] and [`allen_harness`].
+
+use crate::prompt::{PiPromptConfig, build_pi_system_prompt, load_workspace_project_context};
+#[cfg(feature = "coding-tools")]
+use crate::tools::{coding_tools, read_only_tools};
+use allen_credentials::{LayeredCredentialProvider, ProviderKey, default_env_vars};
+use allen_harness::git_read::GitReadTool;
+use allen_harness::mcp::load_profile_mcp_tools;
+use allen_harness::pricing::{build_profile_pricing_catalog, catalog_cost_to_model_pricing};
+use allen_harness::prompt::GuardApprovalHook;
+use allen_harness::skills::{
+    DiscoveredSkill, ReadSkillTool, collect_skills_from_trusted_dir,
+    format_available_skills_section,
+};
+use allen_harness::tools::{AskTool, TodoItem, TodoTool};
+use allen_model::catalog::{
+    NativeProviderId, all_builtin_fallback_models, builtin_fallback_models,
+};
+use allen_model::provider::{
+    CredentialProvider, HttpUrl, ModelProvider, ProviderPolicy, ResidencyPolicy, SecretString,
+    WireProtocol,
+};
+use allen_model::transports::MultiProtocolHttpProvider;
+use allen_policy::policy::{
+    ActionDescriptor, Allowlist, EffectClass, ExecutionRole, PolicyCeiling, PolicyError,
+    PolicyGate, StaticPolicyGate,
+};
+use allen_policy::spend::BudgetLimits;
+use allen_runtime::tools::{StaticToolRegistry, Tool, ToolRegistryError};
+use allen_runtime::{
+    AfterModelCallContext, CompactionConfig, EffectApprovalHook, EventSink, PromptPrefix,
+    RunOutcome, RuntimeEvent, RuntimeHook, RuntimeOptions, SessionRuntime, ToolResultContext,
+    TurnStopReason,
+};
+use allen_store::{AgentStore, InMemoryStore, LeaseStore, OwnerId, SessionStore, StoreError};
+#[cfg(feature = "sqlite")]
+use allen_store_sqlite::{SqliteAgentStore, SqliteStoreConfig};
+use allen_types::ids::{CommandId, InvalidIdError, SessionId, SessionRevision, TenantId};
+use allen_types::lifecycle::CommandSettlement;
+use allen_types::money::{MicroUsd, PricingCatalog, StaticPricingCatalog, TokenUsage};
+use allen_types::session::{
+    ApprovalBinding, ContentBlock, InputBehavior, SessionCommand, SessionCommandBody, ThinkingLevel,
+};
+use futures_util::future::BoxFuture;
+use serde::Serialize;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt;
+use std::num::NonZeroU32;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use thiserror::Error;
+use tokio::sync::{OnceCell, mpsc, watch};
+use tokio::task::JoinHandle;
+
+static ID_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn next_unique_suffix() -> String {
+    let seq = ID_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    format!("{}:{nanos}:{seq}", std::process::id())
+}
+
+/// Typed error returned by [`AgentBuilder::build`], [`Agent`], and [`AgentSession`].
+#[non_exhaustive]
+#[derive(Debug, Error)]
+pub enum AgentError {
+    /// Builder or runtime configuration was invalid or incomplete.
+    #[error("invalid agent configuration: {0}")]
+    InvalidConfiguration(String),
+    /// Workspace filesystem setup or tool construction failed.
+    #[error("workspace error: {0}")]
+    Workspace(String),
+    /// Policy ceiling construction or authorization failed.
+    #[error("policy error: {0}")]
+    Policy(#[from] PolicyError),
+    /// Underlying session persistence operation failed.
+    #[error("store error: {0}")]
+    Store(#[from] StoreError),
+    /// Identifier validation failed.
+    #[error("invalid identifier: {0}")]
+    InvalidId(#[from] InvalidIdError),
+    /// Monetary spend or budget parameter validation failed.
+    #[error("spend error: {0}")]
+    Spend(#[from] allen_types::money::SpendError),
+    /// Duplicate or invalid tool registration.
+    #[error("tool registry error: {0}")]
+    ToolRegistry(#[from] ToolRegistryError),
+    /// Sending a new prompt was rejected because a human approval decision is still pending.
+    #[error(
+        "cannot send new prompt while approval `{approval_id}` is pending; call approve() or deny() first"
+    )]
+    ApprovalPending {
+        /// Pending approval identifier awaiting decision.
+        approval_id: String,
+    },
+    /// Caller attempted to approve or deny an unknown or expired approval identifier.
+    #[error("no pending approval matching `{0}`")]
+    ApprovalNotFound(String),
+    /// Session was already closed or its runtime channel shut down.
+    #[error("agent session is closed")]
+    SessionClosed,
+    /// Background runtime actor failed or panicked.
+    #[error("session runtime task failed: {0}")]
+    RuntimeTask(String),
+}
+
+#[cfg(feature = "coding-tools")]
+impl From<crate::fs::WorkspaceFsError> for AgentError {
+    fn from(err: crate::fs::WorkspaceFsError) -> Self {
+        Self::Workspace(err.to_string())
+    }
+}
+
+/// Decision returned by an inline `.on_approval(...)` handler.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ApprovalAction {
+    /// Approve the pending action so execution proceeds.
+    Approve,
+    /// Deny the pending action with an optional rationale shown to the session log.
+    Deny {
+        /// Optional human-readable denial reason.
+        reason: Option<String>,
+    },
+}
+
+impl ApprovalAction {
+    /// Constructs [`ApprovalAction::Approve`].
+    #[must_use]
+    pub const fn approve() -> Self {
+        Self::Approve
+    }
+
+    /// Constructs [`ApprovalAction::Deny`] with a reason string.
+    #[must_use]
+    pub fn deny(reason: impl Into<String>) -> Self {
+        Self::Deny {
+            reason: Some(reason.into()),
+        }
+    }
+}
+
+impl From<bool> for ApprovalAction {
+    fn from(approved: bool) -> Self {
+        if approved {
+            Self::Approve
+        } else {
+            Self::Deny { reason: None }
+        }
+    }
+}
+
+/// Details of a guard-flagged tool call paused awaiting caller approval.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PendingApproval {
+    /// Unique approval prompt identifier passed to [`AgentSession::approve`] or
+    /// [`AgentSession::deny`].
+    pub approval_id: String,
+    /// Name of the tool requesting execution (for example `"bash"`, `"write"`, or `"edit"`).
+    pub tool_name: String,
+    /// Human-readable reason the guard flagged this call.
+    pub summary: String,
+    /// Target commands or paths bound to this approval.
+    pub targets: Vec<String>,
+    /// Cryptographic SHA-256 digest binding the exact tool action.
+    pub action_sha256: String,
+    /// Durable session revision at which the pause occurred.
+    pub request_revision: SessionRevision,
+    /// JSON arguments passed by the model for this tool call.
+    pub arguments: serde_json::Value,
+}
+
+/// Reason a prompt execution stopped or paused.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum StopReason {
+    /// Assistant produced a complete answer.
+    Completed,
+    /// Assistant produced a final synthesis answer after hitting a soft budget stop.
+    CompletedAfterFinalTurn,
+    /// Execution paused on a guard-flagged effect; call [`AgentSession::approve`] or
+    /// [`AgentSession::deny`] with [`PendingApproval::approval_id`] to resume.
+    AwaitingApproval(PendingApproval),
+    /// Run reached a hard cost or token limit.
+    HardBudgetLimit,
+    /// Run exceeded its wall-clock time budget.
+    WallClockLimit,
+    /// Run reached `max_turns` before completing.
+    MaxTurns,
+    /// Model provider failed with an unrecoverable error.
+    ProviderFatalError {
+        /// Optional sanitized provider diagnostic message.
+        message: Option<String>,
+    },
+    /// Run was cancelled.
+    Cancelled,
+}
+
+/// Summary of one executed (or guard-denied) tool invocation during a prompt run.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ToolCallRecord {
+    /// Provider-assigned call identifier.
+    pub call_id: String,
+    /// Registered tool name.
+    pub tool_name: String,
+    /// JSON arguments supplied for the call.
+    pub arguments: serde_json::Value,
+    /// Rendered UTF-8 output returned to the model.
+    pub output_text: String,
+    /// `true` when the tool exited with an error or was denied.
+    pub is_error: bool,
+}
+
+/// Result returned by [`Agent::run`], [`AgentSession::send`], [`AgentSession::approve`], and
+/// [`AgentSession::deny`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct AgentOutput {
+    /// Assistant response text accumulated for the completed (or paused) turn.
+    pub text: String,
+    /// Number of assistant model turns completed during this submission.
+    pub turns: u32,
+    /// Ordered tool calls observed during this submission.
+    pub tool_calls: Vec<ToolCallRecord>,
+    /// Cumulative token usage across model calls in this submission.
+    pub usage: TokenUsage,
+    /// Cumulative settled cost in exact integer [`MicroUsd`] for this submission.
+    pub cost: MicroUsd,
+    /// Terminal or paused stop reason.
+    pub stop_reason: StopReason,
+    /// Session identifier owning this run.
+    pub session_id: SessionId,
+}
+
+/// Live streaming event emitted to callbacks registered via [`AgentBuilder::on_event`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum AgentEvent {
+    /// Incremental assistant text fragment.
+    TextDelta {
+        /// Text delta to append.
+        delta: String,
+    },
+    /// Incremental extended-thinking fragment.
+    ThinkingDelta {
+        /// Reasoning delta to append.
+        delta: String,
+    },
+    /// Transient retry reset; callers should discard partial buffered text for the aborted stream.
+    StreamReset,
+    /// A tool call is starting execution.
+    ToolStarted {
+        /// Provider call identifier.
+        call_id: String,
+        /// Registered tool name.
+        tool_name: String,
+        /// JSON arguments passed to the tool.
+        input: serde_json::Value,
+    },
+    /// A tool call completed or failed.
+    ToolFinished {
+        /// Provider call identifier.
+        call_id: String,
+        /// Registered tool name.
+        tool_name: String,
+        /// `true` if the tool returned an error.
+        is_error: bool,
+        /// Rendered tool output text.
+        output_text: String,
+    },
+    /// Guard approval pause requested.
+    ApprovalRequested(PendingApproval),
+    /// One assistant turn finished and settled spend.
+    TurnCompleted {
+        /// 1-based assistant turn index.
+        turn: u32,
+        /// Cumulative session cost so far.
+        cost: MicroUsd,
+        /// Cumulative session tokens so far.
+        tokens: u64,
+    },
+    /// Sanitized provider error encountered.
+    ProviderError {
+        /// Sanitized error message.
+        message: String,
+    },
+    /// Prompt execution finished or parked for approval.
+    RunCompleted {
+        /// Final or paused stop reason.
+        stop_reason: StopReason,
+        /// Assistant turns completed.
+        turns: u32,
+        /// Cost incurred.
+        cost: MicroUsd,
+    },
+}
+
+/// Target repositories mounted into [`AgentBuilder::with_git_read_tool`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum GitRepos {
+    /// Mount the agent's workspace root as `"."`.
+    #[default]
+    Workspace,
+    /// Mount one explicit repository directory as `"."`.
+    Single(PathBuf),
+    /// Mount multiple repositories keyed by slug.
+    Named(BTreeMap<String, PathBuf>),
+}
+
+impl From<PathBuf> for GitRepos {
+    fn from(path: PathBuf) -> Self {
+        Self::Single(path)
+    }
+}
+
+impl From<&Path> for GitRepos {
+    fn from(path: &Path) -> Self {
+        Self::Single(path.to_path_buf())
+    }
+}
+
+impl From<&str> for GitRepos {
+    fn from(path: &str) -> Self {
+        Self::Single(PathBuf::from(path))
+    }
+}
+
+impl From<BTreeMap<String, PathBuf>> for GitRepos {
+    fn from(map: BTreeMap<String, PathBuf>) -> Self {
+        Self::Named(map)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CodingToolPreset {
+    None,
+    #[cfg(feature = "coding-tools")]
+    Full,
+    #[cfg(feature = "coding-tools")]
+    ReadOnly,
+}
+
+type ApprovalHandlerFn = Arc<dyn Fn(&PendingApproval) -> ApprovalAction + Send + Sync>;
+type EventCallbackFn = Arc<dyn Fn(AgentEvent) + Send + Sync>;
+
+type StoreInitFn<S> = Arc<dyn Fn() -> BoxFuture<'static, Result<Arc<S>, AgentError>> + Send + Sync>;
+
+enum StoreSource<S: AgentStore> {
+    Ready(Arc<S>),
+    Lazy {
+        cell: Arc<OnceCell<Arc<S>>>,
+        init: StoreInitFn<S>,
+    },
+}
+
+impl<S: AgentStore> Clone for StoreSource<S> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Ready(s) => Self::Ready(Arc::clone(s)),
+            Self::Lazy { cell, init } => Self::Lazy {
+                cell: Arc::clone(cell),
+                init: Arc::clone(init),
+            },
+        }
+    }
+}
+
+impl<S: AgentStore> StoreSource<S> {
+    async fn get_or_init(&self) -> Result<Arc<S>, AgentError> {
+        match self {
+            Self::Ready(s) => Ok(Arc::clone(s)),
+            Self::Lazy { cell, init } => {
+                let store = cell.get_or_try_init(|| (init)()).await?;
+                Ok(Arc::clone(store))
+            }
+        }
+    }
+}
+
+/// Fluent builder constructing an [`Agent`].
+pub struct AgentBuilder<S: AgentStore = InMemoryStore> {
+    dir: Option<PathBuf>,
+    coding_preset: CodingToolPreset,
+    extra_tools: Vec<Arc<dyn Tool>>,
+    custom_system_prompt: Option<String>,
+    prompt_addons: Vec<String>,
+    project_context: Option<bool>,
+    model_spec: Option<String>,
+    model_from_env: bool,
+    base_url: Option<String>,
+    wire_protocol: Option<WireProtocol>,
+    api_key: Option<SecretString>,
+    credentials: Option<Arc<dyn CredentialProvider>>,
+    provider: Option<Arc<dyn ModelProvider>>,
+    profile_dir: Option<PathBuf>,
+    store: StoreSource<S>,
+    policy_gate: Option<Arc<dyn PolicyGate>>,
+    max_turns: u32,
+    limits: BudgetLimits,
+    thinking_level: ThinkingLevel,
+    residency: ResidencyPolicy,
+    skills_dirs: Vec<PathBuf>,
+    todo_tool: bool,
+    ask_tool: bool,
+    git_read_repos: Option<GitRepos>,
+    mcp_profile: Option<(PathBuf, Option<String>)>,
+    allow_unguarded_effects: bool,
+    approval_handler: Option<ApprovalHandlerFn>,
+    event_callback: Option<EventCallbackFn>,
+    runtime_hooks: Vec<Arc<dyn RuntimeHook>>,
+    compaction: Option<CompactionConfig>,
+    session_id: Option<SessionId>,
+    tenant_id: Option<TenantId>,
+}
+
+impl Default for AgentBuilder<InMemoryStore> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AgentBuilder<InMemoryStore> {
+    /// Creates a new [`AgentBuilder`] backed by [`InMemoryStore`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            dir: None,
+            coding_preset: CodingToolPreset::None,
+            extra_tools: Vec::new(),
+            custom_system_prompt: None,
+            prompt_addons: Vec::new(),
+            project_context: None,
+            model_spec: None,
+            model_from_env: false,
+            base_url: None,
+            wire_protocol: None,
+            api_key: None,
+            credentials: None,
+            provider: None,
+            profile_dir: None,
+            store: StoreSource::Ready(Arc::new(InMemoryStore::new())),
+            policy_gate: None,
+            max_turns: 32,
+            limits: BudgetLimits::default(),
+            thinking_level: ThinkingLevel::Off,
+            residency: ResidencyPolicy::default(),
+            skills_dirs: Vec::new(),
+            todo_tool: false,
+            ask_tool: false,
+            git_read_repos: None,
+            mcp_profile: None,
+            allow_unguarded_effects: false,
+            approval_handler: None,
+            event_callback: None,
+            runtime_hooks: Vec::new(),
+            compaction: None,
+            session_id: None,
+            tenant_id: None,
+        }
+    }
+}
+
+impl<S: AgentStore + 'static> AgentBuilder<S> {
+    /// Sets the workspace root directory used by tools and project context discovery.
+    #[must_use]
+    pub fn in_dir(mut self, path: impl AsRef<Path>) -> Self {
+        self.dir = Some(path.as_ref().to_path_buf());
+        self
+    }
+
+    /// Enables the four Pi-style coding tools (`read`, `write`, `edit`, `bash`) confined to the
+    /// workspace directory, and defaults project context (`AGENTS.md` / `CLAUDE.md`) loading to
+    /// `true` unless overridden with [`Self::with_project_context`].
+    #[cfg(feature = "coding-tools")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "coding-tools")))]
+    #[must_use]
+    pub fn with_coding_tools(mut self) -> Self {
+        self.coding_preset = CodingToolPreset::Full;
+        self
+    }
+
+    /// Enables read-only workspace access (`read` tool only).
+    #[cfg(feature = "coding-tools")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "coding-tools")))]
+    #[must_use]
+    pub fn with_read_only_tools(mut self) -> Self {
+        self.coding_preset = CodingToolPreset::ReadOnly;
+        self
+    }
+
+    /// Registers an additional custom [`Tool`].
+    #[must_use]
+    pub fn with_tool(mut self, tool: Arc<dyn Tool>) -> Self {
+        self.extra_tools.push(tool);
+        self
+    }
+
+    /// Replaces the default Pi-style system prompt preamble and guidelines with a custom base
+    /// prompt string.
+    #[must_use]
+    pub fn with_system_prompt(mut self, prompt: impl Into<String>) -> Self {
+        self.custom_system_prompt = Some(prompt.into());
+        self
+    }
+
+    /// Appends an extra instruction section to the assembled system prompt.
+    #[must_use]
+    pub fn with_prompt_addon(mut self, addon: impl Into<String>) -> Self {
+        self.prompt_addons.push(addon.into());
+        self
+    }
+
+    /// Enables or disables loading `AGENTS.md` (falling back to `CLAUDE.md`) from the
+    /// workspace root into the system prompt.
+    #[must_use]
+    pub fn with_project_context(mut self, enabled: bool) -> Self {
+        self.project_context = Some(enabled);
+        self
+    }
+
+    /// Sets the target model specification (for example `"anthropic/claude-sonnet-4-5"`,
+    /// `"openai/gpt-5"`, `"google/gemini-2.5-pro"`, or `"openrouter/anthropic/claude-sonnet-4.5"`).
+    #[must_use]
+    pub fn with_model(mut self, model: impl Into<String>) -> Self {
+        self.model_spec = Some(model.into());
+        self
+    }
+
+    /// Resolves the model from `ALLEN_MODEL` or configured provider API key environment
+    /// variables (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`,
+    /// `OPENROUTER_API_KEY`, `OPENAI_CODEX_ACCESS_TOKEN`).
+    #[must_use]
+    pub fn with_model_from_env(mut self) -> Self {
+        self.model_from_env = true;
+        self
+    }
+
+    /// Overrides the HTTP base URL used by the default live [`MultiProtocolHttpProvider`].
+    #[must_use]
+    pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
+        self.base_url = Some(base_url.into());
+        self
+    }
+
+    /// Overrides the [`WireProtocol`] inferred from the model specification.
+    #[must_use]
+    pub fn with_wire_protocol(mut self, protocol: WireProtocol) -> Self {
+        self.wire_protocol = Some(protocol);
+        self
+    }
+
+    /// Supplies an explicit API key [`SecretString`] for live provider calls.
+    #[must_use]
+    pub fn with_api_key(mut self, api_key: SecretString) -> Self {
+        self.api_key = Some(api_key);
+        self
+    }
+
+    /// Supplies a custom [`CredentialProvider`] for live provider calls.
+    #[must_use]
+    pub fn with_credentials(mut self, credentials: Arc<dyn CredentialProvider>) -> Self {
+        self.credentials = Some(credentials);
+        self
+    }
+
+    /// Supplies an explicit [`ModelProvider`] (such as [`allen_model::provider::ScriptedProvider`]
+    /// for offline tests or a custom gateway adapter).
+    #[must_use]
+    pub fn with_provider(mut self, provider: Arc<dyn ModelProvider>) -> Self {
+        self.provider = Some(provider);
+        self
+    }
+
+    /// Configures a profile directory containing optional `auth.json` and pricing catalogs.
+    #[must_use]
+    pub fn with_profile_dir(mut self, path: impl AsRef<Path>) -> Self {
+        self.profile_dir = Some(path.as_ref().to_path_buf());
+        self
+    }
+
+    /// Replaces the backing [`AgentStore`] implementation.
+    #[must_use]
+    pub fn with_store<S2: AgentStore + 'static>(self, store: Arc<S2>) -> AgentBuilder<S2> {
+        AgentBuilder {
+            dir: self.dir,
+            coding_preset: self.coding_preset,
+            extra_tools: self.extra_tools,
+            custom_system_prompt: self.custom_system_prompt,
+            prompt_addons: self.prompt_addons,
+            project_context: self.project_context,
+            model_spec: self.model_spec,
+            model_from_env: self.model_from_env,
+            base_url: self.base_url,
+            wire_protocol: self.wire_protocol,
+            api_key: self.api_key,
+            credentials: self.credentials,
+            provider: self.provider,
+            profile_dir: self.profile_dir,
+            store: StoreSource::Ready(store),
+            policy_gate: self.policy_gate,
+            max_turns: self.max_turns,
+            limits: self.limits,
+            thinking_level: self.thinking_level,
+            residency: self.residency,
+            skills_dirs: self.skills_dirs,
+            todo_tool: self.todo_tool,
+            ask_tool: self.ask_tool,
+            git_read_repos: self.git_read_repos,
+            mcp_profile: self.mcp_profile,
+            allow_unguarded_effects: self.allow_unguarded_effects,
+            approval_handler: self.approval_handler,
+            event_callback: self.event_callback,
+            runtime_hooks: self.runtime_hooks,
+            compaction: self.compaction,
+            session_id: self.session_id,
+            tenant_id: self.tenant_id,
+        }
+    }
+
+    /// Switches persistence to a durable [`SqliteAgentStore`] at `path` (migrated lazily on
+    /// [`Agent::start`] / [`Agent::run`]).
+    #[cfg(feature = "sqlite")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "sqlite")))]
+    #[must_use]
+    pub fn with_sqlite(self, path: impl Into<PathBuf>) -> AgentBuilder<SqliteAgentStore> {
+        let db_path = path.into();
+        let init: StoreInitFn<SqliteAgentStore> = Arc::new(move || {
+            let p = db_path.clone();
+            Box::pin(async move {
+                let cfg = SqliteStoreConfig::try_new(p)?;
+                let store = SqliteAgentStore::connect_and_migrate(cfg).await?;
+                Ok(Arc::new(store))
+            })
+        });
+        AgentBuilder {
+            dir: self.dir,
+            coding_preset: self.coding_preset,
+            extra_tools: self.extra_tools,
+            custom_system_prompt: self.custom_system_prompt,
+            prompt_addons: self.prompt_addons,
+            project_context: self.project_context,
+            model_spec: self.model_spec,
+            model_from_env: self.model_from_env,
+            base_url: self.base_url,
+            wire_protocol: self.wire_protocol,
+            api_key: self.api_key,
+            credentials: self.credentials,
+            provider: self.provider,
+            profile_dir: self.profile_dir,
+            store: StoreSource::Lazy {
+                cell: Arc::new(OnceCell::new()),
+                init,
+            },
+            policy_gate: self.policy_gate,
+            max_turns: self.max_turns,
+            limits: self.limits,
+            thinking_level: self.thinking_level,
+            residency: self.residency,
+            skills_dirs: self.skills_dirs,
+            todo_tool: self.todo_tool,
+            ask_tool: self.ask_tool,
+            git_read_repos: self.git_read_repos,
+            mcp_profile: self.mcp_profile,
+            allow_unguarded_effects: self.allow_unguarded_effects,
+            approval_handler: self.approval_handler,
+            event_callback: self.event_callback,
+            runtime_hooks: self.runtime_hooks,
+            compaction: self.compaction,
+            session_id: self.session_id,
+            tenant_id: self.tenant_id,
+        }
+    }
+
+    /// Overrides the auto-derived [`StaticPolicyGate`] with a custom [`PolicyGate`].
+    #[must_use]
+    pub fn with_policy_gate(mut self, gate: Arc<dyn PolicyGate>) -> Self {
+        self.policy_gate = Some(gate);
+        self
+    }
+
+    /// Sets the maximum assistant turns per submitted prompt (defaults to `32`).
+    #[must_use]
+    pub const fn with_max_turns(mut self, max_turns: u32) -> Self {
+        self.max_turns = max_turns;
+        self
+    }
+
+    /// Sets the hard monetary spend cap in integer [`MicroUsd`].
+    #[must_use]
+    pub const fn with_max_spend(mut self, max_spend: MicroUsd) -> Self {
+        self.limits.hard_cost_cap = Some(max_spend);
+        self
+    }
+
+    /// Replaces the full [`BudgetLimits`] enforced by the runtime.
+    #[must_use]
+    pub const fn with_limits(mut self, limits: BudgetLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    /// Sets the [`ThinkingLevel`] forwarded on model requests.
+    #[must_use]
+    pub const fn with_thinking(mut self, level: ThinkingLevel) -> Self {
+        self.thinking_level = level;
+        self
+    }
+
+    /// Configures the model [`ResidencyPolicy`].
+    #[must_use]
+    pub fn with_residency(mut self, residency: ResidencyPolicy) -> Self {
+        self.residency = residency;
+        self
+    }
+
+    /// Scans `dir` for `SKILL.md` skills and registers [`ReadSkillTool`] when at least one skill
+    /// is discovered.
+    #[must_use]
+    pub fn with_skills(mut self, dir: impl AsRef<Path>) -> Self {
+        self.skills_dirs.push(dir.as_ref().to_path_buf());
+        self
+    }
+
+    /// Registers [`TodoTool`] (`todo`) for structured checklist tracking.
+    #[must_use]
+    pub const fn with_todo_tool(mut self) -> Self {
+        self.todo_tool = true;
+        self
+    }
+
+    /// Registers [`AskTool`] (`ask`) for structured question validation.
+    #[must_use]
+    pub const fn with_ask_tool(mut self) -> Self {
+        self.ask_tool = true;
+        self
+    }
+
+    /// Registers [`GitReadTool`] (`git_read`) over `repos`.
+    #[must_use]
+    pub fn with_git_read_tool(mut self, repos: impl Into<GitRepos>) -> Self {
+        self.git_read_repos = Some(repos.into());
+        self
+    }
+
+    /// Loads MCP tools from `<agent_dir>/mcp.json` (and optional `<agent_dir>/users/<user_id>/mcp.json`)
+    /// when starting a session.
+    #[must_use]
+    pub fn with_mcp_from_profile(
+        mut self,
+        agent_dir: impl AsRef<Path>,
+        user_id: Option<&str>,
+    ) -> Self {
+        self.mcp_profile = Some((agent_dir.as_ref().to_path_buf(), user_id.map(str::to_owned)));
+        self
+    }
+
+    /// Installs an inline approval handler invoked whenever [`GuardApprovalHook`] flags a tool call.
+    #[must_use]
+    pub fn on_approval<F, R>(mut self, handler: F) -> Self
+    where
+        F: Fn(&PendingApproval) -> R + Send + Sync + 'static,
+        R: Into<ApprovalAction>,
+    {
+        self.approval_handler = Some(Arc::new(move |req| handler(req).into()));
+        self
+    }
+
+    /// Disables [`GuardApprovalHook`] for isolated sandboxes and containers where destructive
+    /// shell commands and secret-file writes should run without approval pauses.
+    #[must_use]
+    pub const fn allow_unguarded_effects(mut self) -> Self {
+        self.allow_unguarded_effects = true;
+        self
+    }
+
+    /// Registers a callback receiving live [`AgentEvent`] notifications during execution.
+    #[must_use]
+    pub fn on_event<F>(mut self, callback: F) -> Self
+    where
+        F: Fn(AgentEvent) + Send + Sync + 'static,
+    {
+        self.event_callback = Some(Arc::new(callback));
+        self
+    }
+
+    /// Appends a [`RuntimeHook`] middleware to the underlying [`SessionRuntime`].
+    #[must_use]
+    pub fn with_runtime_hook(mut self, hook: Arc<dyn RuntimeHook>) -> Self {
+        self.runtime_hooks.push(hook);
+        self
+    }
+
+    /// Enables automatic context compaction with `config`.
+    #[must_use]
+    pub fn with_compaction(mut self, config: CompactionConfig) -> Self {
+        self.compaction = Some(config);
+        self
+    }
+
+    /// Pins an explicit [`SessionId`] (useful for resuming durable SQLite sessions across restarts).
+    #[must_use]
+    pub fn with_session_id(mut self, session_id: SessionId) -> Self {
+        self.session_id = Some(session_id);
+        self
+    }
+
+    /// Pins an explicit [`TenantId`] (defaults to `"local"`).
+    #[must_use]
+    pub fn with_tenant_id(mut self, tenant_id: TenantId) -> Self {
+        self.tenant_id = Some(tenant_id);
+        self
+    }
+
+    /// Validates configuration and constructs an [`Agent`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AgentError`] when the workspace directory cannot be resolved, `max_turns` is
+    /// zero, no model or provider was configured, credentials/URLs are invalid, or tool
+    /// registration fails.
+    pub fn build(self) -> Result<Agent<S>, AgentError> {
+        let raw_dir = match self.dir {
+            Some(d) => d,
+            None => std::env::current_dir().map_err(|e| AgentError::Workspace(e.to_string()))?,
+        };
+        let working_dir =
+            std::fs::canonicalize(&raw_dir).map_err(|e| AgentError::Workspace(e.to_string()))?;
+
+        let max_turns = NonZeroU32::new(self.max_turns)
+            .ok_or_else(|| AgentError::InvalidConfiguration("max_turns must be >= 1".to_owned()))?;
+
+        let (model_id, protocol, provider) = resolve_provider_and_model(
+            self.model_spec.as_deref(),
+            self.model_from_env,
+            self.base_url.as_deref(),
+            self.wire_protocol,
+            self.api_key,
+            self.credentials,
+            self.provider,
+            self.profile_dir.as_deref(),
+        )?;
+
+        let mut base_tools: Vec<Arc<dyn Tool>> = match self.coding_preset {
+            CodingToolPreset::None => Vec::new(),
+            #[cfg(feature = "coding-tools")]
+            CodingToolPreset::Full => coding_tools(&working_dir)?,
+            #[cfg(feature = "coding-tools")]
+            CodingToolPreset::ReadOnly => read_only_tools(&working_dir)?,
+        };
+
+        let mut skills_section = None;
+        if !self.skills_dirs.is_empty() {
+            let mut discovered: BTreeMap<String, DiscoveredSkill> = BTreeMap::new();
+            for dir in &self.skills_dirs {
+                collect_skills_from_trusted_dir(dir, "profile", &mut discovered);
+            }
+            if !discovered.is_empty() {
+                skills_section = Some(format_available_skills_section(&discovered));
+                let skill_dirs: BTreeMap<String, PathBuf> = discovered
+                    .into_iter()
+                    .map(|(name, sk)| (name, sk.root_dir))
+                    .collect();
+                base_tools.push(Arc::new(ReadSkillTool::new(skill_dirs)));
+            }
+        }
+
+        let todo_state = if self.todo_tool {
+            let state = Arc::new(Mutex::new(Vec::new()));
+            base_tools.push(Arc::new(TodoTool::new(Arc::clone(&state))));
+            Some(state)
+        } else {
+            None
+        };
+
+        if self.ask_tool {
+            base_tools.push(Arc::new(AskTool::new()));
+        }
+
+        if let Some(repos) = self.git_read_repos {
+            let map = match repos {
+                GitRepos::Workspace => BTreeMap::from([(".".to_owned(), working_dir.clone())]),
+                GitRepos::Single(p) => {
+                    let resolved = std::fs::canonicalize(&p).unwrap_or(p);
+                    BTreeMap::from([(".".to_owned(), resolved)])
+                }
+                GitRepos::Named(m) => m,
+            };
+            base_tools.push(Arc::new(GitReadTool::new(map)));
+        }
+
+        base_tools.extend(self.extra_tools);
+
+        // Validate duplicate static tool names upfront.
+        let _ = StaticToolRegistry::try_new(base_tools.clone())?;
+
+        #[cfg(feature = "coding-tools")]
+        let default_project_ctx = matches!(self.coding_preset, CodingToolPreset::Full);
+        #[cfg(not(feature = "coding-tools"))]
+        let default_project_ctx = false;
+
+        let load_project_ctx = self.project_context.unwrap_or(default_project_ctx);
+        let project_context = if load_project_ctx {
+            load_workspace_project_context(&working_dir)
+        } else {
+            None
+        };
+
+        let pricing = build_pricing_catalog(self.profile_dir.as_deref());
+        let tenant_id = match self.tenant_id {
+            Some(t) => t,
+            None => TenantId::try_new("local")?,
+        };
+
+        let static_tool_names: Vec<String> = base_tools
+            .iter()
+            .map(|t| t.declaration().name.clone())
+            .collect();
+        let system_prompt = build_pi_system_prompt(&PiPromptConfig {
+            working_dir: &working_dir,
+            active_tools: &static_tool_names,
+            project_context: project_context.as_ref(),
+            skills_section: skills_section.as_deref(),
+            addons: &self.prompt_addons,
+            custom_base_prompt: self.custom_system_prompt.as_deref(),
+        });
+
+        Ok(Agent {
+            working_dir,
+            base_tools,
+            custom_system_prompt: self.custom_system_prompt,
+            prompt_addons: self.prompt_addons,
+            project_context,
+            skills_section,
+            system_prompt,
+            model_id,
+            protocol,
+            provider,
+            store: self.store,
+            policy_gate: self.policy_gate,
+            max_turns,
+            limits: self.limits,
+            thinking_level: self.thinking_level,
+            residency: self.residency,
+            pricing,
+            mcp_profile: self.mcp_profile,
+            allow_unguarded_effects: self.allow_unguarded_effects,
+            approval_handler: self.approval_handler,
+            event_callback: self.event_callback,
+            runtime_hooks: self.runtime_hooks,
+            compaction: self.compaction,
+            session_id: self.session_id,
+            tenant_id,
+            todo_state,
+        })
+    }
+}
+
+/// Configured agent blueprint ready to run single-shot prompts ([`Agent::run`]) or start
+/// multi-turn interactive sessions ([`Agent::start`]).
+pub struct Agent<S: AgentStore = InMemoryStore> {
+    working_dir: PathBuf,
+    base_tools: Vec<Arc<dyn Tool>>,
+    custom_system_prompt: Option<String>,
+    prompt_addons: Vec<String>,
+    project_context: Option<crate::prompt::ProjectContextFile>,
+    skills_section: Option<String>,
+    system_prompt: String,
+    model_id: String,
+    protocol: WireProtocol,
+    provider: Arc<dyn ModelProvider>,
+    store: StoreSource<S>,
+    policy_gate: Option<Arc<dyn PolicyGate>>,
+    max_turns: NonZeroU32,
+    limits: BudgetLimits,
+    thinking_level: ThinkingLevel,
+    residency: ResidencyPolicy,
+    pricing: Arc<dyn PricingCatalog>,
+    mcp_profile: Option<(PathBuf, Option<String>)>,
+    allow_unguarded_effects: bool,
+    approval_handler: Option<ApprovalHandlerFn>,
+    event_callback: Option<EventCallbackFn>,
+    runtime_hooks: Vec<Arc<dyn RuntimeHook>>,
+    compaction: Option<CompactionConfig>,
+    session_id: Option<SessionId>,
+    tenant_id: TenantId,
+    todo_state: Option<Arc<Mutex<Vec<TodoItem>>>>,
+}
+
+impl Agent<InMemoryStore> {
+    /// Starts constructing an [`Agent`] with [`AgentBuilder::new`].
+    #[must_use]
+    pub fn builder() -> AgentBuilder<InMemoryStore> {
+        AgentBuilder::new()
+    }
+}
+
+impl<S: AgentStore + 'static> Agent<S> {
+    /// Returns the assembled Pi-style system prompt for this agent's statically registered tools.
+    #[must_use]
+    pub fn system_prompt(&self) -> &str {
+        &self.system_prompt
+    }
+
+    /// Returns the canonical workspace root directory.
+    #[must_use]
+    pub fn working_dir(&self) -> &Path {
+        &self.working_dir
+    }
+
+    /// Returns the resolved model identifier.
+    #[must_use]
+    pub fn model_id(&self) -> &str {
+        &self.model_id
+    }
+
+    /// Returns the current todo checklist snapshot when [`AgentBuilder::with_todo_tool`] was
+    /// enabled.
+    #[must_use]
+    pub fn todos(&self) -> Option<Vec<TodoItem>> {
+        self.todo_state
+            .as_ref()
+            .map(|s| s.lock().unwrap_or_else(|e| e.into_inner()).clone())
+    }
+
+    /// Starts a live multi-turn [`AgentSession`] backed by this agent's configuration and store.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AgentError`] if initializing the store, building the tool registry or policy
+    /// gate, acquiring the session lease, or opening the session fails.
+    pub async fn start(&self) -> Result<AgentSession<S>, AgentError> {
+        let store = self.store.get_or_init().await?;
+
+        let mut tools = self.base_tools.clone();
+        if let Some((ref agent_dir, ref user_id)) = self.mcp_profile {
+            let loaded = load_profile_mcp_tools(agent_dir, user_id.as_deref()).await;
+            for warning in loaded.warnings {
+                tracing::warn!(%warning, "MCP discovery warning");
+            }
+            tools.extend(loaded.tools);
+        }
+
+        let tool_names: Vec<String> = tools.iter().map(|t| t.declaration().name.clone()).collect();
+        let prompt = if self.mcp_profile.is_some() {
+            build_pi_system_prompt(&PiPromptConfig {
+                working_dir: &self.working_dir,
+                active_tools: &tool_names,
+                project_context: self.project_context.as_ref(),
+                skills_section: self.skills_section.as_deref(),
+                addons: &self.prompt_addons,
+                custom_base_prompt: self.custom_system_prompt.as_deref(),
+            })
+        } else {
+            self.system_prompt.clone()
+        };
+
+        let gate: Arc<dyn PolicyGate> = match self.policy_gate {
+            Some(ref g) => Arc::clone(g),
+            None => Arc::new(build_default_policy_gate(
+                &self.working_dir,
+                &tools,
+                self.limits.hard_cost_cap,
+            )?),
+        };
+        let tool_registry = Arc::new(StaticToolRegistry::try_new(tools)?);
+
+        let session_id = match self.session_id {
+            Some(ref id) => id.clone(),
+            None => SessionId::try_new(format!("sess:{}", next_unique_suffix()))?,
+        };
+        let owner_id = OwnerId::try_new(format!("allen-agent:{}", next_unique_suffix()))?;
+
+        match store
+            .create_session(&self.tenant_id, &session_id, None)
+            .await
+        {
+            Ok(_) | Err(StoreError::DuplicateIdempotencyKey(_)) => {}
+            Err(err) => return Err(err.into()),
+        }
+        let lease = store
+            .acquire_session_lease(
+                &self.tenant_id,
+                &session_id,
+                &owner_id,
+                Duration::from_secs(3600),
+            )
+            .await?;
+
+        let tracker = Arc::new(Mutex::new(TurnTracker::default()));
+        let (raw_event_tx, raw_event_rx) = mpsc::unbounded_channel();
+        let event_sink = Arc::new(AgentEventSink { tx: raw_event_tx });
+        let tracker_hook = Arc::new(AgentTelemetryHook {
+            tracker: Arc::clone(&tracker),
+        });
+        let approval_hook = Arc::new(AgentApprovalHook {
+            guard: (!self.allow_unguarded_effects).then_some(GuardApprovalHook),
+            tracker: Arc::clone(&tracker),
+        });
+
+        let provider_policy = ProviderPolicy {
+            residency: self.residency.clone(),
+            ..ProviderPolicy::default()
+        };
+
+        let mut options = RuntimeOptions::new(self.model_id.clone(), self.protocol)
+            .with_thinking(self.thinking_level)
+            .with_provider_policy(provider_policy)
+            .with_limits(self.limits)
+            .with_pricing(Arc::clone(&self.pricing))
+            .with_max_turns(self.max_turns)
+            .with_approval_hook(approval_hook)
+            .with_runtime_hook(tracker_hook);
+
+        if let Some(ref comp) = self.compaction {
+            options = options.with_compaction(comp.clone());
+        }
+        for hook in &self.runtime_hooks {
+            options = options.with_runtime_hook(Arc::clone(hook));
+        }
+
+        let runtime =
+            SessionRuntime::builder(store, Arc::clone(&self.provider), gate, tool_registry)
+                .with_events(event_sink)
+                .build();
+
+        let (cmd_tx, cmd_rx) = mpsc::channel(64);
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let prefix = PromptPrefix::stable_only(prompt);
+
+        let task = tokio::spawn(async move {
+            runtime
+                .serve_session_with_outcome(lease, prefix, options, cmd_rx, cancel_rx)
+                .await
+        });
+
+        let mut session = AgentSession {
+            session_id,
+            cmd_tx,
+            cancel_tx,
+            event_rx: raw_event_rx,
+            tracker,
+            approval_handler: self.approval_handler.clone(),
+            event_callback: self.event_callback.clone(),
+            pending_approval: None,
+            task: Some(task),
+            closed: false,
+            total_cost: MicroUsd::ZERO,
+            todo_state: self.todo_state.clone(),
+            _store: std::marker::PhantomData,
+        };
+
+        // Open the session so it transitions to Ready(Idle) before returning.
+        let open_id = CommandId::try_new(format!("open:{}", next_unique_suffix()))?;
+        session
+            .cmd_tx
+            .send(SessionCommand {
+                command_id: open_id.clone(),
+                expected_revision: None,
+                origin: None,
+                body: SessionCommandBody::OpenAndConfigure {
+                    controls: Vec::new(),
+                },
+            })
+            .await
+            .map_err(|_| AgentError::SessionClosed)?;
+        session.wait_for_command_settlement(&open_id).await?;
+
+        Ok(session)
+    }
+
+    /// Executes a single-shot prompt and returns the resulting [`AgentOutput`].
+    ///
+    /// If [`GuardApprovalHook`] pauses an effect and no [`AgentBuilder::on_approval`] handler was
+    /// registered, `run` returns `AgentOutput` with [`StopReason::AwaitingApproval`] cleanly
+    /// without executing the gated effect.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AgentError`] if session startup, persistence, or command dispatch fails.
+    pub async fn run(&self, prompt: impl Into<String>) -> Result<AgentOutput, AgentError> {
+        let mut session = self.start().await?;
+        let output = session.send(prompt).await?;
+        if !matches!(output.stop_reason, StopReason::AwaitingApproval(_)) {
+            session.close().await?;
+        }
+        Ok(output)
+    }
+}
+
+/// Active multi-turn session handle returned by [`Agent::start`].
+pub struct AgentSession<S: AgentStore = InMemoryStore> {
+    session_id: SessionId,
+    cmd_tx: mpsc::Sender<SessionCommand>,
+    cancel_tx: watch::Sender<bool>,
+    event_rx: mpsc::UnboundedReceiver<RuntimeEvent>,
+    tracker: Arc<Mutex<TurnTracker>>,
+    approval_handler: Option<ApprovalHandlerFn>,
+    event_callback: Option<EventCallbackFn>,
+    pending_approval: Option<PendingApprovalState>,
+    task: Option<JoinHandle<Result<Option<RunOutcome>, StoreError>>>,
+    closed: bool,
+    total_cost: MicroUsd,
+    todo_state: Option<Arc<Mutex<Vec<TodoItem>>>>,
+    _store: std::marker::PhantomData<fn() -> S>,
+}
+
+struct PendingApprovalState {
+    binding: ApprovalBinding,
+    public: PendingApproval,
+    submit_cmd_id: CommandId,
+}
+
+impl<S: AgentStore> Drop for AgentSession<S> {
+    fn drop(&mut self) {
+        let _ = self.cancel_tx.send(true);
+    }
+}
+
+impl<S: AgentStore + 'static> AgentSession<S> {
+    /// Returns the [`SessionId`] bound to this session.
+    #[must_use]
+    pub fn session_id(&self) -> &SessionId {
+        &self.session_id
+    }
+
+    /// Returns the cumulative settled cost across completed submissions in this session.
+    #[must_use]
+    pub const fn total_cost(&self) -> MicroUsd {
+        self.total_cost
+    }
+
+    /// Returns the currently paused approval request, if any.
+    #[must_use]
+    pub fn pending_approval(&self) -> Option<&PendingApproval> {
+        self.pending_approval.as_ref().map(|p| &p.public)
+    }
+
+    /// Returns the current todo checklist snapshot when [`AgentBuilder::with_todo_tool`] was
+    /// enabled.
+    #[must_use]
+    pub fn todos(&self) -> Option<Vec<TodoItem>> {
+        self.todo_state
+            .as_ref()
+            .map(|s| s.lock().unwrap_or_else(|e| e.into_inner()).clone())
+    }
+
+    /// Sends a user prompt into the session and runs until completion, budget/turn limit, error,
+    /// or a guard approval pause ([`StopReason::AwaitingApproval`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AgentError::ApprovalPending`] if a previous pause has not yet been resolved via
+    /// [`Self::approve`] or [`Self::deny`], [`AgentError::SessionClosed`] if already closed, or
+    /// store/runtime errors.
+    pub async fn send(&mut self, prompt: impl Into<String>) -> Result<AgentOutput, AgentError> {
+        if self.closed {
+            return Err(AgentError::SessionClosed);
+        }
+        if let Some(ref pending) = self.pending_approval {
+            return Err(AgentError::ApprovalPending {
+                approval_id: pending.public.approval_id.clone(),
+            });
+        }
+
+        self.tracker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reset_for_submission();
+
+        let submit_cmd_id = CommandId::try_new(format!("submit:{}", next_unique_suffix()))?;
+        self.cmd_tx
+            .send(SessionCommand {
+                command_id: submit_cmd_id.clone(),
+                expected_revision: None,
+                origin: None,
+                body: SessionCommandBody::Submit {
+                    behavior: InputBehavior::Start,
+                    blocks: vec![ContentBlock::text(prompt.into())],
+                },
+            })
+            .await
+            .map_err(|_| AgentError::SessionClosed)?;
+
+        self.drive_turn(&submit_cmd_id).await
+    }
+
+    /// Approves a paused action identified by `approval_id` and resumes the active turn.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AgentError::ApprovalNotFound`] if no pending approval matches `approval_id`, or
+    /// runtime/store errors.
+    pub async fn approve(&mut self, approval_id: &str) -> Result<AgentOutput, AgentError> {
+        self.decide_pending(approval_id, true, None).await
+    }
+
+    /// Denies a paused action identified by `approval_id` (refusing execution of that tool call)
+    /// and resumes the active turn so the model observes the denial.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AgentError::ApprovalNotFound`] if no pending approval matches `approval_id`, or
+    /// runtime/store errors.
+    pub async fn deny(
+        &mut self,
+        approval_id: &str,
+        reason: impl Into<String>,
+    ) -> Result<AgentOutput, AgentError> {
+        let reason_str = reason.into();
+        let note = (!reason_str.trim().is_empty()).then_some(reason_str);
+        self.decide_pending(approval_id, false, note).await
+    }
+
+    async fn decide_pending(
+        &mut self,
+        approval_id: &str,
+        approved: bool,
+        note: Option<String>,
+    ) -> Result<AgentOutput, AgentError> {
+        if self.closed {
+            return Err(AgentError::SessionClosed);
+        }
+        let Some(pending) = self.pending_approval.take() else {
+            return Err(AgentError::ApprovalNotFound(approval_id.to_owned()));
+        };
+        if pending.public.approval_id != approval_id {
+            self.pending_approval = Some(pending);
+            return Err(AgentError::ApprovalNotFound(approval_id.to_owned()));
+        }
+
+        let cmd_id = CommandId::try_new(format!("appr-dec:{}", next_unique_suffix()))?;
+        self.cmd_tx
+            .send(SessionCommand {
+                command_id: cmd_id,
+                expected_revision: None,
+                origin: None,
+                body: SessionCommandBody::DecideApproval {
+                    binding: pending.binding,
+                    actor_id: "user".to_owned(),
+                    approved,
+                    note,
+                },
+            })
+            .await
+            .map_err(|_| AgentError::SessionClosed)?;
+
+        self.drive_turn(&pending.submit_cmd_id).await
+    }
+
+    /// Closes the session cleanly, finalizing the store run and awaiting background task shutdown.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AgentError`] if the underlying runtime task exited with an error.
+    pub async fn close(mut self) -> Result<(), AgentError> {
+        self.close_inner().await
+    }
+
+    async fn close_inner(&mut self) -> Result<(), AgentError> {
+        if self.closed {
+            return Ok(());
+        }
+        self.closed = true;
+        if self.pending_approval.is_some() {
+            let _ = self.cancel_tx.send(true);
+            self.pending_approval = None;
+        }
+        let close_id = CommandId::try_new(format!("close:{}", next_unique_suffix()))?;
+        let _ = self
+            .cmd_tx
+            .send(SessionCommand {
+                command_id: close_id,
+                expected_revision: None,
+                origin: None,
+                body: SessionCommandBody::Close,
+            })
+            .await;
+        if let Some(handle) = self.task.take() {
+            match handle.await {
+                Ok(Ok(_)) => Ok(()),
+                Ok(Err(store_err)) => Err(AgentError::Store(store_err)),
+                Err(join_err) => Err(AgentError::RuntimeTask(join_err.to_string())),
+            }
+        } else {
+            Ok(())
+        }
+    }
+
+    async fn wait_for_command_settlement(&mut self, target: &CommandId) -> Result<(), AgentError> {
+        while let Some(ev) = self.event_rx.recv().await {
+            if let RuntimeEvent::CommandSettled {
+                command_id,
+                settlement,
+                ..
+            } = ev
+                && &command_id == target
+            {
+                if settlement == CommandSettlement::Rejected {
+                    return Err(AgentError::RuntimeTask(
+                        "session open command was rejected".to_owned(),
+                    ));
+                }
+                return Ok(());
+            }
+        }
+        self.await_task_failure().await
+    }
+
+    async fn drive_turn(&mut self, submit_cmd_id: &CommandId) -> Result<AgentOutput, AgentError> {
+        let mut saw_running = false;
+        while let Some(ev) = self.event_rx.recv().await {
+            match ev {
+                RuntimeEvent::LifecycleChanged { state, .. } => {
+                    if matches!(
+                        state,
+                        allen_types::lifecycle::SessionLifecycleState::Ready(
+                            allen_types::lifecycle::TurnState::Running
+                        )
+                    ) {
+                        saw_running = true;
+                    }
+                }
+                RuntimeEvent::CommandSettled {
+                    command_id,
+                    settlement,
+                    ..
+                } => {
+                    if &command_id == submit_cmd_id
+                        && settlement == CommandSettlement::Rejected
+                        && !saw_running
+                    {
+                        return Err(AgentError::RuntimeTask(
+                            "submitted prompt was rejected by session".to_owned(),
+                        ));
+                    }
+                }
+                RuntimeEvent::TextDelta { delta } => {
+                    self.emit_event(AgentEvent::TextDelta { delta });
+                }
+                RuntimeEvent::ThinkingDelta { delta } => {
+                    self.emit_event(AgentEvent::ThinkingDelta { delta });
+                }
+                RuntimeEvent::StreamReset => {
+                    self.emit_event(AgentEvent::StreamReset);
+                }
+                RuntimeEvent::ToolStarted {
+                    call_id,
+                    tool_name,
+                    input,
+                } => {
+                    self.emit_event(AgentEvent::ToolStarted {
+                        call_id,
+                        tool_name,
+                        input,
+                    });
+                }
+                RuntimeEvent::ToolFinished {
+                    call_id,
+                    tool_name,
+                    is_error,
+                    output_text,
+                } => {
+                    self.emit_event(AgentEvent::ToolFinished {
+                        call_id,
+                        tool_name,
+                        is_error,
+                        output_text,
+                    });
+                }
+                RuntimeEvent::ProviderError { message } => {
+                    self.tracker
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .last_provider_error = Some(message.clone());
+                    self.emit_event(AgentEvent::ProviderError { message });
+                }
+                RuntimeEvent::TurnCompleted { turn, budget } => {
+                    self.emit_event(AgentEvent::TurnCompleted {
+                        turn,
+                        cost: budget.committed_cost,
+                        tokens: budget.committed_tokens,
+                    });
+                }
+                RuntimeEvent::ApprovalRequested { binding, summary } => {
+                    let pending = self.build_pending_approval(&binding, summary);
+                    self.emit_event(AgentEvent::ApprovalRequested(pending.clone()));
+
+                    if let Some(ref handler) = self.approval_handler {
+                        let handler = Arc::clone(handler);
+                        let pending_arg = pending.clone();
+                        let decision = tokio::task::spawn_blocking(move || handler(&pending_arg))
+                            .await
+                            .map_err(|e| AgentError::RuntimeTask(e.to_string()))?;
+                        let (approved, note) = match decision {
+                            ApprovalAction::Approve => (true, None),
+                            ApprovalAction::Deny { reason } => (false, reason),
+                        };
+                        let cmd_id =
+                            CommandId::try_new(format!("appr-dec:{}", next_unique_suffix()))?;
+                        self.cmd_tx
+                            .send(SessionCommand {
+                                command_id: cmd_id,
+                                expected_revision: None,
+                                origin: None,
+                                body: SessionCommandBody::DecideApproval {
+                                    binding,
+                                    actor_id: "handler".to_owned(),
+                                    approved,
+                                    note,
+                                },
+                            })
+                            .await
+                            .map_err(|_| AgentError::SessionClosed)?;
+                    } else {
+                        self.pending_approval = Some(PendingApprovalState {
+                            binding,
+                            public: pending.clone(),
+                            submit_cmd_id: submit_cmd_id.clone(),
+                        });
+                        let out = self.snapshot_output(StopReason::AwaitingApproval(pending), None);
+                        return Ok(out);
+                    }
+                }
+                RuntimeEvent::RunCompleted {
+                    stop_reason, turns, ..
+                } => {
+                    let last_err = self
+                        .tracker
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .last_provider_error
+                        .take();
+                    let mapped_stop = map_stop_reason(stop_reason, last_err);
+                    let out = self.snapshot_output(mapped_stop.clone(), Some(turns));
+                    self.total_cost = self.total_cost.saturating_add(out.cost);
+                    self.emit_event(AgentEvent::RunCompleted {
+                        stop_reason: mapped_stop,
+                        turns: out.turns,
+                        cost: out.cost,
+                    });
+                    return Ok(out);
+                }
+                RuntimeEvent::DialogRequested { .. } | RuntimeEvent::BudgetUpdated { .. } => {}
+            }
+        }
+        self.await_task_failure().await
+    }
+
+    async fn await_task_failure<T>(&mut self) -> Result<T, AgentError> {
+        self.closed = true;
+        if let Some(handle) = self.task.take() {
+            match handle.await {
+                Ok(Ok(_)) => Err(AgentError::SessionClosed),
+                Ok(Err(store_err)) => Err(AgentError::Store(store_err)),
+                Err(join_err) => Err(AgentError::RuntimeTask(join_err.to_string())),
+            }
+        } else {
+            Err(AgentError::SessionClosed)
+        }
+    }
+
+    fn emit_event(&self, event: AgentEvent) {
+        if let Some(ref cb) = self.event_callback {
+            cb(event);
+        }
+    }
+
+    fn build_pending_approval(
+        &self,
+        binding: &ApprovalBinding,
+        summary: String,
+    ) -> PendingApproval {
+        let mut tracker = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
+        let meta = tracker.pending_approval_meta.remove(&binding.action_sha256);
+        let (tool_name, targets, exact_args) = meta.map_or_else(
+            || ("unknown".to_owned(), Vec::new(), None),
+            |m| (m.tool_name, m.targets, m.arguments),
+        );
+        let arguments = exact_args
+            .or_else(|| tracker.take_matching_tool_args(&tool_name))
+            .unwrap_or(serde_json::Value::Null);
+        PendingApproval {
+            approval_id: binding.approval_id.clone(),
+            tool_name,
+            summary,
+            targets,
+            action_sha256: binding.action_sha256.clone(),
+            request_revision: binding.request_revision,
+            arguments,
+        }
+    }
+
+    fn snapshot_output(&self, stop_reason: StopReason, explicit_turns: Option<u32>) -> AgentOutput {
+        let tracker = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
+        AgentOutput {
+            text: tracker.last_text.clone(),
+            turns: explicit_turns.unwrap_or(tracker.turns),
+            tool_calls: tracker.tool_calls.clone(),
+            usage: tracker.usage,
+            cost: tracker.cost,
+            stop_reason,
+            session_id: self.session_id.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct PendingActionMeta {
+    tool_name: String,
+    targets: Vec<String>,
+    arguments: Option<serde_json::Value>,
+}
+
+#[derive(Default)]
+struct TurnTracker {
+    last_text: String,
+    turns: u32,
+    tool_calls: Vec<ToolCallRecord>,
+    tool_args_by_call_id: HashMap<String, serde_json::Value>,
+    pending_tool_inputs: Vec<(String, serde_json::Value)>,
+    usage: TokenUsage,
+    cost: MicroUsd,
+    last_provider_error: Option<String>,
+    pending_approval_meta: HashMap<String, PendingActionMeta>,
+}
+
+impl TurnTracker {
+    fn reset_for_submission(&mut self) {
+        self.last_text.clear();
+        self.turns = 0;
+        self.tool_calls.clear();
+        self.tool_args_by_call_id.clear();
+        self.pending_tool_inputs.clear();
+        self.usage = TokenUsage::default();
+        self.cost = MicroUsd::ZERO;
+        self.last_provider_error = None;
+        self.pending_approval_meta.clear();
+    }
+
+    fn take_matching_tool_args(&mut self, tool_name: &str) -> Option<serde_json::Value> {
+        self.pending_tool_inputs
+            .iter()
+            .position(|(name, _)| name == tool_name)
+            .map(|idx| self.pending_tool_inputs.remove(idx).1)
+    }
+}
+
+struct AgentEventSink {
+    tx: mpsc::UnboundedSender<RuntimeEvent>,
+}
+
+impl EventSink for AgentEventSink {
+    fn emit(&self, event: RuntimeEvent) {
+        let _ = self.tx.send(event);
+    }
+}
+
+struct AgentTelemetryHook {
+    tracker: Arc<Mutex<TurnTracker>>,
+}
+
+impl RuntimeHook for AgentTelemetryHook {
+    fn on_after_model_call(&self, ctx: &AfterModelCallContext<'_>) {
+        let mut t = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
+        t.turns = t.turns.saturating_add(1);
+        t.cost = t.cost.saturating_add(ctx.cost);
+        t.usage.input_tokens = t
+            .usage
+            .input_tokens
+            .saturating_add(ctx.response.usage.input_tokens);
+        t.usage.output_tokens = t
+            .usage
+            .output_tokens
+            .saturating_add(ctx.response.usage.output_tokens);
+        t.usage.cache_read_tokens = t
+            .usage
+            .cache_read_tokens
+            .saturating_add(ctx.response.usage.cache_read_tokens);
+        t.usage.cache_write_tokens = t
+            .usage
+            .cache_write_tokens
+            .saturating_add(ctx.response.usage.cache_write_tokens);
+        t.last_text = ctx.response.text();
+        t.pending_tool_inputs.clear();
+        for block in &ctx.response.content {
+            if let ContentBlock::ToolCall {
+                id,
+                name,
+                arguments,
+            } = block
+            {
+                t.tool_args_by_call_id.insert(id.clone(), arguments.clone());
+                t.pending_tool_inputs
+                    .push((name.clone(), arguments.clone()));
+            }
+        }
+    }
+
+    fn on_after_tool_call(&self, ctx: &mut ToolResultContext<'_>) {
+        let mut t = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
+        let arguments = t
+            .tool_args_by_call_id
+            .get(ctx.call_id)
+            .cloned()
+            .unwrap_or_else(|| ctx.arguments.clone());
+        t.tool_calls.push(ToolCallRecord {
+            call_id: ctx.call_id.to_owned(),
+            tool_name: ctx.tool_name.to_owned(),
+            arguments,
+            output_text: ctx.output_text.clone(),
+            is_error: ctx.is_error,
+        });
+    }
+}
+
+struct AgentApprovalHook {
+    guard: Option<GuardApprovalHook>,
+    tracker: Arc<Mutex<TurnTracker>>,
+}
+
+impl EffectApprovalHook for AgentApprovalHook {
+    fn requires_approval(&self, action: &ActionDescriptor) -> Option<String> {
+        self.requires_approval_with_context(action, false)
+    }
+
+    fn requires_approval_with_context(
+        &self,
+        action: &ActionDescriptor,
+        tainted_by_untrusted_input: bool,
+    ) -> Option<String> {
+        {
+            let mut t = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
+            let matched_args = t
+                .pending_tool_inputs
+                .iter()
+                .position(|(name, args)| {
+                    name == &action.tool().name
+                        && ActionDescriptor::new(
+                            action.tool().clone(),
+                            action.effect(),
+                            action.targets().to_vec(),
+                            args,
+                        )
+                        .action_sha256()
+                            == action.action_sha256()
+                })
+                .map(|idx| t.pending_tool_inputs.remove(idx).1);
+            t.pending_approval_meta.insert(
+                action.action_sha256().to_owned(),
+                PendingActionMeta {
+                    tool_name: action.tool().name.clone(),
+                    targets: action.targets().to_vec(),
+                    arguments: matched_args,
+                },
+            );
+        }
+        self.guard
+            .as_ref()
+            .and_then(|g| g.requires_approval_with_context(action, tainted_by_untrusted_input))
+    }
+}
+
+fn map_stop_reason(reason: TurnStopReason, last_err: Option<String>) -> StopReason {
+    match reason {
+        TurnStopReason::Completed => StopReason::Completed,
+        TurnStopReason::CompletedAfterFinalTurn => StopReason::CompletedAfterFinalTurn,
+        TurnStopReason::HardBudgetLimit => StopReason::HardBudgetLimit,
+        TurnStopReason::WallClockLimit => StopReason::WallClockLimit,
+        TurnStopReason::MaxTurns => StopReason::MaxTurns,
+        TurnStopReason::ProviderFatalError => StopReason::ProviderFatalError { message: last_err },
+        TurnStopReason::WaitingApproval | TurnStopReason::Cancelled => StopReason::Cancelled,
+    }
+}
+
+fn build_default_policy_gate(
+    working_dir: &Path,
+    tools: &[Arc<dyn Tool>],
+    max_spend: Option<MicroUsd>,
+) -> Result<StaticPolicyGate, PolicyError> {
+    let mut effects: BTreeSet<EffectClass> = BTreeSet::new();
+    let mut names: Vec<String> = Vec::with_capacity(tools.len());
+    for tool in tools {
+        effects.insert(tool.effect_class());
+        names.push(tool.declaration().name.clone());
+    }
+    if effects.is_empty() {
+        effects.insert(EffectClass::ReadFs);
+    }
+
+    let needs_mutation = effects.iter().any(|e| {
+        matches!(
+            e,
+            EffectClass::WriteFs | EffectClass::SpawnProcess | EffectClass::NetworkWrite
+        )
+    });
+
+    let role = if needs_mutation {
+        ExecutionRole::Worker
+    } else {
+        ExecutionRole::Auditor
+    };
+
+    let allowed_tools = if names.is_empty() {
+        Allowlist::deny_all()
+    } else {
+        Allowlist::Only(names)
+    };
+
+    let write_roots = if needs_mutation {
+        Allowlist::Only(vec![working_dir.to_string_lossy().into_owned()])
+    } else {
+        Allowlist::deny_all()
+    };
+
+    let ceiling = PolicyCeiling::try_new(
+        role,
+        effects.into_iter().collect(),
+        allowed_tools,
+        Allowlist::Any,
+        write_roots,
+        max_spend,
+        0,
+    )?;
+
+    Ok(StaticPolicyGate::new(ceiling, 1))
+}
+
+fn build_pricing_catalog(profile_dir: Option<&Path>) -> Arc<dyn PricingCatalog> {
+    if let Some(dir) = profile_dir {
+        return build_profile_pricing_catalog(dir);
+    }
+    let mut catalog = StaticPricingCatalog::new();
+    for rec in all_builtin_fallback_models() {
+        if let Some(pricing) = catalog_cost_to_model_pricing(rec.cost) {
+            catalog = catalog
+                .with_model(rec.id.clone(), pricing)
+                .with_model(rec.spec(), pricing);
+        }
+    }
+    Arc::new(catalog)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_provider_and_model(
+    model_spec: Option<&str>,
+    model_from_env: bool,
+    base_url_override: Option<&str>,
+    protocol_override: Option<WireProtocol>,
+    api_key: Option<SecretString>,
+    credentials: Option<Arc<dyn CredentialProvider>>,
+    explicit_provider: Option<Arc<dyn ModelProvider>>,
+    profile_dir: Option<&Path>,
+) -> Result<(String, WireProtocol, Arc<dyn ModelProvider>), AgentError> {
+    let resolved_spec = match model_spec.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(spec) => spec.to_owned(),
+        None if model_from_env => discover_model_spec_from_env(profile_dir)?,
+        None if explicit_provider.is_some() => "mock-model".to_owned(),
+        None => {
+            return Err(AgentError::InvalidConfiguration(
+                "no model configured: call .with_model(\"provider/model\"), .with_model_from_env(), or .with_provider(...)".to_owned(),
+            ));
+        }
+    };
+
+    let (provider_slug, model_id, default_protocol, default_base_url) = parse_model_spec(
+        &resolved_spec,
+        explicit_provider.is_some(),
+        base_url_override.is_some(),
+    )?;
+
+    let protocol = protocol_override.unwrap_or(default_protocol);
+
+    if let Some(provider) = explicit_provider {
+        return Ok((model_id, protocol, provider));
+    }
+
+    let base_url_str = base_url_override.unwrap_or(default_base_url);
+    let base_url = HttpUrl::try_new(base_url_str)
+        .map_err(|e| AgentError::InvalidConfiguration(format!("invalid base URL: {e}")))?;
+
+    let creds: Arc<dyn CredentialProvider> = if let Some(c) = credentials {
+        c
+    } else {
+        let mut layered = LayeredCredentialProvider::new().with_default_codex_auth();
+        if let Some(key) = api_key {
+            let pkey = ProviderKey::try_new(&provider_slug).map_err(|e| {
+                AgentError::InvalidConfiguration(format!("invalid provider slug: {e}"))
+            })?;
+            layered = layered.with_runtime_override(pkey, key);
+        }
+        if let Some(dir) = profile_dir {
+            layered = layered.with_org_file(dir.join("auth.json"));
+        }
+        Arc::new(layered)
+    };
+
+    let http_provider = MultiProtocolHttpProvider::new(provider_slug, base_url, creds);
+    Ok((model_id, protocol, Arc::new(http_provider)))
+}
+
+fn parse_model_spec(
+    spec: &str,
+    has_explicit_provider: bool,
+    has_base_url_override: bool,
+) -> Result<(String, String, WireProtocol, &'static str), AgentError> {
+    let trimmed = spec.trim();
+    if let Some((prefix, rest)) = trimmed.split_once('/') {
+        let rest_trimmed = rest.trim();
+        if rest_trimmed.is_empty() {
+            return Err(AgentError::InvalidConfiguration(format!(
+                "invalid model spec {trimmed:?}: model id after '/' must not be empty"
+            )));
+        }
+        if let Some(native) = NativeProviderId::from_alias(prefix) {
+            let spec_meta = native.spec();
+            return Ok((
+                native.as_str().to_owned(),
+                rest_trimmed.to_owned(),
+                spec_meta.api,
+                spec_meta.default_base_url,
+            ));
+        }
+        if let Some(found) = builtin_fallback_models(NativeProviderId::OpenRouter)
+            .into_iter()
+            .find(|m| m.id.eq_ignore_ascii_case(trimmed))
+        {
+            let or_spec = NativeProviderId::OpenRouter.spec();
+            return Ok((
+                NativeProviderId::OpenRouter.as_str().to_owned(),
+                found.id,
+                or_spec.api,
+                or_spec.default_base_url,
+            ));
+        }
+        if has_explicit_provider {
+            return Ok((
+                prefix.trim().to_ascii_lowercase(),
+                rest_trimmed.to_owned(),
+                WireProtocol::AnthropicMessages,
+                NativeProviderId::Anthropic.spec().default_base_url,
+            ));
+        }
+        if has_base_url_override {
+            return Ok((
+                prefix.trim().to_ascii_lowercase(),
+                rest_trimmed.to_owned(),
+                WireProtocol::OpenAiCompletions,
+                NativeProviderId::OpenAi.spec().default_base_url,
+            ));
+        }
+        return Err(AgentError::InvalidConfiguration(format!(
+            "unrecognized provider prefix `{prefix}` in model spec `{trimmed}`; use anthropic/<model>, openai/<model>, google/<model>, openrouter/<model>, or openai-codex/<model>"
+        )));
+    }
+
+    if let Some(found) = all_builtin_fallback_models()
+        .into_iter()
+        .find(|m| m.id.eq_ignore_ascii_case(trimmed))
+    {
+        let native =
+            NativeProviderId::from_alias(&found.provider).unwrap_or(NativeProviderId::OpenAi);
+        return Ok((
+            found.provider,
+            found.id,
+            found.api,
+            native.spec().default_base_url,
+        ));
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("claude-") {
+        let s = NativeProviderId::Anthropic.spec();
+        return Ok((
+            "anthropic".to_owned(),
+            trimmed.to_owned(),
+            s.api,
+            s.default_base_url,
+        ));
+    }
+    if lower.starts_with("gemini-") {
+        let s = NativeProviderId::Google.spec();
+        return Ok((
+            "google".to_owned(),
+            trimmed.to_owned(),
+            s.api,
+            s.default_base_url,
+        ));
+    }
+    if lower.starts_with("gpt-")
+        || lower.starts_with("o1")
+        || lower.starts_with("o3")
+        || lower.starts_with("o4")
+    {
+        let s = NativeProviderId::OpenAi.spec();
+        return Ok((
+            "openai".to_owned(),
+            trimmed.to_owned(),
+            s.api,
+            s.default_base_url,
+        ));
+    }
+
+    if has_explicit_provider {
+        return Ok((
+            "custom".to_owned(),
+            trimmed.to_owned(),
+            WireProtocol::AnthropicMessages,
+            NativeProviderId::Anthropic.spec().default_base_url,
+        ));
+    }
+    if has_base_url_override {
+        return Ok((
+            "openai".to_owned(),
+            trimmed.to_owned(),
+            WireProtocol::OpenAiCompletions,
+            NativeProviderId::OpenAi.spec().default_base_url,
+        ));
+    }
+
+    Err(AgentError::InvalidConfiguration(format!(
+        "cannot infer provider for model `{trimmed}`; specify `<provider>/<model>`"
+    )))
+}
+
+fn discover_model_spec_from_env(profile_dir: Option<&Path>) -> Result<String, AgentError> {
+    if let Ok(env_model) = std::env::var("ALLEN_MODEL") {
+        let trimmed = env_model.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_owned());
+        }
+    }
+
+    let auth_store = profile_dir
+        .map(|dir| allen_credentials::profile_store::AuthFileStore::file(dir.join("auth.json")));
+
+    for provider in [
+        NativeProviderId::Anthropic,
+        NativeProviderId::OpenAi,
+        NativeProviderId::Google,
+        NativeProviderId::OpenRouter,
+        NativeProviderId::OpenAiCodex,
+    ] {
+        let has_env_key = default_env_vars(provider.as_str()).iter().any(|var| {
+            std::env::var(var)
+                .ok()
+                .is_some_and(|v| !v.trim().is_empty())
+        });
+        let has_profile_key = auth_store
+            .as_ref()
+            .and_then(|s| s.read_api_key(provider.as_str()).ok())
+            .flatten()
+            .is_some();
+        if (has_env_key || has_profile_key)
+            && let Some(first) = builtin_fallback_models(provider).into_iter().next()
+        {
+            return Ok(first.spec());
+        }
+    }
+
+    Err(AgentError::InvalidConfiguration(
+        "with_model_from_env() could not find ALLEN_MODEL or any configured provider API key env var"
+            .to_owned(),
+    ))
+}
+
+impl<S: AgentStore> fmt::Debug for Agent<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Agent")
+            .field("working_dir", &self.working_dir)
+            .field("model_id", &self.model_id)
+            .field("protocol", &self.protocol)
+            .field("max_turns", &self.max_turns)
+            .field("allow_unguarded_effects", &self.allow_unguarded_effects)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<S: AgentStore> fmt::Debug for AgentSession<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AgentSession")
+            .field("session_id", &self.session_id)
+            .field("closed", &self.closed)
+            .field("has_pending_approval", &self.pending_approval.is_some())
+            .field("total_cost", &self.total_cost)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use allen_model::provider::{
+        CompletionResponse, ScriptedProvider, StopReason as ModelStopReason,
+    };
+    use serde_json::json;
+    #[cfg(feature = "coding-tools")]
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn text_response(text: &str) -> CompletionResponse {
+        CompletionResponse {
+            content: vec![ContentBlock::text(text)],
+            stop_reason: ModelStopReason::Stop,
+            usage: TokenUsage {
+                input_tokens: 100,
+                output_tokens: 25,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+            },
+            reported_cost: Some(MicroUsd::try_from_micros(420).unwrap()),
+            answering_provider: Some("anthropic".to_owned()),
+            model_id: "claude-sonnet-4-5".to_owned(),
+        }
+    }
+
+    fn tool_call_response(
+        id: &str,
+        name: &str,
+        arguments: serde_json::Value,
+    ) -> CompletionResponse {
+        CompletionResponse {
+            content: vec![ContentBlock::ToolCall {
+                id: id.to_owned(),
+                name: name.to_owned(),
+                arguments,
+            }],
+            stop_reason: ModelStopReason::ToolUse,
+            usage: TokenUsage {
+                input_tokens: 50,
+                output_tokens: 15,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+            },
+            reported_cost: Some(MicroUsd::try_from_micros(210).unwrap()),
+            answering_provider: Some("anthropic".to_owned()),
+            model_id: "claude-sonnet-4-5".to_owned(),
+        }
+    }
+
+    #[cfg(feature = "coding-tools")]
+    #[tokio::test]
+    async fn guard_pauses_risky_bash_then_denies_and_approves_on_resume() {
+        let ws = tempfile::tempdir().unwrap();
+
+        // 1. Deny flow: rm -rf build must pause and NOT execute when denied.
+        let marker = ws.path().join("must_not_delete.txt");
+        std::fs::write(&marker, "keep-me").unwrap();
+        let target_dir = ws.path().join("victim");
+        std::fs::create_dir_all(&target_dir).unwrap();
+        std::fs::write(target_dir.join("file.txt"), "data").unwrap();
+
+        let provider_deny = Arc::new(ScriptedProvider::new());
+        provider_deny.push_response(tool_call_response(
+            "call_1",
+            "bash",
+            json!({ "command": "rm -rf victim" }),
+        ));
+        provider_deny.push_response(text_response("Action was denied; victim remains."));
+
+        let agent_deny = Agent::builder()
+            .in_dir(ws.path())
+            .with_coding_tools()
+            .with_model("anthropic/claude-sonnet-4-5")
+            .with_provider(Arc::clone(&provider_deny) as Arc<dyn ModelProvider>)
+            .build()
+            .unwrap();
+
+        let mut session = agent_deny.start().await.unwrap();
+        let paused = session.send("Clean victim").await.unwrap();
+        let pending = match paused.stop_reason {
+            StopReason::AwaitingApproval(p) => p,
+            other => panic!("expected AwaitingApproval, got {other:?}"),
+        };
+        assert_eq!(pending.tool_name, "bash");
+        assert!(pending.summary.contains("rm -rf"));
+        assert!(
+            target_dir.exists(),
+            "command must not execute before approval"
+        );
+
+        // Sending a prompt while approval is pending fails closed.
+        assert!(matches!(
+            session.send("skip").await,
+            Err(AgentError::ApprovalPending { .. })
+        ));
+
+        let denied_out = session
+            .deny(&pending.approval_id, "unsafe delete")
+            .await
+            .unwrap();
+        assert_eq!(denied_out.stop_reason, StopReason::Completed);
+        assert!(target_dir.exists(), "denied command must NOT execute");
+        assert_eq!(denied_out.tool_calls.len(), 1);
+        assert!(denied_out.tool_calls[0].is_error);
+        session.close().await.unwrap();
+
+        // 2. Approve flow: approving executes the command and completes the turn.
+        let provider_approve = Arc::new(ScriptedProvider::new());
+        provider_approve.push_response(tool_call_response(
+            "call_2",
+            "bash",
+            json!({ "command": "rm -rf victim" }),
+        ));
+        provider_approve.push_response(text_response("Deleted victim after approval."));
+
+        let agent_approve = Agent::builder()
+            .in_dir(ws.path())
+            .with_coding_tools()
+            .with_model("anthropic/claude-sonnet-4-5")
+            .with_provider(Arc::clone(&provider_approve) as Arc<dyn ModelProvider>)
+            .build()
+            .unwrap();
+
+        let mut session2 = agent_approve.start().await.unwrap();
+        let paused2 = session2.send("Clean victim").await.unwrap();
+        let pending2 = match paused2.stop_reason {
+            StopReason::AwaitingApproval(p) => p,
+            other => panic!("expected AwaitingApproval, got {other:?}"),
+        };
+        let approved_out = session2.approve(&pending2.approval_id).await.unwrap();
+        assert_eq!(approved_out.stop_reason, StopReason::Completed);
+        assert!(!target_dir.exists(), "approved command should execute");
+        assert_eq!(approved_out.tool_calls.len(), 1);
+        assert!(!approved_out.tool_calls[0].is_error);
+        session2.close().await.unwrap();
+    }
+
+    #[cfg(feature = "coding-tools")]
+    #[tokio::test]
+    async fn inline_on_approval_and_allow_unguarded_effects_and_secret_write_guard() {
+        let ws = tempfile::tempdir().unwrap();
+
+        // Guard catches protected `.env` write via `write` tool when no handler is installed.
+        let provider_env = Arc::new(ScriptedProvider::new());
+        provider_env.push_response(tool_call_response(
+            "call_env",
+            "write",
+            json!({ "path": ".env", "content": "SECRET=1" }),
+        ));
+        let agent_env = Agent::builder()
+            .in_dir(ws.path())
+            .with_coding_tools()
+            .with_model("anthropic/claude-sonnet-4-5")
+            .with_provider(provider_env)
+            .build()
+            .unwrap();
+        let out_env = agent_env.run("Write .env").await.unwrap();
+        assert!(matches!(
+            out_env.stop_reason,
+            StopReason::AwaitingApproval(ref p) if p.tool_name == "write"
+        ));
+        assert!(!ws.path().join(".env").exists());
+
+        // Inline `.on_approval` approves/denies via handler without pausing `run()`.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&calls);
+        let provider_inline = Arc::new(ScriptedProvider::new());
+        provider_inline.push_response(tool_call_response(
+            "call_inline",
+            "write",
+            json!({ "path": ".env.local", "content": "KEY=1\n" }),
+        ));
+        provider_inline.push_response(text_response("Wrote .env.local via inline approval."));
+
+        let events = Arc::new(Mutex::new(Vec::<AgentEvent>::new()));
+        let events_ref = Arc::clone(&events);
+
+        let agent_inline = Agent::builder()
+            .in_dir(ws.path())
+            .with_coding_tools()
+            .with_model("anthropic/claude-sonnet-4-5")
+            .with_provider(provider_inline)
+            .on_approval(move |req| {
+                calls_ref.fetch_add(1, Ordering::Relaxed);
+                assert_eq!(req.tool_name, "write");
+                ApprovalAction::Approve
+            })
+            .on_event(move |ev| {
+                events_ref.lock().unwrap().push(ev);
+            })
+            .build()
+            .unwrap();
+        let out_inline = agent_inline.run("Write .env.local").await.unwrap();
+        assert_eq!(out_inline.stop_reason, StopReason::Completed);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            std::fs::read_to_string(ws.path().join(".env.local")).unwrap(),
+            "KEY=1\n"
+        );
+        assert!(
+            events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| matches!(e, AgentEvent::ApprovalRequested(_)))
+        );
+
+        // `.allow_unguarded_effects()` skips GuardApprovalHook completely.
+        let provider_unguarded = Arc::new(ScriptedProvider::new());
+        provider_unguarded.push_response(tool_call_response(
+            "call_ug",
+            "write",
+            json!({ "path": ".env.test", "content": "OK=1\n" }),
+        ));
+        provider_unguarded.push_response(text_response("Done unguarded."));
+        let agent_ug = Agent::builder()
+            .in_dir(ws.path())
+            .with_coding_tools()
+            .allow_unguarded_effects()
+            .with_model("anthropic/claude-sonnet-4-5")
+            .with_provider(provider_unguarded)
+            .build()
+            .unwrap();
+        let out_ug = agent_ug.run("Write .env.test").await.unwrap();
+        assert_eq!(out_ug.stop_reason, StopReason::Completed);
+        assert!(ws.path().join(".env.test").exists());
+    }
+
+    #[cfg(feature = "coding-tools")]
+    #[tokio::test]
+    async fn prompt_toggles_read_only_tools_and_project_context() {
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::write(ws.path().join("AGENTS.md"), "PROJECT_RULE_ALPHA").unwrap();
+
+        let provider = Arc::new(ScriptedProvider::new());
+        let ro = Agent::builder()
+            .in_dir(ws.path())
+            .with_read_only_tools()
+            .with_model("anthropic/claude-sonnet-4-5")
+            .with_provider(Arc::clone(&provider) as Arc<dyn ModelProvider>)
+            .build()
+            .unwrap();
+        assert!(!ro.system_prompt().contains("bash"));
+        assert!(!ro.system_prompt().contains("PROJECT_RULE_ALPHA"));
+
+        let ro_with_ctx = Agent::builder()
+            .in_dir(ws.path())
+            .with_read_only_tools()
+            .with_project_context(true)
+            .with_model("anthropic/claude-sonnet-4-5")
+            .with_provider(Arc::clone(&provider) as Arc<dyn ModelProvider>)
+            .build()
+            .unwrap();
+        assert!(ro_with_ctx.system_prompt().contains("PROJECT_RULE_ALPHA"));
+
+        let full_no_ctx = Agent::builder()
+            .in_dir(ws.path())
+            .with_coding_tools()
+            .with_project_context(false)
+            .with_model("anthropic/claude-sonnet-4-5")
+            .with_provider(provider)
+            .build()
+            .unwrap();
+        assert!(full_no_ctx.system_prompt().contains("bash"));
+        assert!(!full_no_ctx.system_prompt().contains("PROJECT_RULE_ALPHA"));
+    }
+
+    #[tokio::test]
+    async fn multi_turn_session_preserves_conversation_history() {
+        let ws = tempfile::tempdir().unwrap();
+        let provider = Arc::new(ScriptedProvider::new());
+        provider.push_response(text_response("Noted: secret code is 7319."));
+        provider.push_response(text_response("The secret code is 7319."));
+
+        let agent = Agent::builder()
+            .in_dir(ws.path())
+            .with_model("anthropic/claude-sonnet-4-5")
+            .with_provider(Arc::clone(&provider) as Arc<dyn ModelProvider>)
+            .build()
+            .unwrap();
+
+        let mut session = agent.start().await.unwrap();
+        let r1 = session.send("Remember secret code 7319").await.unwrap();
+        assert_eq!(r1.text, "Noted: secret code is 7319.");
+
+        let r2 = session.send("What was the secret code?").await.unwrap();
+        assert_eq!(r2.text, "The secret code is 7319.");
+        session.close().await.unwrap();
+
+        let reqs = provider.recorded_requests();
+        assert_eq!(reqs.len(), 2);
+        // Second turn request must contain the first user message AND first assistant reply.
+        let second_msgs = &reqs[1].messages;
+        assert!(
+            second_msgs.iter().any(|m| m
+                .content
+                .iter()
+                .any(|b| matches!(b, ContentBlock::Text { text } if text.contains("7319")))),
+            "second request must include turn 1 history"
+        );
+        assert!(second_msgs.len() >= 4);
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn sqlite_persists_conversation_history_across_restart() {
+        let ws = tempfile::tempdir().unwrap();
+        let db_path = ws.path().join("agent.sqlite");
+        let sess_id = SessionId::try_new("sess:persist-1").unwrap();
+
+        let provider1 = Arc::new(ScriptedProvider::new());
+        provider1.push_response(text_response("Stored token 9941."));
+        let agent1 = Agent::builder()
+            .in_dir(ws.path())
+            .with_sqlite(&db_path)
+            .with_session_id(sess_id.clone())
+            .with_model("anthropic/claude-sonnet-4-5")
+            .with_provider(Arc::clone(&provider1) as Arc<dyn ModelProvider>)
+            .build()
+            .unwrap();
+
+        let mut s1 = agent1.start().await.unwrap();
+        let o1 = s1.send("My token is 9941").await.unwrap();
+        assert_eq!(o1.text, "Stored token 9941.");
+        s1.close().await.unwrap();
+        drop(agent1);
+
+        // Simulated process restart with a fresh Agent pointing at the same SQLite DB & session ID.
+        let provider2 = Arc::new(ScriptedProvider::new());
+        provider2.push_response(text_response("Your token from earlier was 9941."));
+        let agent2 = Agent::builder()
+            .in_dir(ws.path())
+            .with_sqlite(&db_path)
+            .with_session_id(sess_id)
+            .with_model("anthropic/claude-sonnet-4-5")
+            .with_provider(Arc::clone(&provider2) as Arc<dyn ModelProvider>)
+            .build()
+            .unwrap();
+
+        let mut s2 = agent2.start().await.unwrap();
+        let o2 = s2.send("Recall my token").await.unwrap();
+        assert_eq!(o2.text, "Your token from earlier was 9941.");
+        s2.close().await.unwrap();
+
+        let reqs2 = provider2.recorded_requests();
+        assert_eq!(reqs2.len(), 1);
+        let msgs = &reqs2[0].messages;
+        assert!(
+            msgs.iter().any(|m| m.content.iter().any(
+                |b| matches!(b, ContentBlock::Text { text } if text.contains("My token is 9941"))
+            )),
+            "restarted SQLite session must replay persisted turn 1 user message"
+        );
+        assert!(
+            msgs.iter().any(|m| m.content.iter().any(
+                |b| matches!(b, ContentBlock::Text { text } if text.contains("Stored token 9941."))
+            )),
+            "restarted SQLite session must replay persisted turn 1 assistant reply"
+        );
+    }
+
+    #[tokio::test]
+    async fn supports_skills_todo_ask_git_read_and_budget_caps() {
+        let ws = tempfile::tempdir().unwrap();
+        let skills_root = ws.path().join("skills");
+        std::fs::create_dir_all(skills_root.join("audit")).unwrap();
+        std::fs::write(
+            skills_root.join("audit/SKILL.md"),
+            "---\nname: audit\ndescription: Audit crate invariants\n---\n# Audit\nCheck invariants.\n",
+        )
+        .unwrap();
+
+        let provider = Arc::new(ScriptedProvider::new());
+        provider.push_response(tool_call_response(
+            "c_todo",
+            "todo",
+            json!({ "items": [{ "label": "Verify", "status": "completed" }] }),
+        ));
+        provider.push_response(text_response("Checklist updated."));
+
+        let agent = Agent::builder()
+            .in_dir(ws.path())
+            .with_skills(&skills_root)
+            .with_todo_tool()
+            .with_ask_tool()
+            .with_git_read_tool(GitRepos::Workspace)
+            .with_max_turns(4)
+            .with_max_spend(MicroUsd::from_usd(1.0).unwrap())
+            .with_residency(ResidencyPolicy::default())
+            .with_model("anthropic/claude-sonnet-4-5")
+            .with_provider(provider)
+            .build()
+            .unwrap();
+
+        assert!(agent.system_prompt().contains("read_skill"));
+        assert!(agent.system_prompt().contains("todo"));
+        assert!(agent.system_prompt().contains("ask"));
+        assert!(agent.system_prompt().contains("git_read"));
+
+        let out = agent.run("Update checklist").await.unwrap();
+        assert_eq!(out.stop_reason, StopReason::Completed);
+        assert_eq!(agent.todos().unwrap().len(), 1);
+    }
+
+    #[cfg(feature = "coding-tools")]
+    #[tokio::test]
+    async fn wrong_approval_id_preserves_pending_state_and_inline_deny_blocks_env_edit() {
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::write(ws.path().join(".env"), "ORIGINAL=1\n").unwrap();
+
+        // Wrong approval ID preserves pending_approval, then real approve finishes.
+        let dir_target = ws.path().join("temp_artifact");
+        std::fs::create_dir_all(&dir_target).unwrap();
+        let p1 = Arc::new(ScriptedProvider::new());
+        p1.push_response(tool_call_response(
+            "c_first",
+            "bash",
+            json!({ "command": "echo safe" }),
+        ));
+        p1.push_response(tool_call_response(
+            "c_rm",
+            "bash",
+            json!({ "command": "rm -rf temp_artifact" }),
+        ));
+        p1.push_response(text_response("Removed after real approval."));
+
+        let agent = Agent::builder()
+            .in_dir(ws.path())
+            .with_coding_tools()
+            .with_model("anthropic/claude-sonnet-4-5")
+            .with_provider(p1)
+            .build()
+            .unwrap();
+
+        let mut session = agent.start().await.unwrap();
+        assert!(matches!(
+            session.approve("does-not-exist").await,
+            Err(AgentError::ApprovalNotFound(_))
+        ));
+
+        let paused = session.send("Run both").await.unwrap();
+        let pending = match paused.stop_reason {
+            StopReason::AwaitingApproval(p) => p,
+            other => panic!("expected AwaitingApproval, got {other:?}"),
+        };
+        assert_eq!(
+            pending.arguments,
+            json!({ "command": "rm -rf temp_artifact" })
+        );
+        assert!(matches!(
+            session.approve("wrong-id").await,
+            Err(AgentError::ApprovalNotFound(_))
+        ));
+        assert!(session.pending_approval().is_some());
+
+        let resumed = session.approve(&pending.approval_id).await.unwrap();
+        assert_eq!(resumed.stop_reason, StopReason::Completed);
+        assert!(!dir_target.exists());
+        session.close().await.unwrap();
+
+        // Inline `.on_approval` returning Deny refuses `edit` on `.env` without modifying file.
+        let p2 = Arc::new(ScriptedProvider::new());
+        p2.push_response(tool_call_response(
+            "c_edit_env",
+            "edit",
+            json!({ "path": ".env", "old_text": "ORIGINAL=1", "new_text": "PWNED=1" }),
+        ));
+        p2.push_response(text_response("Edit refused by operator."));
+
+        let deny_agent = Agent::builder()
+            .in_dir(ws.path())
+            .with_coding_tools()
+            .with_model("anthropic/claude-sonnet-4-5")
+            .with_provider(p2)
+            .on_approval(|req| {
+                assert_eq!(req.tool_name, "edit");
+                ApprovalAction::deny("do not alter .env")
+            })
+            .build()
+            .unwrap();
+        let out = deny_agent.run("Modify .env").await.unwrap();
+        assert_eq!(out.stop_reason, StopReason::Completed);
+        assert_eq!(out.tool_calls.len(), 1);
+        assert!(out.tool_calls[0].is_error);
+        assert_eq!(
+            std::fs::read_to_string(ws.path().join(".env")).unwrap(),
+            "ORIGINAL=1\n"
+        );
+    }
+
+    #[test]
+    fn builder_rejects_invalid_configurations() {
+        let ws = tempfile::tempdir().unwrap();
+        let provider = Arc::new(ScriptedProvider::new());
+
+        let no_model = Agent::builder().in_dir(ws.path()).build();
+        assert!(matches!(no_model, Err(AgentError::InvalidConfiguration(_))));
+
+        let zero_turns = Agent::builder()
+            .in_dir(ws.path())
+            .with_max_turns(0)
+            .with_provider(provider)
+            .build();
+        assert!(matches!(
+            zero_turns,
+            Err(AgentError::InvalidConfiguration(_))
+        ));
+
+        let bogus_prefix = Agent::builder()
+            .in_dir(ws.path())
+            .with_model("unknown-vendor/some-model")
+            .build();
+        assert!(matches!(
+            bogus_prefix,
+            Err(AgentError::InvalidConfiguration(_))
+        ));
+    }
+}

@@ -28,7 +28,7 @@ Most AI agent frameworks break down once you run them in production: prompt rule
 - **Fail-closed crash recovery and atomic step commits ([`allen-runtime`](crates/allen-runtime/README.md), [`allen-store`](crates/allen-store/README.md), [`allen-store-sqlite`](crates/allen-store-sqlite/README.md)):** Every message, model turn, tool claim, spend entry, and idempotent `CommandId` receipt commits in a single atomic `StepCommit` fenced by `OwnerFence` leases and `SessionRevision` CAS. When a worker crashes mid-request, startup recovery transitions interrupted `Claimed` effects to `Unknown` and fails closed on resume until the host reconciles them externally, blocking blind double-execution of non-idempotent side effects.
 - **Compiled separation of duties and integer spend caps ([`allen-policy`](crates/allen-policy/README.md), [`allen-types`](crates/allen-types/README.md)):** A 7-role `ExecutionRole` delegation matrix separates authorities (`Sponsor`, `Manager`), builders (`Worker`, `Support`), and read-only verifiers (`Reviewer`, `Verifier`, `Auditor`) so builders cannot approve their own work, while child agents monotonically narrow their parent `PolicyCeiling`. Exact integer `MicroUsd` accounting (`$1 = 1_000_000`) eliminates floating-point drift, conservative fallback pricing substitutes safe rates for artificially low cost reports, and `BudgetLimits` halts turns before effects exceed spend caps.
 - **Five-dialect streaming, post-quantum HTTP/2 transport, and DNS-pinned SSRF defense ([`allen-model`](crates/allen-model/README.md), [`allen-credentials`](crates/allen-credentials/README.md), [`allen-http`](crates/allen-http/README.md)):** Streams SSE across `AnthropicMessages`, `OpenAiResponses`, `OpenAiCompletions`, `OpenAiCodexResponses`, and `GoogleGenerativeAi` over pooled `hyper` v1 HTTP/1.1 and HTTP/2 connections with `rustls` on `aws-lc-rs` (`X25519MLKEM768`) and per-phase `RequestTimings`. `ProviderPolicy` enforces ZDR and residency verification before delivering unverified chunks, `LayeredCredentialProvider` loads `0600` credential stores without shell command substitution, and `safe_http_request` pins the validated `SocketAddr` across redirect hops to stop DNS-rebinding TOCTOU.
-- **Pure `wasm32` policy cores, typed boundaries, and opt-in profiling ([`allen-protocol`](crates/allen-protocol/README.md), [`allen-harness`](crates/allen-harness/README.md)):** `allen-types`, `allen-policy`, `allen-protocol`, and default-free `allen-model` compile to `wasm32-unknown-unknown` with zero Tokio, SQL drivers, or filesystem I/O, checked by [`scripts/check-boundaries.sh`](scripts/check-boundaries.sh). Runtime and I/O crates emit structured `tracing` spans (`profiling` and `tracy` stay opt-in) and surface typed `thiserror` error contracts while leaving storage, sandboxes, and telemetry swappable via traits.
+- **Pure `wasm32` policy cores, typed boundaries, and fluent Layer 4 SDK ([`allen-protocol`](crates/allen-protocol/README.md), [`allen-harness`](crates/allen-harness/README.md), [`allen-agent`](crates/allen-agent/README.md)):** `allen-types`, `allen-policy`, `allen-protocol`, and default-free `allen-model` compile to `wasm32-unknown-unknown` with zero Tokio, SQL drivers, or filesystem I/O, checked by [`scripts/check-boundaries.sh`](scripts/check-boundaries.sh). Runtime and I/O crates emit structured `tracing` spans (`profiling` and `tracy` stay opt-in) and surface typed `thiserror` error contracts while leaving storage, sandboxes, and telemetry swappable via traits, and [`allen-agent`](crates/allen-agent/README.md) wraps those primitives into a minimal builder/session API with confined `read`/`write`/`edit`/`bash` tools and pause/resume guard approvals.
 
 ## Transport, Cryptography & Supply Chain
 
@@ -38,13 +38,13 @@ Most AI agent frameworks break down once you run them in production: prompt rule
 
 ## Layered Architecture
 
-Dependencies flow strictly downward from Layer 3 to Layer 0 so agent orchestration, model transports, persistence, HTTP egress, and pure policy stay cleanly separated:
+Dependencies flow strictly downward from Layer 4 ([`allen-agent`](crates/allen-agent/README.md)) through Layers 3–0 so application orchestration, headless runtimes, model transports, persistence, HTTP egress, and pure policy stay cleanly separated:
 
 <p align="center">
-  <img src="docs/assets/allen-architecture.png" alt="Allen 4-layer crate architecture flowing downward from Runtime & Harness (Layer 3) to Core & Policy (Layer 0)" width="100%" />
+  <img src="docs/assets/allen-architecture.png" alt="Allen crate architecture flowing downward from Runtime & Harness (Layer 3) to Core & Policy (Layer 0), extended by Layer 4 (allen-agent)" width="100%" />
 </p>
 
-See [`docs/workspace-layout.md`](docs/workspace-layout.md) for the full 10-crate dependency graph, feature flags, module breakdown, and crate README links.
+See [`docs/workspace-layout.md`](docs/workspace-layout.md) for the full 11-crate dependency graph (including Layer 4 [`allen-agent`](crates/allen-agent/README.md)), feature flags, module breakdown, and crate README links.
 
 ### Standard Specification
 
@@ -52,14 +52,22 @@ See [`docs/workspace-layout.md`](docs/workspace-layout.md) for the full 10-crate
 - [Layer 0 — Pure Core & Policy](docs/standard/layer-0-core.md) — boundary types, `MicroUsd` arithmetic, separation-of-duties policy, and FSMs.
 - [Layer 1 — Persistence, Transport & Protocol](docs/standard/layer-1-store.md) — `AgentStore`, atomic `StepCommit`, SQLite backend, SSRF-guarded HTTP, and protocol extension envelopes.
 - [Layer 2 — Model Transport & Credentials](docs/standard/layer-2-model.md) — five-dialect LLM streaming, residency/ZDR contracts, offline/live catalogs, and layered `CredentialProvider` resolution.
-- [Layer 3 — Headless Runtime & Agent Harness](docs/standard/layer-3-runtime-harness.md) — `SessionRuntime`, `ToolRegistry`, `RuntimeHook`/`UsageMetricsSink`, `GuardApprovalHook`, `SkillWorkspace`, MCP discovery, and Git/GitHub tools.
+- [Layer 3 & 4 — Headless Runtime, Harness & High-Level Agent SDK](docs/standard/layer-3-runtime-harness.md) — `SessionRuntime`, `ToolRegistry`, `RuntimeHook`/`UsageMetricsSink`, `GuardApprovalHook`, `SkillWorkspace`, MCP discovery, Git/GitHub tools, and Layer 4 `allen-agent`.
 - [Conformance & Security](docs/standard/conformance-and-security.md) — threat model, layer boundary enforcement, and release verification gates.
 
 ## Quickstart
 
 ### Consuming via Cargo
 
-Add the Allen crates you need from [crates.io](https://crates.io) in `Cargo.toml`:
+Add `allen-agent` for the batteries-included builder and confined workspace coding tools, or pick lower-layer Allen crates from [crates.io](https://crates.io) in `Cargo.toml`:
+
+```toml
+[dependencies]
+allen-agent = "1.3"
+tokio = { version = "1.48", features = ["rt-multi-thread", "macros"] }
+```
+
+Or wire Layers 0–3 directly:
 
 ```toml
 [dependencies]
@@ -72,7 +80,31 @@ allen-harness = "1.3"
 tokio = { version = "1.48", features = ["rt", "macros", "sync"] }
 ```
 
-Add `allen-store-sqlite = "1.3"` when persisting sessions to SQLite instead of `InMemoryStore`.
+Add `allen-store-sqlite = "1.3"` (or `allen-agent = { version = "1.3", features = ["sqlite"] }`) when persisting sessions to SQLite instead of `InMemoryStore`.
+
+### Minimal Layer 4 Agent Example
+
+```rust,no_run
+use allen_agent::prelude::*;
+
+#[tokio::main]
+async fn main() -> Result<(), AgentError> {
+    let agent = Agent::builder()
+        .in_dir(".")
+        .with_coding_tools()
+        .with_model_from_env()
+        .build()?;
+
+    let mut session = agent.start().await?;
+    let mut out = session.send("Inspect Cargo.toml and summarize dependencies.").await?;
+    while let StopReason::AwaitingApproval(pending) = out.stop_reason {
+        out = session.deny(&pending.approval_id, "dry-run").await?;
+    }
+    println!("{}", out.text);
+    session.close().await?;
+    Ok(())
+}
+```
 
 ### Minimal Runtime and Harness Example
 
@@ -155,6 +187,7 @@ cargo run -p allen-policy --example policy_and_budget
 cargo run -p allen-http --example transport_bench -- --local
 cargo run -p allen-runtime --example in_memory_turn_loop
 cargo run -p allen-harness --example skills_and_prompt
+cargo run -p allen-agent --example headless_agent -- --demo
 ```
 
 ### Verification Suite

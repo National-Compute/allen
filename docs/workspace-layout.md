@@ -1,13 +1,17 @@
 # Workspace Layout
 
-Allen splits across 10 crates in Layers 0–3 so host applications can adopt pure core and policy primitives, storage, model transports, or runtime orchestration independently. Every crate under [`crates/`](../crates/) enforces `#![forbid(unsafe_code)]`, `#![warn(missing_docs)]`, `warnings = "deny"`, Rust edition `2024`, and MSRV `1.94`.
+Allen splits across 11 crates in Layers 0–4 so host applications can adopt the fluent Layer 4 `allen-agent` SDK or compose pure core and policy primitives, storage, model transports, or runtime orchestration independently. Every crate under [`crates/`](../crates/) enforces `#![forbid(unsafe_code)]`, `#![warn(missing_docs)]`, `warnings = "deny"`, Rust edition `2024`, and MSRV `1.94`.
 
 ## Dependency Graph
 
-Dependencies flow strictly downward from Layer 3 to Layer 0, verified automatically by [`scripts/check-boundaries.sh`](../scripts/check-boundaries.sh):
+Dependencies flow strictly downward from Layer 4 to Layer 0, verified automatically by [`scripts/check-boundaries.sh`](../scripts/check-boundaries.sh):
 
 ```mermaid
 flowchart TB
+    subgraph L4["Layer 4 — Fluent Agent SDK"]
+        Agent["allen-agent (Agent/AgentBuilder/AgentSession, WorkspaceFs coding tools, Pi prompt, GuardApprovalHook pauses)"]
+    end
+
     subgraph L3["Layer 3 — Headless Runtime & Client-Agnostic Harness"]
         Harness["allen-harness (prompts, GuardApprovalHook, SkillWorkspace, ask/todo, MCP, git, settings)"]
         Runtime["allen-runtime (SessionRuntime, turn_fsm, Tool/ToolRegistry, RuntimeHook, web_tools, ATIF)"]
@@ -30,6 +34,8 @@ flowchart TB
         Types["allen-types (ids, secret, time, http, money, residency, tool, lifecycle, journal, session)"]
     end
 
+    Agent --> Harness & Runtime & Credentials & Model & Store & Policy & Http & Types
+    Agent -. "sqlite" .-> Sqlite
     Harness --> Runtime & Credentials & Model & Protocol & Policy & Http & Types
     Runtime --> Store & Model & Policy & Http & Types
     Credentials --> Model & Http & Types
@@ -57,6 +63,7 @@ flowchart TB
 | Layer 2 | [`allen-credentials`](../crates/allen-credentials/README.md) | Layered `CredentialProvider` resolution, `0600` per-profile `auth.json` + model catalog persistence, `$VAR` expansion rejecting command substitution, `tracing`, and OAuth expiry-skew refresh | — | [Layer 2](standard/layer-2-model.md) |
 | Layer 3 | [`allen-runtime`](../crates/allen-runtime/README.md) | Unified headless interactive & batch `SessionRuntime`, deterministic `turn_fsm`, crash recovery, mid-turn steer/follow-up/priority-stop canceling, `Tool`/`TypedTool`/`ToolRegistry`, composable `RuntimeHook`/`UsageMetricsSink`, `tracing`, optional `profiling`, SSRF web tools, and Harbor ATIF-v1.8 export | `profiling`, `schemars`, `tracy` | [Layer 3](standard/layer-3-runtime-harness.md) |
 | Layer 3b | [`allen-harness`](../crates/allen-harness/README.md) | Client-agnostic harness primitives on `allen-runtime`: static prompt catalog (`prompts`), tool-accurate prompt builder + shell/path `GuardApprovalHook` (`prompt`), `SkillWorkspace`-confined skill discovery + `ReadSkillTool` (`skills`), `AskTool`/`TodoTool`, `GitReadTool`/`GithubReadTool`/`GithubWriteTool` with `PublicRepoWriteGate`, native HTTP/stdio MCP client, profile settings CAS, `tracing`, and pricing catalogs | `profiling`, `schemars`, `tracy` | [Layer 3](standard/layer-3-runtime-harness.md) |
+| Layer 4 | [`allen-agent`](../crates/allen-agent/README.md) | High-level fluent agent SDK (`Agent::builder`, `Agent`, `AgentSession`) over `allen-runtime` + `allen-harness`: `WorkspaceFs`-confined `read`/`write`/`edit`/`bash` coding tools, cache-stable Pi system prompt with root `AGENTS.md`/`CLAUDE.md` discovery, default `GuardApprovalHook` pause/resume approvals, `InMemoryStore` default (zero SQLite), and opt-in `sqlite` sessions | `coding-tools` (default), `sqlite`, `profiling`, `tracy` | [Layer 3 & 4](standard/layer-3-runtime-harness.md) |
 
 ## Standard Specification
 
@@ -64,5 +71,5 @@ flowchart TB
 - [Layer 0 — Pure Core & Policy](standard/layer-0-core.md) — boundary types, `MicroUsd` arithmetic, separation-of-duties policy, and FSMs.
 - [Layer 1 — Persistence, Transport & Protocol](standard/layer-1-store.md) — `AgentStore`, atomic `StepCommit`, SQLite backend, SSRF-guarded HTTP, and protocol extension envelopes.
 - [Layer 2 — Model Transport & Credentials](standard/layer-2-model.md) — five-dialect LLM streaming, residency/ZDR contracts, offline/live catalogs, and layered `CredentialProvider` resolution.
-- [Layer 3 — Headless Runtime & Agent Harness](standard/layer-3-runtime-harness.md) — `SessionRuntime`, `ToolRegistry`, `RuntimeHook`/`UsageMetricsSink`, `GuardApprovalHook`, `SkillWorkspace`, MCP discovery, and Git/GitHub tools.
+- [Layer 3 & 4 — Headless Runtime, Harness & Agent SDK](standard/layer-3-runtime-harness.md) — `SessionRuntime`, `ToolRegistry`, `RuntimeHook`/`UsageMetricsSink`, `GuardApprovalHook`, `SkillWorkspace`, MCP discovery, Git/GitHub tools, and Layer 4 `allen-agent`.
 - [Conformance & Security](standard/conformance-and-security.md) — threat model, layer boundary enforcement, and release verification gates.
