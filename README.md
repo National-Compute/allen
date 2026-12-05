@@ -2,7 +2,7 @@
   <img src="docs/assets/allen-banner.png" alt="Allen — Lightweight, durable Rust agent harness" width="100%" />
 </p>
 
-<h1 align="center">Allen 1.0</h1>
+<h1 align="center">Allen 1.3</h1>
 <p align="center">
   Lightweight, durable Rust agent harness for production AI workflows.<br />
   Dual-licensed under <code>MIT OR Apache-2.0</code> · Rust 2024 · MSRV <code>1.94</code> · Built by <a href="https://nationalcompute.io">National Compute</a>
@@ -10,6 +10,7 @@
 
 <p align="center">
   <a href="#why-allen">Why Allen</a> ·
+  <a href="#transport-cryptography--supply-chain">Transport &amp; Supply Chain</a> ·
   <a href="#layered-architecture">Architecture</a> ·
   <a href="docs/workspace-layout.md">Crates</a> ·
   <a href="#quickstart">Quickstart</a> ·
@@ -20,14 +21,20 @@
 
 Most AI agent frameworks break down once you run them in production: prompt rules slip under untrusted tool output, floating-point spend counters drift, crashed workers replay live HTTP or repository mutations, and unguarded fetchers follow redirects to internal metadata hosts.
 
-**Allen 1.0** is an open-source Rust agent harness engineered for lightweight memory use, compiled state-machine policy guards, durable append-only execution, single-owner Tokio actors, and DNS-pinned HTTP egress. Every crate enforces `#![forbid(unsafe_code)]`, `#![warn(missing_docs)]`, `warnings = "deny"`, Rust edition `2024`, and MSRV `1.94`.
+**Allen 1.3** is an open-source Rust agent harness engineered for lightweight memory use, compiled state-machine policy guards, durable append-only execution, single-owner Tokio actors, HTTP/2 pooled transport with post-quantum TLS, and DNS-pinned HTTP egress. Every crate enforces `#![forbid(unsafe_code)]`, `#![warn(missing_docs)]`, `warnings = "deny"`, Rust edition `2024`, and MSRV `1.94`.
 
 ## Why Allen
 
 - **Fail-closed crash recovery and atomic step commits ([`allen-runtime`](crates/allen-runtime/README.md), [`allen-store`](crates/allen-store/README.md), [`allen-store-sqlite`](crates/allen-store-sqlite/README.md)):** Every message, model turn, tool claim, spend entry, and idempotent `CommandId` receipt commits in a single atomic `StepCommit` fenced by `OwnerFence` leases and `SessionRevision` CAS. When a worker crashes mid-request, startup recovery transitions interrupted `Claimed` effects to `Unknown` and fails closed on resume until the host reconciles them externally, blocking blind double-execution of non-idempotent side effects.
 - **Compiled separation of duties and integer spend caps ([`allen-policy`](crates/allen-policy/README.md), [`allen-types`](crates/allen-types/README.md)):** A 7-role `ExecutionRole` delegation matrix separates authorities (`Sponsor`, `Manager`), builders (`Worker`, `Support`), and read-only verifiers (`Reviewer`, `Verifier`, `Auditor`) so builders cannot approve their own work, while child agents monotonically narrow their parent `PolicyCeiling`. Exact integer `MicroUsd` accounting (`$1 = 1_000_000`) eliminates floating-point drift, conservative fallback pricing substitutes safe rates for artificially low cost reports, and `BudgetLimits` halts turns before effects exceed spend caps.
-- **Five-dialect streaming, isolated auth, and DNS-pinned SSRF defense ([`allen-model`](crates/allen-model/README.md), [`allen-credentials`](crates/allen-credentials/README.md), [`allen-http`](crates/allen-http/README.md)):** Streams SSE across `AnthropicMessages`, `OpenAiResponses`, `OpenAiCompletions`, `OpenAiCodexResponses`, and `GoogleGenerativeAi`. `ProviderPolicy` attaches routing and zero-data-retention (ZDR) preferences to requests and buffers incoming stream chunks until `ProviderRegistry` verifies the answering provider—halting and discarding unverified streams before downstream delivery. `LayeredCredentialProvider` loads `0600` credential stores without shell command substitution, and `safe_http_request` resolves DNS up front, validates redirect hops, and pins the validated `SocketAddr` (preserving TLS hostname verification) to stop DNS-rebinding TOCTOU.
-- **Pure `wasm32` policy cores and swappable host traits ([`allen-protocol`](crates/allen-protocol/README.md), [`allen-harness`](crates/allen-harness/README.md)):** `allen-types`, `allen-policy`, `allen-protocol`, and default-free `allen-model` compile to `wasm32-unknown-unknown` with zero Tokio, SQL drivers, or filesystem I/O, checked by [`scripts/check-boundaries.sh`](scripts/check-boundaries.sh). Host services plug in their own databases (`AgentStore`), sandboxed tool executors (`Tool`), skill workspaces (`SkillWorkspace`), and telemetry (`UsageMetricsSink`) without editing the core crates.
+- **Five-dialect streaming, post-quantum HTTP/2 transport, and DNS-pinned SSRF defense ([`allen-model`](crates/allen-model/README.md), [`allen-credentials`](crates/allen-credentials/README.md), [`allen-http`](crates/allen-http/README.md)):** Streams SSE across `AnthropicMessages`, `OpenAiResponses`, `OpenAiCompletions`, `OpenAiCodexResponses`, and `GoogleGenerativeAi` over pooled `hyper` v1 HTTP/1.1 and HTTP/2 connections with `rustls` on `aws-lc-rs` (`X25519MLKEM768`) and per-phase `RequestTimings`. `ProviderPolicy` enforces ZDR and residency verification before delivering unverified chunks, `LayeredCredentialProvider` loads `0600` credential stores without shell command substitution, and `safe_http_request` pins the validated `SocketAddr` across redirect hops to stop DNS-rebinding TOCTOU.
+- **Pure `wasm32` policy cores, typed boundaries, and opt-in profiling ([`allen-protocol`](crates/allen-protocol/README.md), [`allen-harness`](crates/allen-harness/README.md)):** `allen-types`, `allen-policy`, `allen-protocol`, and default-free `allen-model` compile to `wasm32-unknown-unknown` with zero Tokio, SQL drivers, or filesystem I/O, checked by [`scripts/check-boundaries.sh`](scripts/check-boundaries.sh). Runtime and I/O crates emit structured `tracing` spans (`profiling` and `tracy` stay opt-in) and surface typed `thiserror` error contracts while leaving storage, sandboxes, and telemetry swappable via traits.
+
+## Transport, Cryptography & Supply Chain
+
+- **Post-quantum hybrid TLS and HTTP/2 pooling (`allen-http`):** Outbound connections use `hyper` v1 (`HTTP/1.1` + `HTTP/2` ALPN multiplexing with warm connection reuse) over `tokio-rustls` / `rustls 0.23` backed by `aws-lc-rs` with `prefer-post-quantum` (`X25519MLKEM768` hybrid key exchange) and report DNS, TCP, proxy `CONNECT`, TLS handshake, response-header, and setup timings in `RequestTimings`.
+- **Curated minimal supply chain:** Workspace versions are centralized in root [`Cargo.toml`](Cargo.toml) (`hyper`, `http`, `http-body-util`, `httparse`, `url`, `base64`, `thiserror`, `strum`, `tempfile`, `rustix`, `tracing`), replacing ad-hoc framing and shell/path wrappers with audited primitives while gating `tracing-subscriber` (`profiling`) and `tracing-tracy` (`tracy`) behind opt-in features so default builds stay lean.
+- **Verified layer isolation:** `allen-harness` confines workspace file reads via `rustix` `openat` + `O_NOFOLLOW`, `allen-types::text` provides one shared UTF-8 boundary truncation and hex helper, and CI verifies `wasm32-unknown-unknown` builds plus zero-SQL/zero-Tokio isolation rules on every pull request.
 
 ## Layered Architecture
 
@@ -56,16 +63,16 @@ Add the Allen crates you need from [crates.io](https://crates.io) in `Cargo.toml
 
 ```toml
 [dependencies]
-allen-types = "1.2"
-allen-policy = "1.2"
-allen-store = "1.2"
-allen-model = "1.2"
-allen-runtime = "1.2"
-allen-harness = "1.2"
+allen-types = "1.3"
+allen-policy = "1.3"
+allen-store = "1.3"
+allen-model = "1.3"
+allen-runtime = "1.3"
+allen-harness = "1.3"
 tokio = { version = "1.48", features = ["rt", "macros", "sync"] }
 ```
 
-Add `allen-store-sqlite = "1.2"` when persisting sessions to SQLite instead of `InMemoryStore`.
+Add `allen-store-sqlite = "1.3"` when persisting sessions to SQLite instead of `InMemoryStore`.
 
 ### Minimal Runtime and Harness Example
 
@@ -145,6 +152,7 @@ Run the included workspace examples directly:
 
 ```sh
 cargo run -p allen-policy --example policy_and_budget
+cargo run -p allen-http --example transport_bench -- --local
 cargo run -p allen-runtime --example in_memory_turn_loop
 cargo run -p allen-harness --example skills_and_prompt
 ```

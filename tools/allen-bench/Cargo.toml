@@ -13,7 +13,7 @@ description = "Reproducible release and profiling benchmark harness for the Alle
 allen-http = { path = "../../crates/allen-http" }
 allen-model = { path = "../../crates/allen-model" }
 allen-policy = { path = "../../crates/allen-policy" }
-allen-runtime = { path = "../../crates/allen-runtime" }
+allen-runtime = { path = "../../crates/allen-runtime", features = ["profiling"] }
 allen-store = { path = "../../crates/allen-store" }
 allen-store-sqlite = { path = "../../crates/allen-store-sqlite" }
 allen-types = { path = "../../crates/allen-types" }

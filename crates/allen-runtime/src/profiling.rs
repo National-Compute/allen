@@ -1,21 +1,28 @@
 //! Process-wide tracing subscriber setup and optional Tracy profiler integration.
 //!
-//! When built with `--features tracy`, [`init_profiling`] attaches a [`tracing_tracy::TracyLayer`]
-//! alongside standard [`tracing_subscriber`] `EnvFilter` + optional `fmt` layers so `allen-*` spans
-//! appear live in Tracy (`0.15.0` protocol compatible). Without the `tracy` feature, all frame-mark
-//! and connection helpers compile to zero-cost no-ops while `tracing` instrumentation remains active
-//! for ordinary log/trace subscribers.
+//! When built with `--features profiling`, `init_profiling` configures a `tracing_subscriber`
+//! `EnvFilter` and optional `fmt` layer. Enabling `--features tracy` additionally attaches
+//! `tracing_tracy::TracyLayer` so `allen-*` spans appear live in Tracy (`0.15.0` protocol
+//! compatible). Without `tracy`, all frame-mark and connection helpers compile to zero-cost
+//! no-ops while `tracing` instrumentation remains active for any host subscriber.
 
+#[cfg(feature = "profiling")]
 use thiserror::Error;
+#[cfg(feature = "profiling")]
 use tracing_subscriber::EnvFilter;
+#[cfg(feature = "profiling")]
 use tracing_subscriber::filter::ParseError;
+#[cfg(feature = "profiling")]
 use tracing_subscriber::layer::SubscriberExt;
+#[cfg(feature = "profiling")]
 use tracing_subscriber::util::{SubscriberInitExt, TryInitError};
 
-/// Configuration for [`init_profiling`].
+/// Configuration for `init_profiling` (requires `--features profiling`).
+#[cfg(feature = "profiling")]
+#[cfg_attr(docsrs, doc(cfg(feature = "profiling")))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProfilingConfig {
-    /// Default [`EnvFilter`] directive applied when `RUST_LOG` is unset or empty.
+    /// Default `EnvFilter` directive applied when `RUST_LOG` is unset or empty.
     pub default_filter: &'static str,
     /// Emit structured log lines to `stderr`.
     pub enable_fmt: bool,
@@ -23,6 +30,7 @@ pub struct ProfilingConfig {
     pub enable_tracy: bool,
 }
 
+#[cfg(feature = "profiling")]
 impl Default for ProfilingConfig {
     fn default() -> Self {
         Self {
@@ -33,6 +41,7 @@ impl Default for ProfilingConfig {
     }
 }
 
+#[cfg(feature = "profiling")]
 impl ProfilingConfig {
     /// Overrides the fallback filter directive used when `RUST_LOG` is unset or empty.
     #[must_use]
@@ -57,6 +66,8 @@ impl ProfilingConfig {
 }
 
 /// Failure returned by [`init_profiling`].
+#[cfg(feature = "profiling")]
+#[cfg_attr(docsrs, doc(cfg(feature = "profiling")))]
 #[derive(Debug, Error)]
 pub enum ProfilingError {
     /// The `RUST_LOG` or default filter string failed to parse.
@@ -73,6 +84,8 @@ pub enum ProfilingError {
 ///
 /// Returns [`ProfilingError::InvalidFilter`] if `RUST_LOG` or `config.default_filter` fails to
 /// parse, or [`ProfilingError::Init`] if another global subscriber is already registered.
+#[cfg(feature = "profiling")]
+#[cfg_attr(docsrs, doc(cfg(feature = "profiling")))]
 pub fn init_profiling(config: ProfilingConfig) -> Result<(), ProfilingError> {
     let filter = match std::env::var("RUST_LOG") {
         Ok(raw) if !raw.trim().is_empty() => EnvFilter::try_new(raw)?,
@@ -185,12 +198,15 @@ mod tests {
         frame_mark();
         secondary_frame_mark("test-secondary-frame");
         let _connected = is_tracy_connected();
-        let cfg = ProfilingConfig::default()
-            .with_default_filter("warn")
-            .with_fmt(false)
-            .with_tracy(false);
-        assert_eq!(cfg.default_filter, "warn");
-        assert!(!cfg.enable_fmt);
-        assert!(!cfg.enable_tracy);
+        #[cfg(feature = "profiling")]
+        {
+            let cfg = ProfilingConfig::default()
+                .with_default_filter("warn")
+                .with_fmt(false)
+                .with_tracy(false);
+            assert_eq!(cfg.default_filter, "warn");
+            assert!(!cfg.enable_fmt);
+            assert!(!cfg.enable_tracy);
+        }
     }
 }

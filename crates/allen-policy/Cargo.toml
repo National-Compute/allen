@@ -13,7 +13,7 @@ categories = ["development-tools", "data-structures"]
 description = "Pure wasm32-ready separation-of-duties policy gates, spend guardrails, and chat-completions request-policy codec for Allen"
 
 [dependencies]
-allen-types = { version = "1.2.0", path = "../allen-types" }
+allen-types = { version = "1.3.0", path = "../allen-types" }
 schemars = { workspace = true, optional = true }
 serde.workspace = true
 serde_json = { workspace = true, features = ["float_roundtrip"] }

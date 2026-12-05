@@ -13,9 +13,9 @@ categories = ["database", "asynchronous"]
 description = "SQLite single-owner Tokio actor backend for allen-store (BEGIN IMMEDIATE, FULL sync, SHA-256 migrations)"
 
 [dependencies]
-allen-protocol = { version = "1.2.0", path = "../allen-protocol", optional = true }
-allen-store = { version = "1.2.0", path = "../allen-store" }
-allen-types = { version = "1.2.0", path = "../allen-types" }
+allen-protocol = { version = "1.3.0", path = "../allen-protocol", optional = true }
+allen-store = { version = "1.3.0", path = "../allen-store" }
+allen-types = { version = "1.3.0", path = "../allen-types" }
 futures-util.workspace = true
 getrandom.workspace = true
 serde = { workspace = true, optional = true }
@@ -31,7 +31,7 @@ default = []
 durable = ["dep:allen-protocol", "dep:serde"]
 
 [dev-dependencies]
-allen-store = { version = "1.2.0", path = "../allen-store", features = ["conformance"] }
+allen-store = { version = "1.3.0", path = "../allen-store", features = ["conformance"] }
 
 [package.metadata.docs.rs]
 all-features = true

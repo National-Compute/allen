@@ -13,9 +13,9 @@ categories = ["authentication", "config"]
 description = "Workstation and per-organization layered credential resolution implementing allen-model::provider::CredentialProvider"
 
 [dependencies]
-allen-http = { version = "1.2.0", path = "../allen-http" }
-allen-model = { version = "1.2.0", path = "../allen-model" }
-allen-types = { version = "1.2.0", path = "../allen-types" }
+allen-http = { version = "1.3.0", path = "../allen-http" }
+allen-model = { version = "1.3.0", path = "../allen-model" }
+allen-types = { version = "1.3.0", path = "../allen-types" }
 base64.workspace = true
 futures-util.workspace = true
 serde.workspace = true

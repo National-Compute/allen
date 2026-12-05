@@ -18,9 +18,10 @@ Reusable, client-agnostic agent harness primitives built on [`allen-runtime`](ht
 
 ## Cargo Features
 
-- `default` (empty): Builds prompt, guard, skill, tool, MCP, profile, settings, catalog, git, and pricing modules with zero JSON Schema codegen dependencies.
+- `default` (empty): Builds prompt, guard, skill, tool, MCP, profile, settings, catalog, git, and pricing modules with zero JSON Schema codegen, subscriber, or profiler dependencies.
+- `profiling`: Enables `allen-runtime/profiling` (`tracing-subscriber` initialization helper).
 - `schemars`: Derives `schemars::JsonSchema` on `SessionMode`, `TodoItem`, and `TodoStatus` and enables `allen-types/schemars`, `allen-policy/schemars`, `allen-protocol/schemars`, and `allen-runtime/schemars`.
-- `tracy`: Forwards the opt-in Tracy profiling feature to `allen-runtime/tracy` and `allen-http/tracy`.
+- `tracy`: Enables `profiling` and forwards the opt-in Tracy profiling feature to `allen-runtime/tracy` and `allen-http/tracy`.
 
 ## Verification
 
