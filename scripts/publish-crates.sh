@@ -272,6 +272,33 @@ if [[ "${EXECUTE}" -eq 1 ]]; then
     echo "error: working tree is not clean; commit or stash changes before --execute" >&2
     exit 1
   fi
+
+  head_commit="$(git rev-parse HEAD)"
+  tag_ref="refs/tags/v${VERSION}"
+  tag_commit="$(git rev-parse -q --verify "${tag_ref}^{commit}" || true)"
+  if [[ -z "${tag_commit}" ]]; then
+    echo "error: release tag v${VERSION} does not exist locally." >&2
+    echo "Run on merged main: git tag -a \"v${VERSION}\" -m \"Allen v${VERSION}\" && git push origin \"v${VERSION}\"" >&2
+    exit 1
+  fi
+  if [[ "${tag_commit}" != "${head_commit}" ]]; then
+    echo "error: release tag v${VERSION} points to ${tag_commit}, but HEAD is ${head_commit}." >&2
+    exit 1
+  fi
+
+  remote_tag_commit="$(git ls-remote --tags origin "${tag_ref}^{}" | awk 'NR==1 {print $1}')"
+  if [[ -z "${remote_tag_commit}" ]]; then
+    remote_tag_commit="$(git ls-remote --tags origin "${tag_ref}" | awk 'NR==1 {print $1}')"
+  fi
+  if [[ -z "${remote_tag_commit}" ]]; then
+    echo "error: release tag v${VERSION} has not been pushed to origin." >&2
+    echo "Run: git push origin \"v${VERSION}\"" >&2
+    exit 1
+  fi
+  if [[ "${remote_tag_commit}" != "${head_commit}" ]]; then
+    echo "error: origin tag v${VERSION} points to ${remote_tag_commit}, expected HEAD ${head_commit}." >&2
+    exit 1
+  fi
 fi
 
 run_preflight_checks
