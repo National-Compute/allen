@@ -21,7 +21,7 @@ flowchart TB
     subgraph L1["Layer 1 — Persistence, Wire Transport & Protocol"]
         Sqlite["allen-store-sqlite (SqliteAgentStore, optional durable sessions_index)"]
         Store["allen-store (AgentStore typeclass, InMemoryStore, conformance)"]
-        Http["allen-http (HTTP/1.1 + rustls client, CONNECT proxy, SSRF egress)"]
+        Http["allen-http (HTTP/1.1 + HTTP/2 + rustls pool, CONNECT proxy, SSRF egress)"]
         Protocol["allen-protocol (ProtocolSchema<ExtReq, ExtRes>, Request/Response<Ext>, Fact/Delta)"]
     end
 
@@ -51,7 +51,7 @@ flowchart TB
 | Layer 0 | [`allen-policy`](../crates/allen-policy/README.md) | Three-way separation of duties (`ExecutionRole` 7×7 delegation matrix), monotonic `PolicyCeiling::narrow`, signed `Permit` verification, `CampaignGrant`, `FrozenQualification`, multi-scope spend guardrails, and pure `policy_codec` with `RequestHook` / `SettlementHook` contracts (`wasm32`-ready) | `schemars` | [Layer 0](standard/layer-0-core.md) |
 | Layer 1 | [`allen-store`](../crates/allen-store/README.md) | Storage-agnostic `AgentStore` persistence typeclass (`LeaseStore + CommandStore + SessionStore + SpendStore`), `InMemoryStore`, atomic `StepCommit`, and shared backend conformance/concurrency suites | `conformance` | [Layer 1](standard/layer-1-store.md) |
 | Layer 1 | [`allen-store-sqlite`](../crates/allen-store-sqlite/README.md) | Single-owner Tokio actor SQLite backend (`BEGIN IMMEDIATE`, `PRAGMA synchronous = FULL`, SHA-256 migrations, and optional `durable` session-index store) | `durable` | [Layer 1](standard/layer-1-store.md) |
-| Layer 1 | [`allen-http`](../crates/allen-http/README.md) | HTTP/1.1 + `rustls` transport streams, `CONNECT` proxy support, and SSRF-hardened outbound HTTP client | — | [Layer 1](standard/layer-1-store.md) |
+| Layer 1 | [`allen-http`](../crates/allen-http/README.md) | Pooled HTTP/1.1 + HTTP/2 + `rustls` (`aws-lc-rs`) transport streams, `RequestTimings`, `CONNECT` proxy support, and SSRF-hardened outbound HTTP client | — | [Layer 1](standard/layer-1-store.md) |
 | Layer 1 | [`allen-protocol`](../crates/allen-protocol/README.md) | Pure `wasm32`-ready wire contracts (`Fact`, `FactKind`, `Delta`, `Snapshot`, `CommandEnvelope`), generic RPC envelopes (`Request<Ext>`, `Response<Ext>`, `ProtocolSchema<ExtReq, ExtRes>`), admission preflight, delta validation, and `SessionAuthorityPort` | `schemars` | [Layer 1](standard/layer-1-store.md) |
 | Layer 2 | [`allen-model`](../crates/allen-model/README.md) | Five-dialect incremental LLM streaming (`AnthropicMessages`, `OpenAiResponses`, `OpenAiCompletions`, `OpenAiCodexResponses`, `GoogleGenerativeAi`), ZDR/US residency enforcement, prompt caching, and live `/models` discovery (`--no-default-features` compiles to `wasm32`) | `http` (default) | [Layer 2](standard/layer-2-model.md) |
 | Layer 2 | [`allen-credentials`](../crates/allen-credentials/README.md) | Layered `CredentialProvider` resolution, `0600` per-profile `auth.json` + model catalog persistence, `$VAR` expansion rejecting command substitution, and OAuth expiry-skew refresh | — | [Layer 2](standard/layer-2-model.md) |

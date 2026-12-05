@@ -6,7 +6,7 @@ Allen defines a modular, zero-`unsafe` Rust foundation for durable, policy-gated
 
 1. **Deterministic pure core & policy:** Domain vocabulary, validated IDs, `SecretString`, `PositiveDuration`, `MicroUsd` money math, `SessionLifecycleMachine`, and `EffectMachine` live in `allen-types` (zero internal workspace dependencies), while separation-of-duties `PolicyGate`, spend guardrails, and pure `policy_codec` request rewriting live in `allen-policy`. Both compile cleanly to `wasm32-unknown-unknown` with zero async runtime, zero I/O, zero system clock reads, and zero SQL dependencies.
 2. **Atomic durability without lock contention:** `allen-store` defines the storage-agnostic `AgentStore` supertrait (`LeaseStore + CommandStore + SessionStore + SpendStore`) and atomic `StepCommit` semantics fenced by `OwnerFence` and optimistic `SessionRevision` CAS. `InMemoryStore` and `SqliteAgentStore` pass the identical conformance and concurrency suites.
-3. **Hardened network transport & generic wire protocol:** `allen-http` provides a shared HTTP/1.1 + `rustls` client, `CONNECT` proxy support, and SSRF-hardened outbound egress (`is_public_ip`, `EgressPolicy`). `allen-protocol` supplies closed core session wire contracts (`Fact`, `FactKind`, `Delta`, `Snapshot`, `CommandEnvelope`) and generic `Request<Ext>` / `Response<Ext>` / `ProtocolSchema<ExtReq, ExtRes>` extension envelopes.
+3. **Hardened network transport & generic wire protocol:** `allen-http` provides a shared connection-pooled HTTP/1.1 + HTTP/2 + `rustls` (`aws-lc-rs`, post-quantum `X25519MLKEM768`) client, per-phase `RequestTimings`, `CONNECT` proxy support, and SSRF-hardened outbound egress (`is_public_ip`, `EgressPolicy`). `allen-protocol` supplies closed core session wire contracts (`Fact`, `FactKind`, `Delta`, `Snapshot`, `CommandEnvelope`) and generic `Request<Ext>` / `Response<Ext>` / `ProtocolSchema<ExtReq, ExtRes>` extension envelopes.
 4. **Multi-dialect model transports & isolated credentials:** `allen-model` abstracts five LLM wire dialects, prompt caching, and US/ZDR residency enforcement, while `allen-credentials` isolates workstation/profile `0600` stores and OAuth expiry-skew refresh behind `CredentialProvider`.
 5. **Headless durable runtime & client-agnostic harness:** `allen-runtime` drives interactive command streams and batch runs with crash recovery, live mid-turn steer/follow-up/priority-stop canceling, generic `Tool`/`TypedTool`/`ToolRegistry` abstractions, composable `RuntimeHook`/`UsageMetricsSink` traits, SSRF web tools, and Harbor ATIF-v1.8 export; `allen-harness` supplies static prompt catalogs, tool-accurate prompt assembly, shell/path approval guards, `SkillWorkspace`-confined recursive skills, `AskTool`/`TodoTool`, native HTTP/stdio MCP, settings CAS, model catalog sync, and Git/GitHub tools.
 
@@ -27,7 +27,7 @@ flowchart TB
     subgraph L1["Layer 1 — Persistence, Wire Transport & Protocol"]
         Sqlite["allen-store-sqlite (SqliteAgentStore, optional durable sessions_index)"]
         Store["allen-store (AgentStore typeclass, InMemoryStore, conformance)"]
-        Http["allen-http (HTTP/1.1 + rustls client, CONNECT proxy, SSRF egress)"]
+        Http["allen-http (HTTP/1.1 + HTTP/2 + rustls pool, CONNECT proxy, SSRF egress)"]
         Protocol["allen-protocol (ProtocolSchema<ExtReq, ExtRes>, Request/Response<Ext>, Fact/Delta, admission)"]
     end
 

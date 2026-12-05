@@ -10,7 +10,7 @@ publish = true
 readme = "README.md"
 keywords = ["http", "tls", "ssrf", "proxy", "allen"]
 categories = ["network-programming", "asynchronous"]
-description = "HTTP/1.1 + rustls transport streams, CONNECT proxy support, and SSRF-hardened egress HTTP client for Allen"
+description = "Connection-pooled HTTP/1.1 + HTTP/2 + rustls (aws-lc-rs) transport streams, CONNECT proxy support, and SSRF-hardened egress HTTP client for Allen"
 
 [dependencies]
 allen-types = { version = "1.2.0", path = "../allen-types" }
@@ -19,9 +19,9 @@ bytes = "1"
 http = "1"
 http-body-util = "0.1"
 httparse = "1.10"
-hyper = { version = "1", features = ["client", "http1"] }
+hyper = { version = "1", features = ["client", "http1", "http2"] }
 hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
-rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "aws-lc-rs", "prefer-post-quantum", "tls12"] }
 rustls-native-certs = "0.8"
 rustls-pki-types = { version = "1.11", features = ["std"] }
 strum = { version = "0.27", features = ["derive"] }

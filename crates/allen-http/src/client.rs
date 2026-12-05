@@ -1,6 +1,10 @@
-//! HTTP/1.1 + `rustls` transport stream client, `CONNECT` proxy tunnel support,
-//! and process-wide TLS `CryptoProvider` initialization.
+//! HTTP/1.1 + HTTP/2 + `rustls` transport stream client, connection pool,
+//! `CONNECT` proxy tunnel support, and process-wide `aws-lc-rs` TLS setup.
 
+use crate::pool::{
+    H1ReturnHandle, RequestTimings, TlsMeta, TransportError, TransportMode, TransportRequest,
+    execute_http_request,
+};
 use allen_types::http::{HeaderPair, HttpTimeouts, HttpUrl, InvalidUrlError};
 use allen_types::secret::SecretString;
 use base64::Engine as _;
@@ -9,58 +13,92 @@ use http::header::{HeaderName, HeaderValue};
 use http::{Method, Request, Uri};
 use http_body_util::{BodyExt as _, Full};
 use hyper::body::Body as _;
-use hyper_util::rt::TokioIo;
+use std::collections::hash_map::DefaultHasher;
 use std::error::Error as _;
 use std::fmt;
+use std::hash::{Hash as _, Hasher as _};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use thiserror::Error;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-/// Installs `ring` as the process-level `rustls` `CryptoProvider` (idempotent).
+/// Installs `aws-lc-rs` (with post-quantum `X25519MLKEM768` preference) as the process-level
+/// `rustls` `CryptoProvider` (idempotent).
 ///
-/// Prevents panics when workspace feature unification enables both `ring` and
-/// `aws-lc-rs` on `rustls 0.23`.
+/// Prevents panics when workspace feature unification enables multiple crypto providers on
+/// `rustls 0.23`.
 pub fn install_default_tls_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
-pub(crate) fn build_tls_client_config() -> Result<Arc<rustls::ClientConfig>, String> {
-    static TLS_CONFIG: OnceLock<Result<Arc<rustls::ClientConfig>, String>> = OnceLock::new();
-    TLS_CONFIG
-        .get_or_init(|| {
-            install_default_tls_provider();
-            let mut roots = rustls::RootCertStore::empty();
-            let native = rustls_native_certs::load_native_certs();
-            for cert in native.certs {
-                let _ = roots.add(cert);
-            }
-            let provider = Arc::new(rustls::crypto::ring::default_provider());
-            let config = rustls::ClientConfig::builder_with_provider(provider)
-                .with_safe_default_protocol_versions()
-                .map_err(|e| format!("configure tls protocol versions: {e}"))?
-                .with_root_certificates(roots)
-                .with_no_client_auth();
-            Ok(Arc::new(config))
-        })
-        .clone()
+fn init_tls_config(alpn_protocols: Vec<Vec<u8>>) -> Result<Arc<rustls::ClientConfig>, String> {
+    install_default_tls_provider();
+    let mut roots = rustls::RootCertStore::empty();
+    let native = rustls_native_certs::load_native_certs();
+    for cert in native.certs {
+        let _ = roots.add(cert);
+    }
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("configure tls protocol versions: {e}"))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.alpn_protocols = alpn_protocols;
+    Ok(Arc::new(config))
+}
+
+pub(crate) fn build_tls_client_config(
+    enable_http2: bool,
+) -> Result<Arc<rustls::ClientConfig>, String> {
+    static TLS_H2_CONFIG: OnceLock<Result<Arc<rustls::ClientConfig>, String>> = OnceLock::new();
+    static TLS_H1_CONFIG: OnceLock<Result<Arc<rustls::ClientConfig>, String>> = OnceLock::new();
+    if enable_http2 {
+        TLS_H2_CONFIG
+            .get_or_init(|| init_tls_config(vec![b"h2".to_vec(), b"http/1.1".to_vec()]))
+            .clone()
+    } else {
+        TLS_H1_CONFIG
+            .get_or_init(|| init_tls_config(vec![b"http/1.1".to_vec()]))
+            .clone()
+    }
+}
+
+pub(crate) fn extract_tls_meta(
+    tls: &tokio_rustls::client::TlsStream<TcpStream>,
+) -> (TlsMeta, bool) {
+    let (_, conn) = tls.get_ref();
+    let meta = TlsMeta {
+        version: conn.protocol_version().map(|v| format!("{v:?}")),
+        kx_group: conn
+            .negotiated_key_exchange_group()
+            .map(|g| format!("{:?}", g.name())),
+        cipher_suite: conn
+            .negotiated_cipher_suite()
+            .map(|c| format!("{:?}", c.suite())),
+    };
+    let is_h2 = conn.alpn_protocol() == Some(b"h2");
+    (meta, is_h2)
 }
 
 /// Decoded HTTP response tuple `(status_code, response_headers, body_bytes)`.
 pub type HttpResponseParts = (u16, Vec<(String, String)>, Vec<u8>);
 
-/// Incremental HTTP/1.1 response stream supporting `Transfer-Encoding: chunked`,
-/// fixed `Content-Length`, and EOF-delimited bodies.
+/// Incremental HTTP/1.1 or HTTP/2 response stream supporting `Transfer-Encoding: chunked`,
+/// fixed `Content-Length`, HTTP/2 DATA frames, and EOF-delimited bodies.
 ///
-/// Dropping this struct immediately closes the underlying TCP/TLS socket.
+/// On HTTP/1.1 keep-alive connections, reaching clean end-of-body returns the socket to the
+/// process connection pool; dropping the stream earlier aborts and closes the socket immediately.
 pub struct HttpResponseStream {
     /// Upstream HTTP status code.
     pub status: u16,
     /// Upstream response headers preserved in lowercase `http::HeaderName` wire order.
     pub headers: Vec<(String, String)>,
+    /// Per-phase setup timings and negotiated protocol/TLS metadata.
+    pub timings: RequestTimings,
     body: hyper::body::Incoming,
-    conn_task: tokio::task::JoinHandle<()>,
+    h1_handle: Option<H1ReturnHandle>,
     content_length: Option<u64>,
     body_read: usize,
     eof: bool,
@@ -70,7 +108,9 @@ pub struct HttpResponseStream {
 
 impl Drop for HttpResponseStream {
     fn drop(&mut self) {
-        self.conn_task.abort();
+        if let Some(handle) = self.h1_handle.take() {
+            handle.abort();
+        }
     }
 }
 
@@ -79,6 +119,7 @@ impl fmt::Debug for HttpResponseStream {
         f.debug_struct("HttpResponseStream")
             .field("status", &self.status)
             .field("header_count", &self.headers.len())
+            .field("timings", &self.timings)
             .field("content_length", &self.content_length)
             .field("body_read", &self.body_read)
             .field("eof", &self.eof)
@@ -120,6 +161,55 @@ fn classify_hyper_body_error(err: hyper::Error) -> ReadBodyError {
 }
 
 impl HttpResponseStream {
+    pub(crate) fn from_hyper(
+        resp: http::Response<hyper::body::Incoming>,
+        h1_handle: Option<H1ReturnHandle>,
+        timeouts: HttpTimeouts,
+        timings: RequestTimings,
+    ) -> Self {
+        let status = resp.status().as_u16();
+        let headers = resp
+            .headers()
+            .iter()
+            .map(|(k, v)| {
+                (
+                    k.as_str().to_owned(),
+                    String::from_utf8_lossy(v.as_bytes()).into_owned(),
+                )
+            })
+            .collect();
+        let body = resp.into_body();
+        let content_length = body.size_hint().exact();
+        Self {
+            status,
+            headers,
+            timings,
+            body,
+            h1_handle,
+            content_length,
+            body_read: 0,
+            eof: false,
+            chunk_idle_timeout: timeouts.chunk_idle.get(),
+            max_response_bytes: timeouts.max_response_bytes.get(),
+        }
+    }
+
+    pub(crate) fn body_is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    pub(crate) fn finish_h1_return(&mut self) {
+        self.eof = true;
+        if let Some(handle) = self.h1_handle.take() {
+            let server_closed = self.headers.iter().any(|(k, v)| {
+                k.eq_ignore_ascii_case("connection")
+                    && v.split(',')
+                        .any(|tok| tok.trim().eq_ignore_ascii_case("close"))
+            });
+            handle.complete(server_closed);
+        }
+    }
+
     /// Returns the first response header value whose name matches `name` case-insensitively.
     #[must_use]
     pub fn header_value(&self, name: &str) -> Option<&str> {
@@ -146,7 +236,7 @@ impl HttpResponseStream {
                 .map_err(|_| ReadBodyError::Timeout)?;
             match frame_res {
                 None => {
-                    self.eof = true;
+                    self.finish_h1_return();
                     return Ok(None);
                 }
                 Some(Ok(frame)) => {
@@ -157,7 +247,7 @@ impl HttpResponseStream {
                         self.body_read = self.body_read.saturating_add(data.len());
                         return Ok(Some(data));
                     }
-                    // Ignore HTTP/1.1 chunked trailer frames and wait for EOF.
+                    // Ignore HTTP/1.1 or HTTP/2 trailer frames and wait for EOF.
                 }
                 Some(Err(err)) => {
                     return Err(classify_hyper_body_error(err));
@@ -356,6 +446,19 @@ impl HttpProxyConfig {
     pub const fn port(&self) -> u16 {
         self.port
     }
+
+    pub(crate) fn basic_auth_secret(&self) -> Option<&SecretString> {
+        self.basic_auth_header.as_ref()
+    }
+
+    pub(crate) fn auth_fingerprint(&self) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        self.basic_auth_header
+            .as_ref()
+            .map(SecretString::expose_secret)
+            .hash(&mut hasher);
+        hasher.finish()
+    }
 }
 
 /// Snapshot of standard proxy environment variables (`HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`).
@@ -503,18 +606,11 @@ fn host_matches_no_proxy(target_host: &str, target_port: u16, no_proxy: &str) ->
     false
 }
 
-pub(crate) enum HyperSendError {
-    HandshakeFailed(hyper::Error),
-    ResponseTimeout,
-    HeadersTooLarge,
-    Io(std::io::Error),
-    Malformed(String),
-}
-
-pub(crate) struct Http1RequestSpec<'a> {
+pub(crate) struct HttpRequestSpec<'a> {
     pub(crate) method: &'a str,
-    pub(crate) request_target: &'a str,
+    pub(crate) url: &'a HttpUrl,
     pub(crate) host_header: &'a str,
+    pub(crate) path: &'a str,
     pub(crate) headers: &'a [HeaderPair],
     pub(crate) body: &'a [u8],
     pub(crate) send_content_length_when_empty: bool,
@@ -530,16 +626,46 @@ fn has_header_ci(headers: &[HeaderPair], target: &str) -> bool {
         .any(|h| h.name().eq_ignore_ascii_case(target))
 }
 
-pub(crate) fn build_http1_request(
-    spec: Http1RequestSpec<'_>,
+fn is_h2_disallowed_header(name: &str) -> bool {
+    name.eq_ignore_ascii_case("host")
+        || name.eq_ignore_ascii_case("connection")
+        || name.eq_ignore_ascii_case("proxy-connection")
+        || name.eq_ignore_ascii_case("keep-alive")
+        || name.eq_ignore_ascii_case("transfer-encoding")
+        || name.eq_ignore_ascii_case("upgrade")
+}
+
+pub(crate) fn server_requested_close(headers: &http::HeaderMap) -> bool {
+    headers
+        .get_all(http::header::CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|v| {
+            v.split(',')
+                .any(|tok| tok.trim().eq_ignore_ascii_case("close"))
+        })
+}
+
+pub(crate) fn build_http_request(
+    spec: &HttpRequestSpec<'_>,
+    is_http2: bool,
+    keep_alive: bool,
 ) -> Result<Request<Full<Bytes>>, String> {
     if spec.method.is_empty() || !spec.method.bytes().all(|b| b.is_ascii_alphabetic()) {
         return Err("invalid HTTP method".to_owned());
     }
     let method =
         Method::from_bytes(spec.method.as_bytes()).map_err(|_| "invalid HTTP method".to_owned())?;
-    let uri: Uri = spec
-        .request_target
+    let target_buf: String;
+    let target_str = if is_http2 {
+        spec.url.as_str()
+    } else if spec.proxy_connection_close {
+        target_buf = format!("http://{}{}", spec.host_header, spec.path);
+        &target_buf
+    } else {
+        spec.path
+    };
+    let uri: Uri = target_str
         .parse()
         .map_err(|e| format!("invalid request target: {e}"))?;
 
@@ -548,26 +674,28 @@ pub(crate) fn build_http1_request(
         .headers_mut()
         .ok_or_else(|| "failed to build HTTP request headers".to_owned())?;
 
-    if !has_header_ci(spec.headers, "host") {
-        let val = HeaderValue::from_str(spec.host_header)
-            .map_err(|e| format!("invalid Host header: {e}"))?;
-        headers.insert(http::header::HOST, val);
-    }
-    if !has_header_ci(spec.headers, "connection") {
-        headers.insert(http::header::CONNECTION, HeaderValue::from_static("close"));
-    }
-    if spec.proxy_connection_close && !has_header_ci(spec.headers, "proxy-connection") {
-        headers.insert(
-            HeaderName::from_static("proxy-connection"),
-            HeaderValue::from_static("close"),
-        );
-    }
-    if let Some(auth) = spec.proxy_basic_auth
-        && !has_header_ci(spec.headers, "proxy-authorization")
-    {
-        let val = HeaderValue::from_str(auth.expose_secret())
-            .map_err(|e| format!("invalid Proxy-Authorization header: {e}"))?;
-        headers.insert(http::header::PROXY_AUTHORIZATION, val);
+    if !is_http2 {
+        if !has_header_ci(spec.headers, "host") {
+            let val = HeaderValue::from_str(spec.host_header)
+                .map_err(|e| format!("invalid Host header: {e}"))?;
+            headers.insert(http::header::HOST, val);
+        }
+        if !keep_alive && !has_header_ci(spec.headers, "connection") {
+            headers.insert(http::header::CONNECTION, HeaderValue::from_static("close"));
+        }
+        if spec.proxy_connection_close && !has_header_ci(spec.headers, "proxy-connection") {
+            headers.insert(
+                HeaderName::from_static("proxy-connection"),
+                HeaderValue::from_static("close"),
+            );
+        }
+        if let Some(auth) = spec.proxy_basic_auth
+            && !has_header_ci(spec.headers, "proxy-authorization")
+        {
+            let val = HeaderValue::from_str(auth.expose_secret())
+                .map_err(|e| format!("invalid Proxy-Authorization header: {e}"))?;
+            headers.insert(http::header::PROXY_AUTHORIZATION, val);
+        }
     }
     if let Some(ua) = spec.default_user_agent
         && !has_header_ci(spec.headers, "user-agent")
@@ -589,6 +717,9 @@ pub(crate) fn build_http1_request(
     }
 
     for hdr in spec.headers {
+        if is_http2 && is_h2_disallowed_header(hdr.name()) {
+            continue;
+        }
         let name = HeaderName::from_bytes(hdr.name().as_bytes())
             .map_err(|e| format!("invalid header name {}: {e}", hdr.name()))?;
         let val = HeaderValue::from_str(hdr.value())
@@ -600,89 +731,119 @@ pub(crate) fn build_http1_request(
         .map_err(|e| format!("failed to build HTTP request: {e}"))
 }
 
-fn classify_hyper_send_error(err: hyper::Error) -> HyperSendError {
-    if err.is_parse() {
-        let msg = err.to_string();
-        if msg.contains("too large") {
-            return HyperSendError::HeadersTooLarge;
-        }
-        return HyperSendError::Malformed(msg);
+pub(crate) async fn connect_proxy_tunnel(
+    tcp: &mut TcpStream,
+    target_host_header: &str,
+    proxy: &HttpProxyConfig,
+    connect_timeout: Duration,
+) -> Result<(), TransportError> {
+    let mut connect_req =
+        format!("CONNECT {target_host_header} HTTP/1.1\r\nHost: {target_host_header}\r\n");
+    if let Some(auth) = proxy.basic_auth_header.as_ref() {
+        connect_req.push_str("Proxy-Authorization: ");
+        connect_req.push_str(auth.expose_secret());
+        connect_req.push_str("\r\n");
     }
-    if err.is_parse_status() || err.is_incomplete_message() || err.is_closed() || err.is_canceled()
-    {
-        return HyperSendError::Malformed(err.to_string());
-    }
-    HyperSendError::Io(std::io::Error::other(err))
-}
+    connect_req.push_str("\r\n");
 
-pub(crate) async fn send_http1_over_io<I>(
-    io: I,
-    req: Request<Full<Bytes>>,
-    timeouts: HttpTimeouts,
-) -> Result<HttpResponseStream, HyperSendError>
-where
-    I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
-    let (mut sender, conn) = hyper::client::conn::http1::Builder::new()
-        .max_headers(64)
-        .max_header_size(64 * 1024)
-        .max_buf_size(64 * 1024)
-        .handshake(TokioIo::new(io))
-        .await
-        .map_err(HyperSendError::HandshakeFailed)?;
-
-    let conn_task = tokio::spawn(async move {
-        let _ = conn.await;
-    });
-
-    let resp = match tokio::time::timeout(timeouts.response_headers.get(), sender.send_request(req))
-        .await
-    {
-        Ok(Ok(resp)) => resp,
-        Ok(Err(err)) => {
-            conn_task.abort();
-            return Err(classify_hyper_send_error(err));
+    tokio::time::timeout(connect_timeout, async {
+        tcp.write_all(connect_req.as_bytes())
+            .await
+            .map_err(|e| format!("proxy CONNECT write failed: {e}"))?;
+        tcp.flush()
+            .await
+            .map_err(|e| format!("proxy CONNECT flush failed: {e}"))?;
+        let mut resp_buf = Vec::with_capacity(256);
+        let mut byte = [0u8; 1];
+        loop {
+            let n = tcp
+                .read(&mut byte)
+                .await
+                .map_err(|e| format!("proxy CONNECT read failed: {e}"))?;
+            if n == 0 {
+                return Err("proxy closed connection during CONNECT handshake".to_owned());
+            }
+            resp_buf.push(byte[0]);
+            if resp_buf.ends_with(b"\r\n\r\n") {
+                break;
+            }
+            if resp_buf.len() > 16_384 {
+                return Err("proxy CONNECT response headers exceed 16 KiB".to_owned());
+            }
         }
-        Err(_) => {
-            conn_task.abort();
-            return Err(HyperSendError::ResponseTimeout);
+        let mut hdr_slots = [httparse::EMPTY_HEADER; 32];
+        let mut resp = httparse::Response::new(&mut hdr_slots);
+        match resp
+            .parse(&resp_buf)
+            .map_err(|e| format!("malformed proxy CONNECT response: {e}"))?
+        {
+            httparse::Status::Complete(_) => {}
+            httparse::Status::Partial => return Err("truncated proxy CONNECT response".to_owned()),
         }
-    };
-
-    let status = resp.status().as_u16();
-    let headers = resp
-        .headers()
-        .iter()
-        .map(|(k, v)| {
-            (
-                k.as_str().to_owned(),
-                String::from_utf8_lossy(v.as_bytes()).into_owned(),
-            )
-        })
-        .collect();
-    let body = resp.into_body();
-    let content_length = body.size_hint().exact();
-
-    Ok(HttpResponseStream {
-        status,
-        headers,
-        body,
-        conn_task,
-        content_length,
-        body_read: 0,
-        eof: false,
-        chunk_idle_timeout: timeouts.chunk_idle.get(),
-        max_response_bytes: timeouts.max_response_bytes.get(),
+        let code = resp
+            .code
+            .ok_or_else(|| "missing status code in proxy CONNECT response".to_owned())?;
+        if !(200..300).contains(&code) {
+            return Err(format!("HTTP proxy CONNECT refused with HTTP {code}"));
+        }
+        Ok::<(), String>(())
     })
+    .await
+    .map_err(|_| TransportError::ProxyConnectTimeout)?
+    .map_err(TransportError::ProxyConnectFailed)
 }
 
-/// Opens an HTTP/1.1 (+ optional `rustls` TLS) request stream directly without using any proxy
-/// environment variables, classifying transport errors into [`HttpStreamError::PreSend`]
-/// versus [`HttpStreamError::PostSend`].
+fn map_transport_err_to_stream_err(err: TransportError) -> HttpStreamError {
+    match err {
+        TransportError::InvalidRequest(msg) | TransportError::TlsConfig(msg) => {
+            HttpStreamError::PreSend(msg)
+        }
+        TransportError::DnsFailed(e) => {
+            HttpStreamError::PreSend(format!("DNS resolution failed: {e}"))
+        }
+        TransportError::DnsNoAddresses => {
+            HttpStreamError::PreSend("DNS resolution returned no addresses".to_owned())
+        }
+        TransportError::ConnectTimeout => {
+            HttpStreamError::PreSend("upstream connect timed out".to_owned())
+        }
+        TransportError::ConnectFailed(e) => {
+            HttpStreamError::PreSend(format!("upstream connect failed: {e}"))
+        }
+        TransportError::ProxyConnectTimeout => {
+            HttpStreamError::PreSend("proxy CONNECT handshake timed out".to_owned())
+        }
+        TransportError::ProxyConnectFailed(msg) => HttpStreamError::PreSend(msg),
+        TransportError::InvalidTlsServerName => {
+            HttpStreamError::PreSend("invalid TLS server name".to_owned())
+        }
+        TransportError::TlsHandshakeTimeout => {
+            HttpStreamError::PreSend("TLS handshake timed out".to_owned())
+        }
+        TransportError::TlsHandshakeFailed(e) => {
+            HttpStreamError::PreSend(format!("TLS handshake failed: {e}"))
+        }
+        TransportError::HttpHandshakeFailed(e) => {
+            HttpStreamError::PreSend(format!("HTTP client handshake failed: {e}"))
+        }
+        TransportError::ResponseTimeout => {
+            HttpStreamError::PostSend("upstream response headers timed out".to_owned())
+        }
+        TransportError::HeadersTooLarge => {
+            HttpStreamError::PostSend("upstream response headers exceed 64 KiB".to_owned())
+        }
+        TransportError::Malformed(msg) => HttpStreamError::PostSend(msg),
+        TransportError::Io(e) => HttpStreamError::PostSend(format!("read response failed: {e}")),
+    }
+}
+
+/// Opens an HTTP/2 or HTTP/1.1 (+ optional `rustls` TLS) request stream directly without using
+/// any proxy environment variables, classifying transport errors into
+/// [`HttpStreamError::PreSend`] versus [`HttpStreamError::PostSend`].
 ///
-/// This helper uses the process-cached `rustls` client configuration, writes `Connection: close`
-/// and `Accept-Encoding: identity` (unless overridden), parses response headers via `hyper`,
-/// and rejects duplicate conflicting `Content-Length` headers.
+/// Reuses pooled HTTP/2 (`ALPN: h2`) and HTTP/1.1 keep-alive connections via
+/// [`TransportMode::PooledHttp2`], uses `aws-lc-rs` with post-quantum `X25519MLKEM768` key
+/// exchange preference, and records per-phase [`RequestTimings`] on [`HttpResponseStream`].
 ///
 /// # Errors
 ///
@@ -699,14 +860,15 @@ pub async fn open_http_stream_classified(
     open_http_stream_classified_with_proxy(url, method, headers, body, timeouts, None).await
 }
 
-/// Opens an HTTP/1.1 (+ optional `rustls` TLS) request stream through an optional outbound
-/// [`HttpProxyConfig`] and classifies transport errors into [`HttpStreamError::PreSend`]
-/// versus [`HttpStreamError::PostSend`].
+/// Opens an HTTP/2 or HTTP/1.1 (+ optional `rustls` TLS) request stream through an optional
+/// outbound [`HttpProxyConfig`] using [`TransportMode::PooledHttp2`], classifying transport
+/// errors into [`HttpStreamError::PreSend`] versus [`HttpStreamError::PostSend`].
 ///
 /// When `proxy` is `Some` and `url` uses `https://`, this function establishes an HTTP
 /// `CONNECT` tunnel before running the `rustls` TLS handshake using `url.host()` for SNI.
 /// When `proxy` is `Some` and `url` uses `http://`, it sends an absolute-URI forward-proxy
-/// request. Proxy connect and `CONNECT` handshake failures return [`HttpStreamError::PreSend`].
+/// request with `Proxy-Connection: close`. Proxy connect and `CONNECT` handshake failures return
+/// [`HttpStreamError::PreSend`].
 ///
 /// # Errors
 ///
@@ -721,137 +883,61 @@ pub async fn open_http_stream_classified_with_proxy(
     timeouts: HttpTimeouts,
     proxy: Option<&HttpProxyConfig>,
 ) -> Result<HttpResponseStream, HttpStreamError> {
+    open_http_stream_with_mode(
+        url,
+        method,
+        headers,
+        body,
+        timeouts,
+        proxy,
+        TransportMode::PooledHttp2,
+    )
+    .await
+}
+
+/// Opens an HTTP request stream with an explicit [`TransportMode`] (`PooledHttp2`,
+/// `PooledHttp1`, or `ColdHttp1`) and classifies transport errors into
+/// [`HttpStreamError::PreSend`] versus [`HttpStreamError::PostSend`].
+///
+/// # Errors
+///
+/// Returns [`HttpStreamError::PreSend`] if request setup, connect, proxy `CONNECT`, or TLS
+/// handshake fails; returns [`HttpStreamError::PostSend`] if request write or response head
+/// parsing fails.
+pub async fn open_http_stream_with_mode(
+    url: &HttpUrl,
+    method: &str,
+    headers: &[HeaderPair],
+    body: &[u8],
+    timeouts: HttpTimeouts,
+    proxy: Option<&HttpProxyConfig>,
+    mode: TransportMode,
+) -> Result<HttpResponseStream, HttpStreamError> {
     let target_host = url.host();
     let target_port = url.port();
     let target_host_header = url.host_header();
     let target_path = url.path();
-    let use_tls = url.is_tls();
-    let use_forward_http_proxy = proxy.is_some() && !use_tls;
-    let request_target = if use_forward_http_proxy {
-        format!("http://{target_host_header}{target_path}")
-    } else {
-        target_path
-    };
-
-    let req = build_http1_request(Http1RequestSpec {
-        method,
-        request_target: &request_target,
+    let scheme_is_tls = url.is_tls();
+    execute_http_request(TransportRequest {
+        url,
+        host: &target_host,
+        port: target_port,
         host_header: &target_host_header,
+        path: &target_path,
+        scheme_is_tls,
+        method,
         headers,
         body,
         send_content_length_when_empty: true,
         default_user_agent: None,
         default_accept_encoding: Some("identity"),
-        proxy_basic_auth: if use_forward_http_proxy {
-            proxy.and_then(|p| p.basic_auth_header.as_ref())
-        } else {
-            None
-        },
-        proxy_connection_close: use_forward_http_proxy,
+        proxy,
+        pre_resolved_addr: None,
+        timeouts,
+        mode,
     })
-    .map_err(HttpStreamError::PreSend)?;
-
-    let connect_timeout = timeouts.connect.get();
-    let (connect_host, connect_port) = match proxy {
-        Some(p) => (p.host.as_str(), p.port),
-        None => (target_host.as_str(), target_port),
-    };
-    let mut tcp = tokio::time::timeout(
-        connect_timeout,
-        TcpStream::connect((connect_host, connect_port)),
-    )
     .await
-    .map_err(|_| HttpStreamError::PreSend("upstream connect timed out".to_owned()))?
-    .map_err(|e| HttpStreamError::PreSend(format!("upstream connect failed: {e}")))?;
-
-    // For HTTPS targets over an HTTP proxy, establish a CONNECT tunnel before TLS handshake.
-    if use_tls && let Some(p) = proxy {
-        let mut connect_req = format!(
-            "CONNECT {} HTTP/1.1\r\nHost: {}\r\n",
-            target_host_header, target_host_header
-        );
-        if let Some(auth) = p.basic_auth_header.as_ref() {
-            connect_req.push_str("Proxy-Authorization: ");
-            connect_req.push_str(auth.expose_secret());
-            connect_req.push_str("\r\n");
-        }
-        connect_req.push_str("\r\n");
-        tokio::time::timeout(connect_timeout, async {
-            tcp.write_all(connect_req.as_bytes())
-                .await
-                .map_err(|e| format!("proxy CONNECT write failed: {e}"))?;
-            tcp.flush()
-                .await
-                .map_err(|e| format!("proxy CONNECT flush failed: {e}"))?;
-            let mut resp_buf = Vec::with_capacity(256);
-            let mut byte = [0u8; 1];
-            loop {
-                let n = tcp
-                    .read(&mut byte)
-                    .await
-                    .map_err(|e| format!("proxy CONNECT read failed: {e}"))?;
-                if n == 0 {
-                    return Err("proxy closed connection during CONNECT handshake".to_owned());
-                }
-                resp_buf.push(byte[0]);
-                if resp_buf.ends_with(b"\r\n\r\n") {
-                    break;
-                }
-                if resp_buf.len() > 16_384 {
-                    return Err("proxy CONNECT response headers exceed 16 KiB".to_owned());
-                }
-            }
-            let mut hdr_slots = [httparse::EMPTY_HEADER; 32];
-            let mut resp = httparse::Response::new(&mut hdr_slots);
-            match resp
-                .parse(&resp_buf)
-                .map_err(|e| format!("malformed proxy CONNECT response: {e}"))?
-            {
-                httparse::Status::Complete(_) => {}
-                httparse::Status::Partial => {
-                    return Err("truncated proxy CONNECT response".to_owned());
-                }
-            }
-            let code = resp
-                .code
-                .ok_or_else(|| "missing status code in proxy CONNECT response".to_owned())?;
-            if !(200..300).contains(&code) {
-                return Err(format!("HTTP proxy CONNECT refused with HTTP {code}"));
-            }
-            Ok::<(), String>(())
-        })
-        .await
-        .map_err(|_| HttpStreamError::PreSend("proxy CONNECT handshake timed out".to_owned()))?
-        .map_err(HttpStreamError::PreSend)?;
-    }
-
-    let send_res = if use_tls {
-        let tls_cfg = build_tls_client_config().map_err(HttpStreamError::PreSend)?;
-        let connector = tokio_rustls::TlsConnector::from(tls_cfg);
-        let server_name = rustls_pki_types::ServerName::try_from(target_host.clone())
-            .map_err(|_| HttpStreamError::PreSend("invalid TLS server name".to_owned()))?;
-        let tls = tokio::time::timeout(connect_timeout, connector.connect(server_name, tcp))
-            .await
-            .map_err(|_| HttpStreamError::PreSend("TLS handshake timed out".to_owned()))?
-            .map_err(|e| HttpStreamError::PreSend(format!("TLS handshake failed: {e}")))?;
-        send_http1_over_io(tls, req, timeouts).await
-    } else {
-        send_http1_over_io(tcp, req, timeouts).await
-    };
-
-    send_res.map_err(|err| match err {
-        HyperSendError::HandshakeFailed(e) => {
-            HttpStreamError::PreSend(format!("HTTP/1.1 client handshake failed: {e}"))
-        }
-        HyperSendError::ResponseTimeout => {
-            HttpStreamError::PostSend("upstream response headers timed out".to_owned())
-        }
-        HyperSendError::HeadersTooLarge => {
-            HttpStreamError::PostSend("upstream response headers exceed 64 KiB".to_owned())
-        }
-        HyperSendError::Malformed(msg) => HttpStreamError::PostSend(msg),
-        HyperSendError::Io(e) => HttpStreamError::PostSend(format!("read response failed: {e}")),
-    })
+    .map_err(map_transport_err_to_stream_err)
 }
 
 /// Opens an HTTP/1.1 (+ optional `rustls` TLS) request stream directly with explicit [`HttpTimeouts`],
@@ -965,9 +1051,23 @@ mod tests {
     }
 
     #[test]
-    fn tls_client_config_builds_with_explicit_ring_provider() {
-        let cfg = build_tls_client_config().expect("TLS client config must build without panic");
-        assert!(Arc::strong_count(&cfg) >= 1);
+    fn tls_client_config_builds_with_aws_lc_and_post_quantum_kx() {
+        let provider = rustls::crypto::aws_lc_rs::default_provider();
+        assert_eq!(
+            provider.kx_groups[0].name(),
+            rustls::NamedGroup::X25519MLKEM768
+        );
+
+        let h2_cfg = build_tls_client_config(true).expect("TLS H2 client config must build");
+        assert!(Arc::strong_count(&h2_cfg) >= 1);
+        assert_eq!(
+            h2_cfg.alpn_protocols,
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+        );
+
+        let h1_cfg = build_tls_client_config(false).expect("TLS H1 client config must build");
+        assert!(Arc::strong_count(&h1_cfg) >= 1);
+        assert_eq!(h1_cfg.alpn_protocols, vec![b"http/1.1".to_vec()]);
     }
 
     #[test]
@@ -1271,5 +1371,150 @@ mod tests {
             .expect("dropping HttpResponseStream must close server socket promptly")
             .unwrap();
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn pooled_http1_reuses_connection_and_cold_mode_opens_fresh() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept_count = Arc::new(AtomicUsize::new(0));
+        let srv_accepts = Arc::clone(&accept_count);
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                srv_accepts.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 1024];
+                    loop {
+                        while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            let Ok(n) = sock.read(&mut tmp).await else {
+                                return;
+                            };
+                            if n == 0 {
+                                return;
+                            }
+                            buf.extend_from_slice(&tmp[..n]);
+                        }
+                        let end = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+                        buf.drain(..end);
+                        let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+                        if sock.write_all(resp.as_bytes()).await.is_err() {
+                            return;
+                        }
+                        let _ = sock.flush().await;
+                    }
+                });
+            }
+        });
+
+        let url = HttpUrl::try_new(format!("http://{addr}/ping")).unwrap();
+        let s1 = open_http_stream_with_mode(
+            &url,
+            "GET",
+            &[],
+            &[],
+            HttpTimeouts::default(),
+            None,
+            TransportMode::PooledHttp1,
+        )
+        .await
+        .unwrap();
+        assert!(!s1.timings.reused_connection);
+        assert_eq!(s1.read_all().await.unwrap(), b"ok");
+
+        let s2 = open_http_stream_with_mode(
+            &url,
+            "GET",
+            &[],
+            &[],
+            HttpTimeouts::default(),
+            None,
+            TransportMode::PooledHttp1,
+        )
+        .await
+        .unwrap();
+        assert!(s2.timings.reused_connection);
+        assert_eq!(s2.read_all().await.unwrap(), b"ok");
+        assert_eq!(accept_count.load(Ordering::SeqCst), 1);
+
+        let s3 = open_http_stream_with_mode(
+            &url,
+            "GET",
+            &[],
+            &[],
+            HttpTimeouts::default(),
+            None,
+            TransportMode::ColdHttp1,
+        )
+        .await
+        .unwrap();
+        assert!(!s3.timings.reused_connection);
+        assert_eq!(s3.read_all().await.unwrap(), b"ok");
+        assert_eq!(accept_count.load(Ordering::SeqCst), 2);
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn pooled_http1_recovers_when_server_closes_idle_socket() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept_count = Arc::new(AtomicUsize::new(0));
+        let srv_accepts = Arc::clone(&accept_count);
+        let srv = tokio::spawn(async move {
+            for idx in 0..2usize {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                srv_accepts.fetch_add(1, Ordering::SeqCst);
+                let mut tmp = [0u8; 1024];
+                let _ = sock.read(&mut tmp).await.unwrap();
+                // Omit `Connection: close` so client pools the socket, then drop it immediately.
+                let body = format!("ok-{idx}");
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+                sock.flush().await.unwrap();
+                drop(sock);
+            }
+        });
+
+        let url = HttpUrl::try_new(format!("http://{addr}/flaky-idle")).unwrap();
+        let s1 = open_http_stream_with_mode(
+            &url,
+            "GET",
+            &[],
+            &[],
+            HttpTimeouts::default(),
+            None,
+            TransportMode::PooledHttp1,
+        )
+        .await
+        .unwrap();
+        assert_eq!(s1.read_all().await.unwrap(), b"ok-0");
+
+        // Let the idle connection settle into the pool and notice FIN / reset on reuse.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let s2 = open_http_stream_with_mode(
+            &url,
+            "GET",
+            &[],
+            &[],
+            HttpTimeouts::default(),
+            None,
+            TransportMode::PooledHttp1,
+        )
+        .await
+        .unwrap();
+        assert_eq!(s2.read_all().await.unwrap(), b"ok-1");
+        assert_eq!(accept_count.load(Ordering::SeqCst), 2);
+        let _ = srv.await;
     }
 }

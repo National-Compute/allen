@@ -1,22 +1,24 @@
-//! SSRF-guarded HTTP/1.1 + TLS client for outbound web fetches and model catalog discovery.
+//! SSRF-guarded HTTP/1.1 + HTTP/2 + TLS client for outbound web fetches and model catalog
+//! discovery.
 //!
 //! [`safe_http_request`] resolves DNS before connecting, rejects private, loopback,
 //! link-local, CGNAT, multicast, and cloud metadata IP addresses under
 //! [`EgressPolicy::PublicOnly`], pins the validated [`std::net::SocketAddr`] to prevent
-//! DNS rebinding, validates every redirect hop manually, strips sensitive headers on
-//! cross-origin redirects, and enforces explicit timeouts and response size limits.
+//! DNS rebinding (including in connection pool keys), validates every redirect hop manually,
+//! strips sensitive headers on cross-origin redirects, and enforces explicit timeouts and
+//! response size limits.
 
-use crate::client::{
-    Http1RequestSpec, HyperSendError, ReadBodyError, build_http1_request, build_tls_client_config,
-    send_http1_over_io,
+use crate::client::ReadBodyError;
+use crate::pool::{
+    RequestTimings, TransportError, TransportMode, TransportRequest, execute_http_request,
 };
 use allen_types::http::{HeaderPair, HttpTimeouts, HttpUrl, InvalidUrlError};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::num::NonZeroUsize;
 use std::str::FromStr;
+use std::time::Instant;
 use strum::VariantArray as _;
 use thiserror::Error;
-use tokio::net::TcpStream;
 
 const MAX_REDIRECTS: usize = 5;
 
@@ -191,8 +193,8 @@ pub enum SafeHttpError {
 
 /// Configuration for [`safe_http_request`], including timeouts, redirect bounds, and SSRF egress policy.
 ///
-/// [`Default::default`] sets a 512 KiB response size cap, at most 5 redirects, and
-/// [`EgressPolicy::PublicOnly`].
+/// [`Default::default`] sets a 512 KiB response size cap, at most 5 redirects,
+/// [`EgressPolicy::PublicOnly`], and [`TransportMode::PooledHttp2`].
 #[derive(Clone, Copy, Debug)]
 pub struct SafeHttpConfig {
     /// Network timeouts and maximum decoded response body size.
@@ -201,6 +203,8 @@ pub struct SafeHttpConfig {
     pub max_redirects: usize,
     /// Controls whether non-public and loopback IP targets are refused or allowed.
     pub egress: EgressPolicy,
+    /// Connection pooling and HTTP/2 negotiation policy.
+    pub transport: TransportMode,
 }
 
 impl Default for SafeHttpConfig {
@@ -212,6 +216,7 @@ impl Default for SafeHttpConfig {
             },
             max_redirects: MAX_REDIRECTS,
             egress: EgressPolicy::PublicOnly,
+            transport: TransportMode::PooledHttp2,
         }
     }
 }
@@ -227,6 +232,8 @@ pub struct SafeHttpResponse {
     pub headers: Vec<(String, String)>,
     /// Decoded response body bytes (always empty for [`HttpMethod::Head`]).
     pub body: Vec<u8>,
+    /// Per-phase transport timings and negotiated HTTP/TLS metadata for the final hop.
+    pub timings: RequestTimings,
 }
 
 impl SafeHttpResponse {
@@ -452,67 +459,86 @@ async fn resolve_and_check_addr(
     Ok(addrs[0])
 }
 
+fn map_transport_err_to_safe_http(host: &str, err: TransportError) -> SafeHttpError {
+    match err {
+        TransportError::InvalidRequest(msg) => {
+            SafeHttpError::WriteFailed(std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))
+        }
+        TransportError::DnsFailed(source) => SafeHttpError::DnsFailed {
+            host: host.to_owned(),
+            source,
+        },
+        TransportError::DnsNoAddresses => SafeHttpError::DnsNoAddresses {
+            host: host.to_owned(),
+        },
+        TransportError::ConnectTimeout | TransportError::ProxyConnectTimeout => {
+            SafeHttpError::ConnectTimeout
+        }
+        TransportError::ConnectFailed(e) => SafeHttpError::ConnectFailed(e),
+        TransportError::ProxyConnectFailed(msg) => {
+            SafeHttpError::WriteFailed(std::io::Error::other(msg))
+        }
+        TransportError::TlsConfig(msg) => SafeHttpError::TlsConfig(msg),
+        TransportError::InvalidTlsServerName => SafeHttpError::InvalidTlsServerName {
+            host: host.to_owned(),
+        },
+        TransportError::TlsHandshakeTimeout => SafeHttpError::TlsHandshakeTimeout,
+        TransportError::TlsHandshakeFailed(e) => SafeHttpError::TlsHandshakeFailed(e),
+        TransportError::HttpHandshakeFailed(e) => {
+            SafeHttpError::WriteFailed(std::io::Error::other(e))
+        }
+        TransportError::ResponseTimeout => SafeHttpError::ReadTimeout,
+        TransportError::HeadersTooLarge => SafeHttpError::HeadersTooLarge,
+        TransportError::Malformed(msg) => SafeHttpError::MalformedResponse(msg),
+        TransportError::Io(e) => SafeHttpError::ReadFailed(e),
+    }
+}
+
 async fn single_pinned_request(
     url: &HttpUrl,
     method: HttpMethod,
     headers: &[HeaderPair],
     body: &[u8],
     config: SafeHttpConfig,
-) -> Result<(u16, Vec<(String, String)>, Vec<u8>), SafeHttpError> {
+) -> Result<(u16, Vec<(String, String)>, Vec<u8>, RequestTimings), SafeHttpError> {
     let host = url.host();
     let port = url.port();
     let path = url.path();
     let host_header = url.host_header();
     let use_tls = url.is_tls();
-    let req = build_http1_request(Http1RequestSpec {
-        method: method.as_str(),
-        request_target: &path,
+    let dns_start = Instant::now();
+    let addr = resolve_and_check_addr(&host, port, config.egress).await?;
+    let dns_elapsed = dns_start.elapsed();
+
+    let stream = execute_http_request(TransportRequest {
+        url,
+        host: &host,
+        port,
         host_header: &host_header,
+        path: &path,
+        scheme_is_tls: use_tls,
+        method: method.as_str(),
         headers,
         body,
         send_content_length_when_empty: method.sends_content_length_when_empty(),
         default_user_agent: Some("allen-agent/0.1"),
         default_accept_encoding: None,
-        proxy_basic_auth: None,
-        proxy_connection_close: false,
+        proxy: None,
+        pre_resolved_addr: Some((addr, dns_elapsed)),
+        timeouts: config.timeouts,
+        mode: config.transport,
     })
-    .map_err(|msg| {
-        SafeHttpError::WriteFailed(std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))
-    })?;
-
-    let addr = resolve_and_check_addr(&host, port, config.egress).await?;
-    let connect_timeout = config.timeouts.connect.get();
-    let tcp = tokio::time::timeout(connect_timeout, TcpStream::connect(addr))
-        .await
-        .map_err(|_| SafeHttpError::ConnectTimeout)?
-        .map_err(SafeHttpError::ConnectFailed)?;
-
-    let send_res = if use_tls {
-        let tls_cfg = build_tls_client_config().map_err(SafeHttpError::TlsConfig)?;
-        let connector = tokio_rustls::TlsConnector::from(tls_cfg);
-        let server_name = rustls_pki_types::ServerName::try_from(host.clone())
-            .map_err(|_| SafeHttpError::InvalidTlsServerName { host: host.clone() })?;
-        let tls = tokio::time::timeout(connect_timeout, connector.connect(server_name, tcp))
-            .await
-            .map_err(|_| SafeHttpError::TlsHandshakeTimeout)?
-            .map_err(SafeHttpError::TlsHandshakeFailed)?;
-        send_http1_over_io(tls, req, config.timeouts).await
-    } else {
-        send_http1_over_io(tcp, req, config.timeouts).await
-    };
-
-    let stream = send_res.map_err(|err| match err {
-        HyperSendError::HandshakeFailed(e) => SafeHttpError::WriteFailed(std::io::Error::other(e)),
-        HyperSendError::ResponseTimeout => SafeHttpError::ReadTimeout,
-        HyperSendError::HeadersTooLarge => SafeHttpError::HeadersTooLarge,
-        HyperSendError::Malformed(msg) => SafeHttpError::MalformedResponse(msg),
-        HyperSendError::Io(e) => SafeHttpError::ReadFailed(e),
-    })?;
+    .await
+    .map_err(|err| map_transport_err_to_safe_http(&host, err))?;
 
     let status = stream.status;
     let resp_headers = stream.headers.clone();
+    let mut timings = stream.timings.clone();
+    if timings.dns.is_zero() {
+        timings.dns = dns_elapsed;
+    }
     if method == HttpMethod::Head {
-        return Ok((status, resp_headers, Vec::new()));
+        return Ok((status, resp_headers, Vec::new(), timings));
     }
 
     let decoded = stream.read_all_typed().await.map_err(|err| match err {
@@ -521,7 +547,7 @@ async fn single_pinned_request(
         ReadBodyError::Malformed(msg) => SafeHttpError::MalformedResponse(msg),
         ReadBodyError::Io(e) => SafeHttpError::ReadFailed(e),
     })?;
-    Ok((status, resp_headers, decoded))
+    Ok((status, resp_headers, decoded, timings))
 }
 
 /// Executes an SSRF-guarded HTTP/1.1 + TLS request with manual redirect validation.
@@ -566,7 +592,7 @@ pub async fn safe_http_request(
     let mut current_headers = headers.to_vec();
 
     for hop in 0..=config.max_redirects {
-        let (status, resp_headers, resp_body) = single_pinned_request(
+        let (status, resp_headers, resp_body, timings) = single_pinned_request(
             &current_url,
             current_method,
             &current_headers,
@@ -590,6 +616,7 @@ pub async fn safe_http_request(
                     status,
                     headers: resp_headers,
                     body: resp_body,
+                    timings,
                 });
             };
             let next_url = resolve_redirect(&current_url, location.trim())?;
@@ -620,6 +647,7 @@ pub async fn safe_http_request(
             status,
             headers: resp_headers,
             body: resp_body,
+            timings,
         });
     }
 

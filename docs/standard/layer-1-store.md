@@ -4,7 +4,7 @@ Layer 1 defines one storage-agnostic persistence typeclass (`AgentStore`) implem
 
 - **Trait & Reference:** [crates/allen-store/](../../crates/allen-store/) (depends only on `allen-types`; zero SQL drivers)
 - **SQLite Backend:** [crates/allen-store-sqlite/](../../crates/allen-store-sqlite/) (`sqlx` SQLite; optional `durable` feature for `sessions_index.sqlite`)
-- **HTTP/TLS & SSRF Egress:** [crates/allen-http/](../../crates/allen-http/) (shared HTTP/1.1 + `rustls`, `CONNECT` proxy, and SSRF-hardened egress)
+- **HTTP/TLS & SSRF Egress:** [crates/allen-http/](../../crates/allen-http/) (pooled HTTP/1.1 + HTTP/2 + `rustls`/`aws-lc-rs`, `CONNECT` proxy, and SSRF-hardened egress)
 - **Wire Contracts & Envelopes:** [crates/allen-protocol/](../../crates/allen-protocol/) (pure `wasm32`-ready schemas, generic `ProtocolSchema<ExtReq, ExtRes>`, `Request<Ext>`/`Response<Ext>`, `FactKind`, admission preflight)
 
 ---
@@ -77,5 +77,5 @@ Every backend MUST pass the identical shared conformance and concurrency suites 
 
 ## 5. Network Transport (`allen-http`) & Wire Protocol (`allen-protocol`)
 
-- **`allen-http`:** Owns the shared HTTP/1.1 + `rustls` transport plumbing (`client::open_http_stream_classified`, `open_http_stream_classified_with_proxy`, `send_http_request`, `HttpProxyConfig`, redacted `ProxyEnv`, `install_default_tls_provider`) and SSRF-hardened outbound HTTP client (`egress::safe_http_request`, `is_public_ip`, `EgressPolicy`).
+- **`allen-http`:** Owns the shared connection-pooled HTTP/1.1 + HTTP/2 + `rustls` (`aws-lc-rs` with post-quantum `X25519MLKEM768`) transport plumbing (`client::open_http_stream_classified`, `open_http_stream_classified_with_proxy`, `open_http_stream_with_mode`, `send_http_request`, `RequestTimings`, `TransportMode`, `HttpVersion`, `clear_http_connection_pool`, `HttpProxyConfig`, redacted `ProxyEnv`, `install_default_tls_provider`) and SSRF-hardened outbound HTTP client (`egress::safe_http_request`, `is_public_ip`, `EgressPolicy`).
 - **`allen-protocol`:** Pure, `wasm32`-ready crate defining closed session wire contracts (`contracts::Fact`, `FactKind`, `Delta`, `Snapshot`, `CommandEnvelope`), generic extension envelopes (`protocol::Request<Ext = serde_json::Value>`, `protocol::Response<Ext = serde_json::Value>`, `protocol::ProtocolSchema<ExtReq, ExtRes>`, `protocol_schema()`, `protocol_schema_for::<ExtReq, ExtRes>()`), `admission::preflight`, `clients::{reconnect, validate_delta}`, `authority::{SessionAuthorityPort, project_core_entry, project_history_entry}`, `chat_upload`, and `workspace_browse`. Both `Request::Extension(Box<Ext>)` and `Response::Extension(Box<Ext>)` serialize with `"type": "extension"` while preserving clean identifier `$defs` keys (`Request`, `Response`, `ProtocolSchema`) for schema-driven code generation. Locked by [crates/allen-protocol/tests/fact_kinds.rs](../../crates/allen-protocol/tests/fact_kinds.rs).
