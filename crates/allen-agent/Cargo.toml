@@ -1,0 +1,55 @@
+[package]
+name = "allen-agent"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish = true
+readme = "README.md"
+description = "High-level fluent Rust agent SDK on allen-runtime and allen-harness with confined coding tools and approval pauses"
+keywords = ["ai", "agent", "sdk", "harness", "coding"]
+categories = ["asynchronous", "development-tools"]
+
+[dependencies]
+allen-credentials = { version = "1.3.0", path = "../allen-credentials" }
+allen-harness = { version = "1.3.0", path = "../allen-harness" }
+allen-http = { version = "1.3.0", path = "../allen-http" }
+allen-model = { version = "1.3.0", path = "../allen-model" }
+allen-policy = { version = "1.3.0", path = "../allen-policy" }
+allen-runtime = { version = "1.3.0", path = "../allen-runtime" }
+allen-store = { version = "1.3.0", path = "../allen-store" }
+allen-store-sqlite = { version = "1.3.0", path = "../allen-store-sqlite", optional = true }
+allen-types = { version = "1.3.0", path = "../allen-types" }
+futures-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time"] }
+tracing.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["net"] }
+
+[features]
+default = ["coding-tools"]
+coding-tools = []
+sqlite = ["dep:allen-store-sqlite"]
+profiling = ["allen-harness/profiling"]
+tracy = ["profiling", "allen-harness/tracy"]
+
+[[example]]
+name = "headless_agent"
+required-features = ["coding-tools"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[lints]
+workspace = true

@@ -1,0 +1,78 @@
+# `allen-agent`
+
+High-level, fluent Rust agent SDK built on [`allen-runtime`](https://crates.io/crates/allen-runtime) and [`allen-harness`](https://crates.io/crates/allen-harness) (Layer 4 of the [Allen Open Agent Infrastructure Standard](https://github.com/National-Compute/allen/blob/main/docs/standard/README.md)).
+
+- **Boundary:** `#![forbid(unsafe_code)]`, `#![warn(missing_docs)]`, zero SQLite dependencies in default builds (`InMemoryStore`), and no host-specific or proprietary coupling.
+- **Built on:** [`allen-types`](https://crates.io/crates/allen-types), [`allen-policy`](https://crates.io/crates/allen-policy), [`allen-http`](https://crates.io/crates/allen-http), [`allen-store`](https://crates.io/crates/allen-store), [`allen-model`](https://crates.io/crates/allen-model), [`allen-credentials`](https://crates.io/crates/allen-credentials), [`allen-runtime`](https://crates.io/crates/allen-runtime), and [`allen-harness`](https://crates.io/crates/allen-harness), plus optional [`allen-store-sqlite`](https://crates.io/crates/allen-store-sqlite) behind the `sqlite` feature.
+- **License:** `MIT OR Apache-2.0` ([Apache-2.0](https://github.com/National-Compute/allen/blob/main/LICENSE-APACHE), [MIT](https://github.com/National-Compute/allen/blob/main/LICENSE-MIT))
+
+## Capabilities
+
+- **Fluent builder and session handle (`agent`):** Configure workspace root, coding or custom tools, model spec (`provider/model`) or environment resolution (`ALLEN_MODEL` / provider API keys), spend caps (`MicroUsd`), residency policies (`ResidencyPolicy`), turn limits, skills (`with_skills`), `TodoTool`, `AskTool`, `GitReadTool`, MCP profile discovery (`with_mcp_from_profile`), and live event callbacks via `Agent::builder()`. Run single-shot prompts with `agent.run(prompt)` or hold multi-turn conversations with `agent.start()` / `session.send(prompt)`.
+- **Fail-closed approval pauses by default:** Installs `GuardApprovalHook` by default so destructive shell commands (`rm -rf`, force pushes, raw disk writes) and sensitive writes (`.env`, `.ssh/`, `auth.json`, `.git/hooks/`) pause cleanly with `StopReason::AwaitingApproval(PendingApproval)` until `session.approve(&id)` or `session.deny(&id, reason)` is called—or route directly through `.on_approval(...)`. Opt out explicitly with `.allow_unguarded_effects()` for isolated containers.
+- **Confined workspace filesystem (`fs`) and minimal coding tools (`tools`):** Exposes Pi-style `read`, `write`, `edit`, and `bash`. `WorkspaceFs` accepts relative and in-root absolute paths while normalizing to `SkillRelPath`, enforcing UTF-8 / size caps, rejecting NUL bytes and symlinks on every path component via `rustix::fs` (`openat`, `mkdirat`, `renameat`, `O_NOFOLLOW`), and performing atomic writes and exact unique `edit` replacements. `bash` delegates directly to `allen_harness::process::{BashTool, LocalProcessManager}`.
+- **Short, cache-stable Pi system prompt (`prompt`):** `build_pi_system_prompt` advertises only registered tools, avoids wall-clock timestamps in the prefix, and optionally loads bounded `AGENTS.md` (falling back to `CLAUDE.md`) from the workspace root.
+
+## Cargo Features
+
+- `default = ["coding-tools"]`: Includes `fs` and `tools` (`read`, `write`, `edit`, `bash`) on `allen_store::InMemoryStore` with zero SQLite dependencies.
+- `coding-tools`: Enables the `fs` and `tools` modules and `AgentBuilder::with_coding_tools` / `with_read_only_tools`.
+- `sqlite`: Enables `AgentBuilder::with_sqlite(path)` backed by `allen_store_sqlite::SqliteAgentStore`.
+- `profiling`: Forwards `allen-harness/profiling` for optional `tracing-subscriber` setup.
+- `tracy`: Enables `profiling` and forwards `allen-harness/tracy`.
+
+## Quickstart
+
+```toml
+[dependencies]
+allen-agent = "1.3"
+tokio = { version = "1.48", features = ["rt-multi-thread", "macros"] }
+```
+
+```rust,no_run
+use allen_agent::prelude::*;
+
+#[tokio::main]
+async fn main() -> Result<(), AgentError> {
+    let agent = Agent::builder()
+        .in_dir(".")
+        .with_coding_tools()
+        .with_model_from_env()
+        .with_max_spend(MicroUsd::from_usd(1.0)?)
+        .build()?;
+
+    let mut session = agent.start().await?;
+    let mut output = session.send("Inspect Cargo.toml and summarize dependencies.").await?;
+
+    while let StopReason::AwaitingApproval(pending) = output.stop_reason {
+        // Inspect pending.tool_name, pending.summary, and pending.targets before deciding.
+        output = session.deny(&pending.approval_id, "dry-run session").await?;
+    }
+
+    println!("{}", output.text);
+    session.close().await?;
+    Ok(())
+}
+```
+
+## Example & Verification
+
+Run the offline headless CLI demo (exercising `write`, `read`, `edit`, and `bash` with an in-memory `ScriptedProvider`, no API keys required):
+
+```sh
+cargo run --locked -p allen-agent --example headless_agent -- --show-prompt
+cargo run --locked -p allen-agent --example headless_agent -- --demo
+cargo run --locked -p allen-agent --example headless_agent -- --demo --json
+```
+
+Run the crate checks across all feature profiles:
+
+```sh
+cargo test --locked -p allen-agent --no-default-features
+cargo test --locked -p allen-agent
+cargo test --locked -p allen-agent --all-features
+cargo test --locked -p allen-agent --doc --all-features
+cargo clippy --locked -p allen-agent --all-targets --all-features -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --locked -p allen-agent --no-deps --all-features
+RUSTDOCFLAGS="-D warnings" cargo doc --locked -p allen-agent --no-deps --no-default-features
+```

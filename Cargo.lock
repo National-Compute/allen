@@ -12,6 +12,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "allen-agent"
+version = "1.3.0"
+dependencies = [
+ "allen-credentials",
+ "allen-harness",
+ "allen-http",
+ "allen-model",
+ "allen-policy",
+ "allen-runtime",
+ "allen-store",
+ "allen-store-sqlite",
+ "allen-types",
+ "futures-util",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "allen-credentials"
 version = "1.3.0"
 dependencies = [

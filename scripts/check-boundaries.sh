@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Verifies architectural layer boundaries, #![forbid(unsafe_code)], wasm32 pure compilation,
-# and strict cargo tree isolation rules across all 10 crates in the Allen workspace.
+# Verifies architectural layer boundaries, #![forbid(unsafe_code)], #![warn(missing_docs)],
+# wasm32 pure compilation, and strict cargo tree isolation rules across all 11 crates.
 
 for crate_lib in \
   crates/allen-types/src/lib.rs \
@@ -14,9 +14,14 @@ for crate_lib in \
   crates/allen-model/src/lib.rs \
   crates/allen-credentials/src/lib.rs \
   crates/allen-runtime/src/lib.rs \
-  crates/allen-harness/src/lib.rs; do
+  crates/allen-harness/src/lib.rs \
+  crates/allen-agent/src/lib.rs; do
   if ! grep -q '#!\[forbid(unsafe_code)\]' "$crate_lib"; then
     echo "FAIL: missing #![forbid(unsafe_code)] in $crate_lib" >&2
+    exit 1
+  fi
+  if ! grep -q '#!\[warn(missing_docs)\]' "$crate_lib"; then
+    echo "FAIL: missing #![warn(missing_docs)] in $crate_lib" >&2
     exit 1
   fi
 done
@@ -35,7 +40,7 @@ forbid_dep() {
   fi
 }
 
-echo "Checking crate and feature-profile compilation across all 10 Allen crates..."
+echo "Checking crate and feature-profile compilation across all 11 Allen crates..."
 cargo check --locked --workspace
 cargo check --locked -p allen-types --all-features
 cargo check --locked -p allen-policy --all-features
@@ -47,6 +52,9 @@ cargo check --locked -p allen-model --all-features
 cargo check --locked -p allen-credentials --all-features
 cargo check --locked -p allen-runtime --all-features
 cargo check --locked -p allen-harness --all-features
+cargo check --locked -p allen-agent --no-default-features
+cargo check --locked -p allen-agent
+cargo check --locked -p allen-agent --all-features
 
 if rustup target list --installed 2>/dev/null | grep -q '^wasm32-unknown-unknown$'; then
   echo "Checking wasm32-unknown-unknown compilation for Layer 0, protocol, and allen-model..."
@@ -71,5 +79,7 @@ forbid_dep allen-model "--all-features" "sqlx|allen-policy|allen-protocol|allen-
 forbid_dep allen-credentials "" "sqlx|allen-policy|allen-protocol|allen-store|allen-store-sqlite|allen-runtime|allen-harness"
 forbid_dep allen-runtime "--all-features" "sqlx|sqlx-sqlite|libsqlite3-sys|allen-protocol|allen-credentials|allen-harness"
 forbid_dep allen-harness "--all-features" "sqlx|sqlx-sqlite|libsqlite3-sys"
+forbid_dep allen-agent "" "allen-store-sqlite|sqlx|sqlx-sqlite|libsqlite3-sys|rusqlite|clap|tracing-subscriber|tracing-tracy"
+forbid_dep allen-agent "--no-default-features" "allen-store-sqlite|sqlx|sqlx-sqlite|libsqlite3-sys|rusqlite|clap|tracing-subscriber|tracing-tracy"
 
-echo "OK: all 10 Allen crates satisfy layer isolation and #![forbid(unsafe_code)]"
+echo "OK: all 11 Allen crates satisfy layer isolation, #![forbid(unsafe_code)], and #![warn(missing_docs)]"

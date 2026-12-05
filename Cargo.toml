@@ -10,6 +10,7 @@ members = [
     "crates/allen-credentials",
     "crates/allen-runtime",
     "crates/allen-harness",
+    "crates/allen-agent",
 ]
 exclude = ["tools/allen-bench"]
 resolver = "3"
