@@ -101,6 +101,11 @@ fn classify_inline_sse_error(provider: &str, err_obj: &serde_json::Value) -> Pro
         | "server_error"
         | "internal_error"
         | "service_unavailable"
+        | "service_unavailable_error"
+        | "temporarily_unavailable"
+        | "upstream_error"
+        | "bad_gateway"
+        | "gateway_timeout"
         | "unavailable"
         | "internal"
         | "deadline_exceeded" => ProviderErrorKind::TransientUpstream,
@@ -120,6 +125,8 @@ fn classify_inline_sse_error(provider: &str, err_obj: &serde_json::Value) -> Pro
         | "permission_denied" => ProviderErrorKind::FatalAuthOrCredit,
         "invalid_request_error"
         | "bad_request_error"
+        | "content_policy_violation"
+        | "policy_violation"
         | "invalid_argument"
         | "failed_precondition" => {
             if is_context_overflow {
@@ -147,8 +154,18 @@ fn classify_inline_sse_error(provider: &str, err_obj: &serde_json::Value) -> Pro
                     || lower_msg.contains("too many requests")
                 {
                     ProviderErrorKind::TransientRateLimit
+                } else if lower_msg.contains("cybersecurity risk")
+                    || lower_msg.contains("content policy")
+                    || lower_msg.contains("safety policy")
+                    || lower_msg.contains("invalid request")
+                {
+                    ProviderErrorKind::MalformedResponse
                 } else if lower_msg.contains("overloaded")
                     || lower_msg.contains("temporarily unavailable")
+                    || lower_msg.contains("service unavailable")
+                    || lower_msg.contains("upstream error")
+                    || lower_msg.contains("bad gateway")
+                    || lower_msg.contains("gateway timeout")
                     || lower_msg.contains("server error")
                     || err_type.is_empty()
                 {
@@ -1191,6 +1208,30 @@ mod tests {
             &serde_json::json!({"type": "budget_exhausted", "message": "budget spent"}),
         );
         assert_eq!(sse_budget.kind, ProviderErrorKind::BudgetExhausted);
+
+        let sse_svc_unavail = classify_inline_sse_error(
+            "OpenAI Responses",
+            &serde_json::json!({"code": "service_unavailable_error", "message": "The service is temporarily unavailable."}),
+        );
+        assert_eq!(sse_svc_unavail.kind, ProviderErrorKind::TransientUpstream);
+
+        let sse_policy = classify_inline_sse_error(
+            "OpenAI Responses",
+            &serde_json::json!({"type": "invalid_request_error", "message": "Blocked due to cybersecurity risk"}),
+        );
+        assert_eq!(sse_policy.kind, ProviderErrorKind::MalformedResponse);
+
+        for transient_status in [500u16, 502, 503, 504, 529] {
+            let err = classify_http_error(transient_status, &[], b"upstream overloaded");
+            assert_eq!(err.kind, ProviderErrorKind::TransientUpstream);
+            assert_eq!(err.http_status, Some(transient_status));
+        }
+        let e400_policy = classify_http_error(
+            400,
+            &[],
+            b"{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"blocked by policy\"}}",
+        );
+        assert_eq!(e400_policy.kind, ProviderErrorKind::MalformedResponse);
 
         // Cache warmer
         assert_eq!(

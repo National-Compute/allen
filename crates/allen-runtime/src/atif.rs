@@ -356,6 +356,7 @@ pub fn export_entries_to_atif_json(
     let mut saw_assistant_turn = false;
     let mut total_tool_calls: u64 = 0;
     let mut total_tool_errors: u64 = 0;
+    let mut provider_retries: Vec<serde_json::Value> = Vec::new();
     let mut terminal_provider_error: Option<(String, String)> = None;
 
     for idx in ordered_indices {
@@ -477,6 +478,19 @@ pub fn export_entries_to_atif_json(
             SessionEntryPayload::Custom {
                 custom_type,
                 payload,
+            } if custom_type == "allen:provider_retry:v1" => {
+                if provider_retries.len() < 64 {
+                    provider_retries.push(serde_json::json!({
+                        "attempt": payload.get("attempt").cloned().unwrap_or(serde_json::Value::Null),
+                        "kind": payload.get("kind").cloned().unwrap_or(serde_json::Value::Null),
+                        "http_status": payload.get("http_status").cloned().unwrap_or(serde_json::Value::Null),
+                        "delay_ms": payload.get("delay_ms").cloned().unwrap_or(serde_json::Value::Null),
+                    }));
+                }
+            }
+            SessionEntryPayload::Custom {
+                custom_type,
+                payload,
             } if custom_type == "allen:provider_error:v1" => {
                 let kind = payload
                     .get("kind")
@@ -544,6 +558,16 @@ pub fn export_entries_to_atif_json(
         "tool_error_count".to_owned(),
         serde_json::json!(total_tool_errors),
     );
+    extra_obj.insert(
+        "provider_retry_count".to_owned(),
+        serde_json::json!(provider_retries.len() as u64),
+    );
+    if !provider_retries.is_empty() {
+        extra_obj.insert(
+            "provider_retries".to_owned(),
+            serde_json::Value::Array(provider_retries),
+        );
+    }
     if let Some((kind, message)) = terminal_provider_error {
         extra_obj.insert("error_kind".to_owned(), serde_json::json!(kind));
         extra_obj.insert("error_message".to_owned(), serde_json::json!(message));
