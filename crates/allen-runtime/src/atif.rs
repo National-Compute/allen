@@ -331,10 +331,10 @@ pub fn export_entries_to_atif_json(
                     },
                 );
             }
-            SessionEntryPayload::AssistantTurn { model_id, .. } if !model_id.is_empty() => {
-                inferred_model = Some(model_id.as_str());
-            }
-            SessionEntryPayload::ModelChange { model_id, .. } if !model_id.is_empty() => {
+            SessionEntryPayload::AssistantTurn { model_id, .. }
+            | SessionEntryPayload::ModelChange { model_id, .. }
+                if !model_id.is_empty() =>
+            {
                 inferred_model = Some(model_id.as_str());
             }
             _ => {}
@@ -538,8 +538,7 @@ pub fn export_entries_to_atif_json(
             serde_json::json!(total_cached_tokens),
         );
         let cost_usd = MicroUsd::try_from_micros(total_cost_micros)
-            .map(MicroUsd::to_usd)
-            .unwrap_or(total_cost_micros as f64 / 1_000_000.0);
+            .map_or(total_cost_micros as f64 / 1_000_000.0, MicroUsd::to_usd);
         final_metrics.insert("total_cost_usd".to_owned(), serde_json::json!(cost_usd));
     }
     final_metrics.insert("total_steps".to_owned(), serde_json::json!(steps.len()));

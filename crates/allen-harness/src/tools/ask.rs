@@ -229,8 +229,7 @@ impl Tool for AskTool {
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .unwrap_or_else(|| format!("q{}", idx + 1));
+                .map_or_else(|| format!("q{}", idx + 1), str::to_owned);
             if !seen_ids.insert(id.clone()) {
                 return Err(ToolDescribeError::InvalidArgument {
                     name: "questions",

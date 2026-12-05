@@ -60,6 +60,7 @@
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 pub mod codex;
 pub mod profile_store;
@@ -77,6 +78,7 @@ use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use thiserror::Error;
 
 /// Default expiry-skew window (60 seconds) applied before [`LayeredCredentialProvider`]
 /// refreshes an [`OAuthTokenRecord`].
@@ -84,66 +86,38 @@ pub const DEFAULT_OAUTH_SKEW: Duration = Duration::from_secs(60);
 
 /// Failure returned when validating a [`ProviderKey`], validating a [`SecretString`],
 /// or expanding a configuration value with [`resolve_config_value`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum CredentialError {
     /// The input string was empty or contained only whitespace.
+    #[error("config value is empty")]
     EmptyValue,
     /// The input string contained shell command substitution syntax (`$(...)` or backticks).
+    #[error("shell command substitution is forbidden in config values")]
     ForbiddenShellSubstitution,
     /// A `$VAR` or `${VAR}` reference used characters outside `[A-Za-z0-9_]` or was empty.
+    #[error("invalid environment variable name {name:?}")]
     InvalidEnvVarName {
         /// The invalid environment variable name extracted from the reference.
         name: String,
     },
     /// The referenced environment variable is not set in the current process.
+    #[error("environment variable {name} is not set")]
     EnvVarNotSet {
         /// Name of the missing environment variable.
         name: String,
     },
     /// The referenced environment variable is set but contains only whitespace.
+    #[error("environment variable {name} is empty")]
     EnvVarEmpty {
         /// Name of the empty environment variable.
         name: String,
     },
     /// A [`ProviderKey`] was empty or contained ASCII whitespace or control characters.
+    #[error("provider key must be non-empty and contain no whitespace or control characters")]
     InvalidProviderKey,
     /// A resolved or supplied secret failed [`SecretString`] validation.
-    InvalidSecret(SecretError),
-}
-
-impl fmt::Display for CredentialError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::EmptyValue => f.write_str("config value is empty"),
-            Self::ForbiddenShellSubstitution => {
-                f.write_str("shell command substitution is forbidden in config values")
-            }
-            Self::InvalidEnvVarName { name } => {
-                write!(f, "invalid environment variable name {name:?}")
-            }
-            Self::EnvVarNotSet { name } => write!(f, "environment variable {name} is not set"),
-            Self::EnvVarEmpty { name } => write!(f, "environment variable {name} is empty"),
-            Self::InvalidProviderKey => f.write_str(
-                "provider key must be non-empty and contain no whitespace or control characters",
-            ),
-            Self::InvalidSecret(err) => fmt::Display::fmt(err, f),
-        }
-    }
-}
-
-impl std::error::Error for CredentialError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::InvalidSecret(err) => Some(err),
-            _ => None,
-        }
-    }
-}
-
-impl From<SecretError> for CredentialError {
-    fn from(err: SecretError) -> Self {
-        Self::InvalidSecret(err)
-    }
+    #[error(transparent)]
+    InvalidSecret(#[from] SecretError),
 }
 
 /// Validated, normalized (trimmed lowercase) model-provider identifier.
@@ -440,7 +414,7 @@ impl fmt::Debug for LayeredCredentialProvider {
             .field("org_file", &self.org_file)
             .field("fallback_file", &self.fallback_file)
             .field("codex_auth_file", &self.codex_auth_file)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -562,6 +536,11 @@ impl LayeredCredentialProvider {
         resolve_config_value(key).ok()
     }
 
+    #[tracing::instrument(
+        name = "allen_credentials.resolve_sync",
+        skip_all,
+        fields(provider = key_name.as_str())
+    )]
     fn resolve_sync(&self, key_name: &ProviderKey) -> Result<ResolvedAuth, ProviderError> {
         if let Some(secret) = self.runtime_overrides.get(key_name) {
             let resolved =
@@ -646,13 +625,17 @@ impl CredentialProvider for LayeredCredentialProvider {
         if let Some(record) = oauth_record {
             let codex_token_url = self.codex_token_url.clone();
             let codex_auth_file = self.codex_auth_file.clone();
-            return Box::pin(async move {
-                let active = if record.is_expired(now_epoch_ms(), skew) {
-                    let refreshed = if let Some(ref r) = refresher {
-                        r.refresh(key_name.as_str(), &record).await?
-                    } else if is_codex {
-                        let url =
-                            match codex_token_url {
+            let span = tracing::info_span!(
+                "allen_credentials.resolve_oauth",
+                provider = key_name.as_str()
+            );
+            return Box::pin(tracing::Instrument::instrument(
+                async move {
+                    let active = if record.is_expired(now_epoch_ms(), skew) {
+                        let refreshed = if let Some(ref r) = refresher {
+                            r.refresh(key_name.as_str(), &record).await?
+                        } else if is_codex {
+                            let url = match codex_token_url {
                                 Some(u) => u,
                                 None => HttpUrl::try_new(codex::CODEX_OAUTH_TOKEN_URL).map_err(
                                     |_| ProviderError {
@@ -664,61 +647,64 @@ impl CredentialProvider for LayeredCredentialProvider {
                                     },
                                 )?,
                             };
-                        let current = codex::CodexAuthRecord {
-                            access_token: record.access_token.clone(),
-                            refresh_token: record.refresh_token.clone(),
-                            id_token: None,
-                            account_id: cached_account_id.clone(),
-                            expires_at_ms: record.expires_at_ms,
+                            let current = codex::CodexAuthRecord {
+                                access_token: record.access_token.clone(),
+                                refresh_token: record.refresh_token.clone(),
+                                id_token: None,
+                                account_id: cached_account_id.clone(),
+                                expires_at_ms: record.expires_at_ms,
+                            };
+                            let refreshed_codex =
+                                codex::refresh_codex_token(&url, &current).await?;
+                            if let Some(ref acct) = refreshed_codex.account_id {
+                                account_map
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .insert(key_name.clone(), acct.clone());
+                            }
+                            if let Some(ref path) = codex_auth_file {
+                                let _ = codex::persist_codex_cli_auth_file(path, &refreshed_codex);
+                            }
+                            refreshed_codex.to_oauth_token_record()
+                        } else {
+                            return Err(ProviderError {
+                                kind: ProviderErrorKind::FatalAuthOrCredit,
+                                http_status: Some(401),
+                                retry_after: None,
+                                safe_message: format!(
+                                    "OAuth token for {:?} expired and no refresher configured",
+                                    key_name.as_str()
+                                ),
+                            });
                         };
-                        let refreshed_codex = codex::refresh_codex_token(&url, &current).await?;
-                        if let Some(ref acct) = refreshed_codex.account_id {
-                            account_map
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .insert(key_name.clone(), acct.clone());
-                        }
-                        if let Some(ref path) = codex_auth_file {
-                            let _ = codex::persist_codex_cli_auth_file(path, &refreshed_codex);
-                        }
-                        refreshed_codex.to_oauth_token_record()
+                        oauth_map
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(key_name.clone(), refreshed.clone());
+                        refreshed
                     } else {
-                        return Err(ProviderError {
-                            kind: ProviderErrorKind::FatalAuthOrCredit,
-                            http_status: Some(401),
-                            retry_after: None,
-                            safe_message: format!(
-                                "OAuth token for {:?} expired and no refresher configured",
-                                key_name.as_str()
-                            ),
-                        });
+                        record
                     };
-                    oauth_map
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(key_name.clone(), refreshed.clone());
-                    refreshed
-                } else {
-                    record
-                };
-                if is_codex {
-                    let acct = account_map
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .get(&key_name)
-                        .cloned()
-                        .or(cached_account_id);
-                    Ok(codex::codex_resolved_auth(
-                        active.access_token,
-                        acct.as_deref(),
-                    ))
-                } else {
-                    Ok(ResolvedAuth {
-                        bearer_or_api_key: active.access_token,
-                        extra_headers: Vec::new(),
-                    })
-                }
-            });
+                    if is_codex {
+                        let acct = account_map
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .get(&key_name)
+                            .cloned()
+                            .or(cached_account_id);
+                        Ok(codex::codex_resolved_auth(
+                            active.access_token,
+                            acct.as_deref(),
+                        ))
+                    } else {
+                        Ok(ResolvedAuth {
+                            bearer_or_api_key: active.access_token,
+                            extra_headers: Vec::new(),
+                        })
+                    }
+                },
+                span,
+            ));
         }
 
         if is_codex {
@@ -843,9 +829,8 @@ mod tests {
 
     #[tokio::test]
     async fn resolves_layered_override_then_file_and_redacts_debug() {
-        let dir = std::env::temp_dir().join(format!("allen-creds-test-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-        let org_path = dir.join("org-creds.json");
+        let dir = tempfile::tempdir().unwrap();
+        let org_path = dir.path().join("org-creds.json");
         std::fs::write(
             &org_path,
             r#"{"providers":{"openrouter":{"apiKey":"sk-or-org-key"}}}"#,
@@ -873,8 +858,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(or.bearer_or_api_key.expose_secret(), "sk-or-org-key");
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     struct FakeRefresher {
@@ -975,14 +958,8 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
-        let dir = std::env::temp_dir().join(format!(
-            "allen-codex-refresh-test-{}-{}",
-            std::process::id(),
-            now_epoch_ms()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let codex_auth_path = dir.join("auth.json");
+        let dir = tempfile::tempdir().unwrap();
+        let codex_auth_path = dir.path().join("auth.json");
 
         // Expired JWT (exp: 1000) with account_id in file
         let expired_jwt = "eyJhbGciOiJSUzI1NiJ9.eyJleHAiOjEwMDB9.sig";
@@ -1076,7 +1053,5 @@ mod tests {
                 & 0o777;
             assert_eq!(mode, 0o600);
         }
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

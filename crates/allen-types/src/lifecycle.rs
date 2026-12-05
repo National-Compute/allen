@@ -34,7 +34,7 @@
 
 use rust_fsm::{StateMachine, StateMachineImpl};
 use serde::{Deserialize, Serialize};
-use std::fmt;
+use thiserror::Error;
 
 /// Outer lifecycle state of a session.
 ///
@@ -129,25 +129,14 @@ pub enum SubmitAdmission {
 }
 
 /// Error returned by [`transition_session_lifecycle`] when `event` is not legal from `from`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+#[error("illegal session lifecycle transition from {from:?} on {event:?}")]
 pub struct IllegalLifecycleTransition {
     /// Lifecycle state before the rejected transition.
     pub from: SessionLifecycleState,
     /// Event rejected from [`Self::from`].
     pub event: SessionLifecycleEvent,
 }
-
-impl fmt::Display for IllegalLifecycleTransition {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "illegal session lifecycle transition from {:?} on {:?}",
-            self.from, self.event
-        )
-    }
-}
-
-impl std::error::Error for IllegalLifecycleTransition {}
 
 pub(crate) struct SessionLifecycleMachine;
 
@@ -166,16 +155,16 @@ impl StateMachineImpl for SessionLifecycleMachine {
         use TurnState as T;
         match (state, event) {
             (S::Draft, E::BeginOpen) => Some(S::Opening),
-            (S::Opening, E::OpenSucceeded) => Some(S::Ready(T::Idle)),
+            (S::Opening, E::OpenSucceeded)
+            | (S::Ready(T::ApplyingControl), E::ControlSettled)
+            | (S::Ready(T::Running | T::Stopping), E::TurnSettled) => Some(S::Ready(T::Idle)),
             (S::Opening, E::OpenFailed) => Some(S::Draft),
             (S::Ready(T::Idle), E::BeginControl) => Some(S::Ready(T::ApplyingControl)),
-            (S::Ready(T::ApplyingControl), E::ControlSettled) => Some(S::Ready(T::Idle)),
-            (S::Ready(T::Idle), E::SubmitTurn) => Some(S::Ready(T::Running)),
-            (S::Ready(T::Running), E::SteerTurn) => Some(S::Ready(T::Running)),
+            (S::Ready(T::Idle), E::SubmitTurn)
+            | (S::Ready(T::Running), E::SteerTurn)
+            | (S::Ready(T::Waiting), E::HumanResponded) => Some(S::Ready(T::Running)),
             (S::Ready(T::Running), E::AwaitHuman) => Some(S::Ready(T::Waiting)),
-            (S::Ready(T::Waiting), E::HumanResponded) => Some(S::Ready(T::Running)),
             (S::Ready(T::Running | T::Waiting), E::RequestStop) => Some(S::Ready(T::Stopping)),
-            (S::Ready(T::Running | T::Stopping), E::TurnSettled) => Some(S::Ready(T::Idle)),
             (S::Draft | S::Ready(T::Idle), E::Close) => Some(S::Closed),
             _ => None,
         }

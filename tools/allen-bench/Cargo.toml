@@ -10,9 +10,10 @@ description = "Reproducible release and profiling benchmark harness for the Alle
 [workspace]
 
 [dependencies]
+allen-http = { path = "../../crates/allen-http" }
 allen-model = { path = "../../crates/allen-model" }
 allen-policy = { path = "../../crates/allen-policy" }
-allen-runtime = { path = "../../crates/allen-runtime" }
+allen-runtime = { path = "../../crates/allen-runtime", features = ["profiling"] }
 allen-store = { path = "../../crates/allen-store" }
 allen-store-sqlite = { path = "../../crates/allen-store-sqlite" }
 allen-types = { path = "../../crates/allen-types" }
@@ -20,6 +21,10 @@ futures-util = "0.3"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tokio = { version = "1.48", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+
+[features]
+default = []
+tracy = ["allen-runtime/tracy", "allen-http/tracy"]
 
 [profile.profiling]
 inherits = "release"

@@ -167,14 +167,11 @@ fn find_ignore_ascii_case(haystack: &str, needle: &str) -> Option<usize> {
 }
 
 fn truncate_utf8(input: &str, max_bytes: usize) -> (String, bool) {
-    if input.len() <= max_bytes {
-        return (input.to_owned(), false);
+    let (prefix, truncated) = allen_types::text::truncate_utf8_prefix(input, max_bytes);
+    if !truncated {
+        return (prefix.to_owned(), false);
     }
-    let mut end = max_bytes;
-    while end > 0 && !input.is_char_boundary(end) {
-        end -= 1;
-    }
-    (format!("{}…\n[truncated]", &input[..end]), true)
+    (format!("{prefix}…\n[truncated]"), true)
 }
 
 /// SSRF-hardened `web_fetch` [`Tool`] that retrieves a public HTTP/HTTPS URL and returns
@@ -302,71 +299,73 @@ impl Tool for WebFetchTool {
         let config = self.config;
         let max_output_bytes = self.max_output_bytes;
         let action_res = self.describe(&arguments);
-        Box::pin(async move {
-            let action = match action_res {
-                Ok(a) => a,
-                Err(e) => return ToolOutput::err(e.to_string()),
-            };
-            let url = match HttpUrl::try_new(action.targets()[0].as_str()) {
-                Ok(u) => u,
-                Err(err) => return ToolOutput::err(format!("web_fetch invalid URL: {err}")),
-            };
-            if let Err(err) = gate.verify_permit(&permit, &action) {
-                return ToolOutput::err(format!("policy denied web_fetch: {err}"));
-            }
-            let mut cancel = cancel;
-            if *cancel.borrow() {
-                return ToolOutput::err("web_fetch cancelled");
-            }
-            let cap = arguments
-                .get("max_bytes")
-                .and_then(Value::as_u64)
-                .map(|v| (v as usize).min(max_output_bytes))
-                .unwrap_or(max_output_bytes);
-            let accept = match HeaderPair::try_new(
-                "Accept",
-                "text/markdown, text/plain, text/html, application/json;q=0.9",
-            ) {
-                Ok(h) => h,
-                Err(err) => {
-                    return ToolOutput::err(format!("web_fetch invalid Accept header: {err}"));
+        Box::pin(tracing::Instrument::instrument(
+            async move {
+                let action = match action_res {
+                    Ok(a) => a,
+                    Err(e) => return ToolOutput::err(e.to_string()),
+                };
+                let url = match HttpUrl::try_new(action.targets()[0].as_str()) {
+                    Ok(u) => u,
+                    Err(err) => return ToolOutput::err(format!("web_fetch invalid URL: {err}")),
+                };
+                if let Err(err) = gate.verify_permit(&permit, &action) {
+                    return ToolOutput::err(format!("policy denied web_fetch: {err}"));
                 }
-            };
-            let headers = vec![accept];
-            let req_res = tokio::select! {
-                biased;
-                _ = wait_cancelled(&mut cancel) => {
+                let mut cancel = cancel;
+                if *cancel.borrow() {
                     return ToolOutput::err("web_fetch cancelled");
                 }
-                res = safe_http_request(&url, HttpMethod::Get, &headers, &[], config) => res,
-            };
-            let resp = match req_res {
-                Ok(r) => r,
-                Err(err) => return ToolOutput::err(format!("web_fetch failed: {err}")),
-            };
-            if resp.status >= 400 {
-                return ToolOutput::err(format!(
-                    "web_fetch returned HTTP {} for {}",
-                    resp.status, resp.final_url
-                ));
-            }
-            let content_type = resp
-                .header("content-type")
-                .unwrap_or("text/plain")
-                .to_ascii_lowercase();
-            let raw_text = String::from_utf8_lossy(&resp.body);
-            let body_text = if content_type.contains("html") {
-                html_to_readable_text(&raw_text)
-            } else {
-                raw_text.into_owned()
-            };
-            let header = format!(
-                "URL: {}\nStatus: {}\nContent-Type: {}\n\n",
-                resp.final_url, resp.status, content_type
-            );
-            let (snippet, truncated) = truncate_utf8(&body_text, cap);
-            ToolOutput::ok(format!("{header}{snippet}"), truncated)
-        })
+                let cap = arguments
+                    .get("max_bytes")
+                    .and_then(Value::as_u64)
+                    .map_or(max_output_bytes, |v| (v as usize).min(max_output_bytes));
+                let accept = match HeaderPair::try_new(
+                    "Accept",
+                    "text/markdown, text/plain, text/html, application/json;q=0.9",
+                ) {
+                    Ok(h) => h,
+                    Err(err) => {
+                        return ToolOutput::err(format!("web_fetch invalid Accept header: {err}"));
+                    }
+                };
+                let headers = vec![accept];
+                let req_res = tokio::select! {
+                    biased;
+                    _ = wait_cancelled(&mut cancel) => {
+                        return ToolOutput::err("web_fetch cancelled");
+                    }
+                    res = safe_http_request(&url, HttpMethod::Get, &headers, &[], config) => res,
+                };
+                let resp = match req_res {
+                    Ok(r) => r,
+                    Err(err) => return ToolOutput::err(format!("web_fetch failed: {err}")),
+                };
+                if resp.status >= 400 {
+                    return ToolOutput::err(format!(
+                        "web_fetch returned HTTP {} for {}",
+                        resp.status, resp.final_url
+                    ));
+                }
+                let content_type = resp
+                    .header("content-type")
+                    .unwrap_or("text/plain")
+                    .to_ascii_lowercase();
+                let raw_text = String::from_utf8_lossy(&resp.body);
+                let body_text = if content_type.contains("html") {
+                    html_to_readable_text(&raw_text)
+                } else {
+                    raw_text.into_owned()
+                };
+                let header = format!(
+                    "URL: {}\nStatus: {}\nContent-Type: {}\n\n",
+                    resp.final_url, resp.status, content_type
+                );
+                let (snippet, truncated) = truncate_utf8(&body_text, cap);
+                ToolOutput::ok(format!("{header}{snippet}"), truncated)
+            },
+            tracing::info_span!("allen_runtime.web_fetch", max_output_bytes),
+        ))
     }
 }
 
@@ -1134,177 +1133,181 @@ impl Tool for WebSearchTool {
         let config = self.config.clone();
         let credentials = Arc::clone(&self.credentials);
         let action_res = self.describe(&arguments);
-        Box::pin(async move {
-            let action = match action_res {
-                Ok(a) => a,
-                Err(e) => return ToolOutput::err(e.to_string()),
-            };
-            let query = action.targets()[1].as_str();
-            if let Err(err) = gate.verify_permit(&permit, &action) {
-                return ToolOutput::err(format!("policy denied web_search: {err}"));
-            }
-            let mut cancel = cancel;
-            if *cancel.borrow() {
-                return ToolOutput::err("web_search cancelled");
-            }
-            let max_results = arguments
-                .get("max_results")
-                .and_then(Value::as_u64)
-                .map(|n| n.clamp(1, 10))
-                .unwrap_or(5);
-
-            let backend_res = tokio::select! {
-                biased;
-                _ = wait_cancelled(&mut cancel) => {
+        Box::pin(tracing::Instrument::instrument(
+            async move {
+                let action = match action_res {
+                    Ok(a) => a,
+                    Err(e) => return ToolOutput::err(e.to_string()),
+                };
+                let query = action.targets()[1].as_str();
+                if let Err(err) = gate.verify_permit(&permit, &action) {
+                    return ToolOutput::err(format!("policy denied web_search: {err}"));
+                }
+                let mut cancel = cancel;
+                if *cancel.borrow() {
                     return ToolOutput::err("web_search cancelled");
                 }
-                res = resolve_search_backend(&config, credentials.as_ref()) => res,
-            };
-            let backend = match backend_res {
-                Ok(b) => b,
-                Err(msg) => return ToolOutput::err(msg),
-            };
+                let max_results = arguments
+                    .get("max_results")
+                    .and_then(Value::as_u64)
+                    .map_or(5, |n| n.clamp(1, 10));
 
-            let json_content_type = match HeaderPair::try_new("Content-Type", "application/json") {
-                Ok(h) => h,
-                Err(err) => {
-                    return ToolOutput::err(format!(
-                        "web_search invalid Content-Type header: {err}"
-                    ));
-                }
-            };
-            let json_accept = match HeaderPair::try_new("Accept", "application/json") {
-                Ok(h) => h,
-                Err(err) => {
-                    return ToolOutput::err(format!("web_search invalid Accept header: {err}"));
-                }
-            };
+                let backend_res = tokio::select! {
+                    biased;
+                    _ = wait_cancelled(&mut cancel) => {
+                        return ToolOutput::err("web_search cancelled");
+                    }
+                    res = resolve_search_backend(&config, credentials.as_ref()) => res,
+                };
+                let backend = match backend_res {
+                    Ok(b) => b,
+                    Err(msg) => return ToolOutput::err(msg),
+                };
 
-            let (url, method, headers, body) = match &backend {
-                ResolvedSearchBackend::Custom {
-                    endpoint,
-                    auth,
-                    extra_headers,
-                } => {
-                    let payload = json!({
-                        "query": query,
-                        "numResults": max_results,
-                    });
-                    let mut headers = vec![json_content_type, json_accept];
-                    if let Some(custom_auth) = auth {
-                        match custom_auth.to_header_pair() {
-                            Ok(pair) => headers.push(pair),
-                            Err(err) => {
-                                return ToolOutput::err(format!(
-                                    "web_search invalid auth header: {err}"
-                                ));
+                let json_content_type =
+                    match HeaderPair::try_new("Content-Type", "application/json") {
+                        Ok(h) => h,
+                        Err(err) => {
+                            return ToolOutput::err(format!(
+                                "web_search invalid Content-Type header: {err}"
+                            ));
+                        }
+                    };
+                let json_accept = match HeaderPair::try_new("Accept", "application/json") {
+                    Ok(h) => h,
+                    Err(err) => {
+                        return ToolOutput::err(format!("web_search invalid Accept header: {err}"));
+                    }
+                };
+
+                let (url, method, headers, body) = match &backend {
+                    ResolvedSearchBackend::Custom {
+                        endpoint,
+                        auth,
+                        extra_headers,
+                    } => {
+                        let payload = json!({
+                            "query": query,
+                            "numResults": max_results,
+                        });
+                        let mut headers = vec![json_content_type, json_accept];
+                        if let Some(custom_auth) = auth {
+                            match custom_auth.to_header_pair() {
+                                Ok(pair) => headers.push(pair),
+                                Err(err) => {
+                                    return ToolOutput::err(format!(
+                                        "web_search invalid auth header: {err}"
+                                    ));
+                                }
                             }
                         }
+                        headers.extend(extra_headers.clone());
+                        (
+                            endpoint.clone(),
+                            HttpMethod::Post,
+                            headers,
+                            serde_json::to_vec(&payload).unwrap_or_default(),
+                        )
                     }
-                    headers.extend(extra_headers.clone());
-                    (
-                        endpoint.clone(),
-                        HttpMethod::Post,
-                        headers,
-                        serde_json::to_vec(&payload).unwrap_or_default(),
-                    )
-                }
-                ResolvedSearchBackend::Parallel {
-                    endpoint,
-                    api_key,
-                    extra_headers,
-                } => {
-                    let payload =
-                        build_parallel_search_payload(query, max_results, &config.options);
-                    let key_header = match HeaderPair::try_new("x-api-key", api_key.expose_secret())
-                    {
-                        Ok(pair) => pair,
-                        Err(err) => {
-                            return ToolOutput::err(format!(
-                                "web_search invalid Parallel API key header: {err}"
-                            ));
-                        }
-                    };
-                    let mut headers = vec![json_content_type, json_accept, key_header];
-                    headers.extend(extra_headers.clone());
-                    (
-                        endpoint.clone(),
-                        HttpMethod::Post,
-                        headers,
-                        serde_json::to_vec(&payload).unwrap_or_default(),
-                    )
-                }
-                ResolvedSearchBackend::Exa {
-                    endpoint,
-                    api_key,
-                    extra_headers,
-                } => {
-                    let payload = build_exa_search_payload(query, max_results, &config.options);
-                    let key_header = match HeaderPair::try_new("x-api-key", api_key.expose_secret())
-                    {
-                        Ok(pair) => pair,
-                        Err(err) => {
-                            return ToolOutput::err(format!(
-                                "web_search invalid Exa API key header: {err}"
-                            ));
-                        }
-                    };
-                    let mut headers = vec![json_content_type, json_accept, key_header];
-                    headers.extend(extra_headers.clone());
-                    (
-                        endpoint.clone(),
-                        HttpMethod::Post,
-                        headers,
-                        serde_json::to_vec(&payload).unwrap_or_default(),
-                    )
-                }
-            };
+                    ResolvedSearchBackend::Parallel {
+                        endpoint,
+                        api_key,
+                        extra_headers,
+                    } => {
+                        let payload =
+                            build_parallel_search_payload(query, max_results, &config.options);
+                        let key_header =
+                            match HeaderPair::try_new("x-api-key", api_key.expose_secret()) {
+                                Ok(pair) => pair,
+                                Err(err) => {
+                                    return ToolOutput::err(format!(
+                                        "web_search invalid Parallel API key header: {err}"
+                                    ));
+                                }
+                            };
+                        let mut headers = vec![json_content_type, json_accept, key_header];
+                        headers.extend(extra_headers.clone());
+                        (
+                            endpoint.clone(),
+                            HttpMethod::Post,
+                            headers,
+                            serde_json::to_vec(&payload).unwrap_or_default(),
+                        )
+                    }
+                    ResolvedSearchBackend::Exa {
+                        endpoint,
+                        api_key,
+                        extra_headers,
+                    } => {
+                        let payload = build_exa_search_payload(query, max_results, &config.options);
+                        let key_header =
+                            match HeaderPair::try_new("x-api-key", api_key.expose_secret()) {
+                                Ok(pair) => pair,
+                                Err(err) => {
+                                    return ToolOutput::err(format!(
+                                        "web_search invalid Exa API key header: {err}"
+                                    ));
+                                }
+                            };
+                        let mut headers = vec![json_content_type, json_accept, key_header];
+                        headers.extend(extra_headers.clone());
+                        (
+                            endpoint.clone(),
+                            HttpMethod::Post,
+                            headers,
+                            serde_json::to_vec(&payload).unwrap_or_default(),
+                        )
+                    }
+                };
 
-            let req_res = tokio::select! {
-                biased;
-                _ = wait_cancelled(&mut cancel) => {
-                    return ToolOutput::err("web_search cancelled");
+                let req_res = tokio::select! {
+                    biased;
+                    _ = wait_cancelled(&mut cancel) => {
+                        return ToolOutput::err("web_search cancelled");
+                    }
+                    res = safe_http_request(&url, method, &headers, &body, config.http) => res,
+                };
+                let resp = match req_res {
+                    Ok(r) => r,
+                    Err(err) => return ToolOutput::err(format!("web_search failed: {err}")),
+                };
+                if resp.status >= 400 {
+                    return ToolOutput::err(format!(
+                        "web_search upstream returned HTTP {}",
+                        resp.status
+                    ));
                 }
-                res = safe_http_request(&url, method, &headers, &body, config.http) => res,
-            };
-            let resp = match req_res {
-                Ok(r) => r,
-                Err(err) => return ToolOutput::err(format!("web_search failed: {err}")),
-            };
-            if resp.status >= 400 {
-                return ToolOutput::err(format!(
-                    "web_search upstream returned HTTP {}",
-                    resp.status
-                ));
-            }
-            let parsed: Value = match serde_json::from_slice(&resp.body) {
-                Ok(v) => v,
-                Err(err) => {
-                    return ToolOutput::err(format!("web_search returned invalid JSON: {err}"));
+                let parsed: Value = match serde_json::from_slice(&resp.body) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        return ToolOutput::err(format!("web_search returned invalid JSON: {err}"));
+                    }
+                };
+                let items = parse_search_results(&backend, &parsed);
+                if items.is_empty() {
+                    return ToolOutput::ok(format!("No web results found for: {query}"), false);
                 }
-            };
-            let items = parse_search_results(&backend, &parsed);
-            if items.is_empty() {
-                return ToolOutput::ok(format!("No web results found for: {query}"), false);
-            }
-            let mut formatted = String::new();
-            for (idx, item) in items.iter().take(max_results as usize).enumerate() {
-                use std::fmt::Write as _;
-                let _ = writeln!(
-                    formatted,
-                    "{}. {}\n   URL: {}",
-                    idx + 1,
-                    item.title,
-                    item.url
-                );
-                if !item.snippet.is_empty() {
-                    let (short, _) = truncate_utf8(&item.snippet, 500);
-                    let _ = writeln!(formatted, "   {}", short.replace('\n', " "));
+                let mut formatted = String::new();
+                for (idx, item) in items.iter().take(max_results as usize).enumerate() {
+                    use std::fmt::Write as _;
+                    let _ = writeln!(
+                        formatted,
+                        "{}. {}\n   URL: {}",
+                        idx + 1,
+                        item.title,
+                        item.url
+                    );
+                    if !item.snippet.is_empty() {
+                        let (short, _) = truncate_utf8(&item.snippet, 500);
+                        let _ = writeln!(formatted, "   {}", short.replace('\n', " "));
+                    }
                 }
-            }
-            let (out, truncated) = truncate_utf8(formatted.trim_end(), DEFAULT_MAX_OUTPUT_CHARS);
-            ToolOutput::ok(out, truncated)
-        })
+                let (out, truncated) =
+                    truncate_utf8(formatted.trim_end(), DEFAULT_MAX_OUTPUT_CHARS);
+                ToolOutput::ok(out, truncated)
+            },
+            tracing::info_span!("allen_runtime.web_search"),
+        ))
     }
 }
 
@@ -1622,7 +1625,12 @@ mod tests {
         let req0 = srv0.await.unwrap();
         assert!(!out0.is_error(), "{}", out0.text());
         assert!(
-            req0.contains("Authorization: Bearer bearer-secret-key\r\n"),
+            req0.lines().any(|line| {
+                line.split_once(':').is_some_and(|(k, v)| {
+                    k.eq_ignore_ascii_case("authorization")
+                        && v.trim() == "Bearer bearer-secret-key"
+                })
+            }),
             "{req0}"
         );
 

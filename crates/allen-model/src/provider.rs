@@ -19,6 +19,7 @@ use std::num::{NonZeroU32, NonZeroU64};
 #[cfg(feature = "http")]
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use thiserror::Error;
 
 // Re-export leaf boundary types used directly in `allen-model` contracts.
 pub use allen_types::http::HttpTimeouts;
@@ -34,29 +35,19 @@ pub use allen_types::time::{DurationError, PositiveDuration};
 // ---------------------------------------------------------------- Temperature
 
 /// Validation error returned when constructing a [`Temperature`].
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Error)]
 pub enum TemperatureError {
     /// The supplied float was `NaN`, `INFINITY`, or `NEG_INFINITY`.
+    #[error("temperature must be a finite number")]
     NotFinite,
     /// The supplied finite float fell outside [`Temperature::MIN`]`..=`[`Temperature::MAX`].
+    #[error(
+        "temperature {0} must be within [{min}, {max}]",
+        min = Temperature::MIN,
+        max = Temperature::MAX
+    )]
     OutOfRange(f32),
 }
-
-impl fmt::Display for TemperatureError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::NotFinite => f.write_str("temperature must be a finite number"),
-            Self::OutOfRange(v) => write!(
-                f,
-                "temperature {v} must be within [{}, {}]",
-                Temperature::MIN,
-                Temperature::MAX
-            ),
-        }
-    }
-}
-
-impl std::error::Error for TemperatureError {}
 
 /// Validated sampling temperature guaranteed to be finite and within `[0.0, 2.0]`.
 #[derive(Clone, Copy, Debug, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -109,7 +100,19 @@ impl From<Temperature> for f32 {
 // ---------------------------------------------------------------- WireProtocol & Policies
 
 /// LLM HTTP/SSE wire protocol dialect spoken by a model endpoint.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Hash,
+    Serialize,
+    Deserialize,
+    strum::IntoStaticStr,
+    strum::EnumString,
+)]
+#[strum(serialize_all = "kebab-case")]
 pub enum WireProtocol {
     /// Anthropic Messages API (`POST /v1/messages`, `anthropic-messages`).
     #[serde(rename = "anthropic-messages")]
@@ -119,12 +122,15 @@ pub enum WireProtocol {
     GoogleGenerativeAi,
     /// OpenAI Chat Completions API and compatible routers such as OpenRouter (`POST /chat/completions`, `openai-completions`).
     #[serde(rename = "openai-completions")]
+    #[strum(serialize = "openai-completions")]
     OpenAiCompletions,
     /// OpenAI Responses API (`POST /responses`, `openai-responses`).
     #[serde(rename = "openai-responses")]
+    #[strum(serialize = "openai-responses")]
     OpenAiResponses,
     /// ChatGPT Codex Responses backend API (`POST /codex/responses`, `openai-codex-responses`).
     #[serde(rename = "openai-codex-responses")]
+    #[strum(serialize = "openai-codex-responses")]
     OpenAiCodexResponses,
 }
 
@@ -134,26 +140,13 @@ impl WireProtocol {
     /// Returns `None` for unrecognized strings.
     #[must_use]
     pub fn parse(api: &str) -> Option<Self> {
-        match api.trim() {
-            "anthropic-messages" => Some(Self::AnthropicMessages),
-            "google-generative-ai" => Some(Self::GoogleGenerativeAi),
-            "openai-completions" => Some(Self::OpenAiCompletions),
-            "openai-responses" => Some(Self::OpenAiResponses),
-            "openai-codex-responses" => Some(Self::OpenAiCodexResponses),
-            _ => None,
-        }
+        api.trim().parse().ok()
     }
 
     /// Returns the canonical kebab-case protocol slug matching serde serialization.
     #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::AnthropicMessages => "anthropic-messages",
-            Self::GoogleGenerativeAi => "google-generative-ai",
-            Self::OpenAiCompletions => "openai-completions",
-            Self::OpenAiResponses => "openai-responses",
-            Self::OpenAiCodexResponses => "openai-codex-responses",
-        }
+    pub fn as_str(self) -> &'static str {
+        self.into()
     }
 
     /// Returns the default upstream HTTPS base URL for this wire protocol.
@@ -308,7 +301,8 @@ impl ProviderErrorKind {
 }
 
 /// Secret-safe error returned by credential and model provider implementations.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+#[error("{safe_message}")]
 pub struct ProviderError {
     /// Typed failure category for retry and policy decisions.
     pub kind: ProviderErrorKind,
@@ -319,14 +313,6 @@ pub struct ProviderError {
     /// Secret-safe diagnostic summary (never contains API keys or prompt content).
     pub safe_message: String,
 }
-
-impl fmt::Display for ProviderError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.safe_message)
-    }
-}
-
-impl std::error::Error for ProviderError {}
 
 impl From<ResidencyError> for ProviderError {
     fn from(err: ResidencyError) -> Self {
@@ -370,17 +356,24 @@ pub enum StreamEvent {
 // ---------------------------------------------------------------- ModelSpec & ModelCatalog
 
 /// Validation error returned when constructing a [`ModelSpec`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
 pub enum ModelSpecError {
     /// The provider slug was empty or whitespace-only.
+    #[error("model spec provider must not be empty")]
     EmptyProvider,
     /// The model identifier was empty or whitespace-only.
+    #[error("model spec model_id must not be empty")]
     EmptyModelId,
     /// Deserialized `context_window` was `0`.
+    #[error("context_window must be greater than zero")]
     ZeroContextWindow,
     /// Deserialized `max_output_tokens` was `0`.
+    #[error("max_output_tokens must be greater than zero")]
     ZeroMaxOutputTokens,
     /// `max_output_tokens` exceeded `context_window`.
+    #[error(
+        "max_output_tokens ({max_output_tokens}) must not exceed context_window ({context_window})"
+    )]
     MaxOutputExceedsContext {
         /// The requested maximum output tokens.
         max_output_tokens: NonZeroU64,
@@ -388,26 +381,6 @@ pub enum ModelSpecError {
         context_window: NonZeroU64,
     },
 }
-
-impl fmt::Display for ModelSpecError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::EmptyProvider => f.write_str("model spec provider must not be empty"),
-            Self::EmptyModelId => f.write_str("model spec model_id must not be empty"),
-            Self::ZeroContextWindow => f.write_str("context_window must be greater than zero"),
-            Self::ZeroMaxOutputTokens => f.write_str("max_output_tokens must be greater than zero"),
-            Self::MaxOutputExceedsContext {
-                max_output_tokens,
-                context_window,
-            } => write!(
-                f,
-                "max_output_tokens ({max_output_tokens}) must not exceed context_window ({context_window})"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for ModelSpecError {}
 
 #[derive(Deserialize)]
 struct ModelSpecWire {
@@ -1035,11 +1008,11 @@ async fn execute_openai_chat_completion(
         })?;
     let (status, _resp_headers, resp_body) = send_http_request(&url, "POST", &headers, &body_bytes)
         .await
-        .map_err(|msg| ProviderError {
+        .map_err(|err| ProviderError {
             kind: ProviderErrorKind::TransientUpstream,
             http_status: None,
             retry_after: None,
-            safe_message: msg,
+            safe_message: err.into_message(),
         })?;
 
     if status == 402 {

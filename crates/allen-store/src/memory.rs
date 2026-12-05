@@ -882,17 +882,17 @@ impl SessionStore for InMemoryStore {
             let mut chain = Vec::new();
             let mut cursor = target_leaf;
             let mut guard_steps = 0usize;
-            while let Some(id) = cursor {
+            while let Some(ref id) = cursor {
                 guard_steps += 1;
                 if guard_steps > sess.entries.len() + 1 {
                     return Err(StoreError::Backend("cycle detected in session tree".into()));
                 }
                 let entry = sess
                     .entries
-                    .get(&id)
+                    .get(id)
                     .ok_or_else(|| StoreError::NotFound(format!("entry {id} not found")))?;
                 chain.push(entry.clone());
-                cursor = entry.parent_entry_id.clone();
+                cursor.clone_from(&entry.parent_entry_id);
             }
             chain.reverse();
             Ok(LoadedBranch {

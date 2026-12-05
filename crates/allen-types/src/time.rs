@@ -28,27 +28,18 @@
 //! ```
 
 use serde::{Deserialize, Serialize};
-use std::fmt;
 use std::num::NonZeroU64;
 use std::time::Duration;
+use thiserror::Error;
 
 /// Error returned when a caller constructs a [`PositiveDuration`] from an invalid duration.
 #[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
 pub enum DurationError {
     /// The supplied duration was [`Duration::ZERO`].
+    #[error("duration must be greater than zero")]
     ZeroDuration,
 }
-
-impl fmt::Display for DurationError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::ZeroDuration => f.write_str("duration must be greater than zero"),
-        }
-    }
-}
-
-impl std::error::Error for DurationError {}
 
 /// Strictly positive [`Duration`] guaranteed to be greater than [`Duration::ZERO`].
 ///

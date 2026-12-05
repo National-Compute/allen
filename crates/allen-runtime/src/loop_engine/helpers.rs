@@ -150,8 +150,7 @@ pub(super) fn turns_since_latest_user_message(entries: &[SessionEntry]) -> u32 {
     let start = entries
         .iter()
         .rposition(|e| matches!(e.payload, SessionEntryPayload::UserMessage { .. }))
-        .map(|idx| idx + 1)
-        .unwrap_or(0);
+        .map_or(0, |idx| idx + 1);
     let mut count: u32 = 0;
     for entry in &entries[start..] {
         if matches!(entry.payload, SessionEntryPayload::AssistantTurn { .. }) {
@@ -180,8 +179,7 @@ pub(super) fn committed_tokens_for_run(entries: &[SessionEntry], run_id: &RunId)
     let start = entries
         .iter()
         .rposition(|e| matches!(e.payload, SessionEntryPayload::UserMessage { .. }))
-        .map(|idx| idx + 1)
-        .unwrap_or(0);
+        .map_or(0, |idx| idx + 1);
     entries[start..]
         .iter()
         .fold(0u64, |acc, entry| match &entry.payload {

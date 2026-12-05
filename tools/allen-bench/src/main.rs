@@ -18,6 +18,9 @@ use allen_policy::policy::{
 };
 use allen_policy::policy_codec::SseMetadataAccumulator;
 use allen_policy::spend::{BudgetLimits, BudgetSnapshot, SpendVerdict};
+use allen_runtime::profiling::{
+    ProfilingConfig, frame_mark, init_profiling, is_tracy_connected, wait_for_tracy_connection,
+};
 use allen_runtime::{
     EventSink, PromptPrefix, RuntimeEvent, RuntimeOptions, SessionRuntime, StaticToolRegistry,
     TurnStopReason,
@@ -125,6 +128,7 @@ struct CliConfig {
     json: bool,
     rss_worker: Option<(RssBackend, usize)>,
     cold_start_worker: bool,
+    tracy_wait_ms: u64,
 }
 
 impl Default for CliConfig {
@@ -138,6 +142,7 @@ impl Default for CliConfig {
             json: false,
             rss_worker: None,
             cold_start_worker: false,
+            tracy_wait_ms: 0,
         }
     }
 }
@@ -152,6 +157,7 @@ fn print_usage() {
            --warmup <N>                                                        Warmup iterations (default: 200)\n\
            --rss-sessions <N>                                                  Run in-process RSS test with N sessions\n\
            --compare-clis                                                      Compare Allen against pi and omp on PATH\n\
+           --tracy-wait-ms <MS>                                                Wait up to MS ms before start for Tracy attach and flush up to 500ms on exit (default: 0)\n\
            --json                                                              Emit machine-readable JSON\n\
            -h, --help                                                          Show this help"
     );
@@ -219,6 +225,14 @@ where
                     .parse()
                     .map_err(|e| format!("invalid --rss-worker count '{count_raw}': {e}"))?;
                 cfg.rss_worker = Some((backend, count));
+            }
+            "--tracy-wait-ms" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "--tracy-wait-ms requires a value".to_owned())?;
+                cfg.tracy_wait_ms = val
+                    .parse()
+                    .map_err(|e| format!("invalid --tracy-wait-ms '{val}': {e}"))?;
             }
             other => return Err(format!("unknown argument '{other}'")),
         }
@@ -544,6 +558,7 @@ fn bench_policy_gate(iterations: usize, warmup: usize) -> Result<LatencyStats, S
         let elapsed_ns = start.elapsed().as_nanos();
         if idx >= warmup {
             samples.push(elapsed_ns);
+            frame_mark();
         }
     }
 
@@ -746,6 +761,7 @@ async fn bench_sse_decode(iterations: usize, warmup: usize) -> Result<Vec<Latenc
         let elapsed_ns = start.elapsed().as_nanos();
         if idx >= warmup {
             samples.push(elapsed_ns);
+            frame_mark();
         }
     }
 
@@ -842,6 +858,7 @@ async fn bench_turn_loop_memory(iterations: usize, warmup: usize) -> Result<Late
         }
         if idx >= warmup {
             samples.push(elapsed_ns);
+            frame_mark();
         }
     }
 
@@ -942,6 +959,7 @@ async fn bench_sqlite_commit(
         parent_entry_id = Some(entry_id);
         if idx >= warmup {
             samples.push(elapsed_ns);
+            frame_mark();
         }
     }
 
@@ -1975,6 +1993,21 @@ async fn run_cli() -> Result<(), String> {
         return run_rss_worker(backend, count).await;
     }
 
+    let mut tracy_attached = false;
+    if cfg!(feature = "tracy") || std::env::var_os("RUST_LOG").is_some() {
+        let enable_fmt = !cfg.json && std::env::var_os("RUST_LOG").is_some();
+        let _ = init_profiling(
+            ProfilingConfig::default()
+                .with_default_filter("info")
+                .with_fmt(enable_fmt)
+                .with_tracy(cfg!(feature = "tracy")),
+        );
+        if cfg!(feature = "tracy") && cfg.tracy_wait_ms > 0 {
+            tracy_attached =
+                wait_for_tracy_connection(Duration::from_millis(cfg.tracy_wait_ms)).await;
+        }
+    }
+
     let host = collect_host_metadata();
     let mut latency = Vec::new();
     let mut cold_start = Vec::new();
@@ -2032,6 +2065,10 @@ async fn run_cli() -> Result<(), String> {
         print_human_report(&report);
     }
 
+    if (tracy_attached || is_tracy_connected()) && cfg.tracy_wait_ms > 0 {
+        tokio::time::sleep(Duration::from_millis(cfg.tracy_wait_ms.min(500))).await;
+    }
+
     Ok(())
 }
 
@@ -2057,6 +2094,8 @@ mod tests {
             "--warmup".to_owned(),
             "25".to_owned(),
             "--compare-clis".to_owned(),
+            "--tracy-wait-ms".to_owned(),
+            "250".to_owned(),
             "--json".to_owned(),
         ])
         .expect("valid flags")
@@ -2065,6 +2104,7 @@ mod tests {
         assert_eq!(cfg.iterations, 500);
         assert_eq!(cfg.warmup, 25);
         assert!(cfg.compare_clis);
+        assert_eq!(cfg.tracy_wait_ms, 250);
         assert!(cfg.json);
 
         let cs_cfg = parse_args(["--scenario".to_owned(), "cold-start".to_owned()])

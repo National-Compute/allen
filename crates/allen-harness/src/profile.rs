@@ -10,11 +10,34 @@
 //! Credential files (`auth.json`) are never copied between organizations.
 
 use std::fs;
+use std::io;
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use thiserror::Error;
 
 const MAX_SEGMENT_LEN: usize = 128;
+
+/// Failure validating or materializing an organization or user runtime profile directory.
+#[non_exhaustive]
+#[derive(Debug, Error)]
+pub enum ProfilePathError {
+    /// Organization or user identifier failed path-safety segment validation.
+    #[error("invalid {label} for runtime profile path")]
+    InvalidSegment {
+        /// Identifier label (`"org_id"` or `"user_id"`).
+        label: &'static str,
+    },
+    /// Filesystem operation failed while creating or seeding a profile file or directory.
+    #[error("profile path I/O failed at {}: {source}", path.display())]
+    Io {
+        /// Affected filesystem path.
+        path: PathBuf,
+        /// Underlying OS I/O error.
+        #[source]
+        source: io::Error,
+    },
+}
 
 /// Validates a path segment used for an `org_id` or `user_id` profile directory.
 ///
@@ -23,8 +46,8 @@ const MAX_SEGMENT_LEN: usize = 128;
 ///
 /// # Errors
 ///
-/// Returns an error message naming `label` when `raw` is empty, exceeds 128 bytes, is `.`
-/// or `..`, or contains path separators or disallowed bytes.
+/// Returns [`ProfilePathError::InvalidSegment`] naming `label` when `raw` is empty, exceeds
+/// 128 bytes, is `.` or `..`, or contains path separators or disallowed bytes.
 ///
 /// # Examples
 ///
@@ -34,7 +57,10 @@ const MAX_SEGMENT_LEN: usize = 128;
 /// assert_eq!(validate_profile_segment("org_1", "org_id").unwrap(), "org_1");
 /// assert!(validate_profile_segment("../escape", "org_id").is_err());
 /// ```
-pub fn validate_profile_segment<'a>(raw: &'a str, label: &str) -> Result<&'a str, String> {
+pub fn validate_profile_segment<'a>(
+    raw: &'a str,
+    label: &'static str,
+) -> Result<&'a str, ProfilePathError> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed.len() > MAX_SEGMENT_LEN
@@ -44,7 +70,7 @@ pub fn validate_profile_segment<'a>(raw: &'a str, label: &str) -> Result<&'a str
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':'))
     {
-        return Err(format!("invalid {label} for runtime profile path"));
+        return Err(ProfilePathError::InvalidSegment { label });
     }
     Ok(trimmed)
 }
@@ -57,7 +83,7 @@ pub fn validate_profile_segment<'a>(raw: &'a str, label: &str) -> Result<&'a str
 ///
 /// # Errors
 ///
-/// Returns an error if `org_id` fails [`validate_profile_segment`].
+/// Returns [`ProfilePathError::InvalidSegment`] if `org_id` fails [`validate_profile_segment`].
 ///
 /// # Examples
 ///
@@ -75,7 +101,7 @@ pub fn validate_profile_segment<'a>(raw: &'a str, label: &str) -> Result<&'a str
 pub fn resolve_org_profile_dir(
     base_agent_dir: &Path,
     org_id: Option<&str>,
-) -> Result<PathBuf, String> {
+) -> Result<PathBuf, ProfilePathError> {
     match org_id.map(str::trim).filter(|s| !s.is_empty()) {
         None => Ok(base_agent_dir.to_path_buf()),
         Some(raw) => {
@@ -89,7 +115,7 @@ pub fn resolve_org_profile_dir(
 ///
 /// # Errors
 ///
-/// Returns an error if `user_id` fails [`validate_profile_segment`].
+/// Returns [`ProfilePathError::InvalidSegment`] if `user_id` fails [`validate_profile_segment`].
 ///
 /// # Examples
 ///
@@ -101,20 +127,33 @@ pub fn resolve_org_profile_dir(
 /// assert_eq!(dir, Path::new("/tmp/allen-profile/users/usr_42"));
 /// assert!(resolve_user_profile_dir(Path::new("/tmp/allen-profile"), "../bad").is_err());
 /// ```
-pub fn resolve_user_profile_dir(profile_dir: &Path, user_id: &str) -> Result<PathBuf, String> {
+pub fn resolve_user_profile_dir(
+    profile_dir: &Path,
+    user_id: &str,
+) -> Result<PathBuf, ProfilePathError> {
     let safe = validate_profile_segment(user_id, "user_id")?;
     Ok(profile_dir.join("users").join(safe))
 }
 
-fn seed_non_secret_file(src: &Path, dst: &Path) -> Result<(), String> {
+fn seed_non_secret_file(src: &Path, dst: &Path) -> Result<(), ProfilePathError> {
     if dst.exists() || !src.is_file() {
         return Ok(());
     }
-    let bytes = fs::read(src).map_err(|err| format!("failed to read {}: {err}", src.display()))?;
-    fs::write(dst, bytes).map_err(|err| format!("failed to seed {}: {err}", dst.display()))?;
+    let bytes = fs::read(src).map_err(|source| ProfilePathError::Io {
+        path: src.to_path_buf(),
+        source,
+    })?;
+    fs::write(dst, bytes).map_err(|source| ProfilePathError::Io {
+        path: dst.to_path_buf(),
+        source,
+    })?;
     #[cfg(unix)]
-    fs::set_permissions(dst, fs::Permissions::from_mode(0o600))
-        .map_err(|err| format!("failed to set mode on {}: {err}", dst.display()))?;
+    fs::set_permissions(dst, fs::Permissions::from_mode(0o600)).map_err(|source| {
+        ProfilePathError::Io {
+            path: dst.to_path_buf(),
+            source,
+        }
+    })?;
     Ok(())
 }
 
@@ -149,7 +188,7 @@ fn seed_non_secret_file(src: &Path, dst: &Path) -> Result<(), String> {
 pub fn ensure_org_profile_dir(
     base_agent_dir: &Path,
     org_id: Option<&str>,
-) -> Result<PathBuf, String> {
+) -> Result<PathBuf, ProfilePathError> {
     let dir = resolve_org_profile_dir(base_agent_dir, org_id)?;
     if dir == base_agent_dir {
         return Ok(dir);
@@ -158,12 +197,12 @@ pub fn ensure_org_profile_dir(
     builder.recursive(true);
     #[cfg(unix)]
     builder.mode(0o700);
-    builder.create(&dir).map_err(|err| {
-        format!(
-            "failed to create org profile directory {}: {err}",
-            dir.display()
-        )
-    })?;
+    builder
+        .create(&dir)
+        .map_err(|source| ProfilePathError::Io {
+            path: dir.clone(),
+            source,
+        })?;
     #[cfg(unix)]
     let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
     for name in ["settings.json", "models.json", "models-store.json"] {
@@ -175,19 +214,12 @@ pub fn ensure_org_profile_dir(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
-    fn temp_dir(label: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
+    fn temp_dir(label: &str) -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .prefix(&format!("allen-profile-paths-{label}-"))
+            .tempdir()
             .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "allen-profile-paths-{label}-{}-{nanos}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        dir
     }
 
     #[test]
@@ -210,7 +242,8 @@ mod tests {
 
     #[test]
     fn ensure_org_profile_seeds_non_secret_files_and_never_copies_auth() {
-        let base = temp_dir("seed");
+        let temp = temp_dir("seed");
+        let base = temp.path();
         fs::write(
             base.join("settings.json"),
             r#"{"model.id":"claude-sonnet-4"}"#,
@@ -223,7 +256,7 @@ mod tests {
         )
         .unwrap();
 
-        let org_dir = ensure_org_profile_dir(&base, Some("org_alpha")).unwrap();
+        let org_dir = ensure_org_profile_dir(base, Some("org_alpha")).unwrap();
         assert_eq!(org_dir, base.join("orgs/org_alpha"));
         assert!(org_dir.join("settings.json").is_file());
         assert!(org_dir.join("models.json").is_file());
@@ -231,7 +264,5 @@ mod tests {
             !org_dir.join("auth.json").exists(),
             "host auth.json must never be duplicated into tenant profile directories"
         );
-
-        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -514,7 +514,7 @@ pub(crate) fn parse_anthropic_sse(
             "message_start" => {
                 let _ = fsm.consume(&ProviderStreamEvent::Chunk);
                 if let Some(m) = val.pointer("/message/model").and_then(|v| v.as_str()) {
-                    model_id = m.to_owned();
+                    m.clone_into(&mut model_id);
                 }
                 if let Some(u) = val.pointer("/message/usage") {
                     usage.input_tokens =

@@ -35,6 +35,7 @@ use std::fmt;
 use std::hash::{BuildHasher, Hasher};
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicU64, Ordering};
+use thiserror::Error;
 
 static NEXT_GATE_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -48,8 +49,22 @@ fn allocate_gate_tag() -> (NonZeroU64, u64) {
 }
 
 /// Execution role enforcing three-way separation of duties (distinct from human org membership).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Hash,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+    strum::IntoStaticStr,
+    strum::EnumString,
+)]
 #[serde(rename_all = "kebab-case")]
+#[strum(serialize_all = "kebab-case", ascii_case_insensitive)]
 pub enum ExecutionRole {
     /// Top-level human or campaign authority; can spawn children and approve merges, but is never delegable to a child.
     Sponsor,
@@ -94,16 +109,8 @@ impl ExecutionRole {
 
     /// Returns the canonical lowercase kebab-case wire name of this role.
     #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Sponsor => "sponsor",
-            Self::Manager => "manager",
-            Self::Worker => "worker",
-            Self::Reviewer => "reviewer",
-            Self::Verifier => "verifier",
-            Self::Auditor => "auditor",
-            Self::Support => "support",
-        }
+    pub fn as_str(self) -> &'static str {
+        self.into()
     }
 
     /// Parses a role name (case-insensitive, trimming surrounding whitespace), returning `None` if unrecognized.
@@ -118,16 +125,7 @@ impl ExecutionRole {
     /// ```
     #[must_use]
     pub fn parse(value: &str) -> Option<Self> {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "sponsor" => Some(Self::Sponsor),
-            "manager" => Some(Self::Manager),
-            "worker" => Some(Self::Worker),
-            "reviewer" => Some(Self::Reviewer),
-            "verifier" => Some(Self::Verifier),
-            "auditor" => Some(Self::Auditor),
-            "support" => Some(Self::Support),
-            _ => None,
-        }
+        value.trim().parse().ok()
     }
 
     /// Returns the static [`RoleCapabilities`] for this role.
@@ -379,7 +377,7 @@ impl ActionDescriptor {
         }
         let args_str = serde_json::to_string(arguments).unwrap_or_default();
         hasher.update(args_str.as_bytes());
-        hex_digest(hasher.finalize().as_slice())
+        allen_types::text::hex_lower(hasher.finalize().as_slice())
     }
 }
 
@@ -447,6 +445,7 @@ impl PolicyCeiling {
     /// assert_eq!(child.max_spend, Some(MicroUsd::from_usd(2.0)?));
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
+    #[allow(clippy::needless_pass_by_value)]
     pub fn try_new(
         role: ExecutionRole,
         allowed_effects: Vec<EffectClass>,
@@ -590,9 +589,8 @@ impl PolicyCeiling {
 
 fn role_permits_effect(caps: RoleCapabilities, effect: EffectClass) -> bool {
     match effect {
-        EffectClass::WriteFs => caps.can_mutate_workspace,
+        EffectClass::WriteFs | EffectClass::SpawnProcess => caps.can_mutate_workspace,
         EffectClass::Delegate => caps.can_spawn_children,
-        EffectClass::SpawnProcess => caps.can_mutate_workspace,
         EffectClass::NetworkWrite => !caps.is_independent_gate,
         EffectClass::ReadFs | EffectClass::NetworkRead | EffectClass::HumanApproval => true,
     }
@@ -1161,6 +1159,7 @@ impl FrozenQualification {
     /// qual.validate("sha256:abc123")?;
     /// # Ok::<(), allen_policy::policy::PolicyError>(())
     /// ```
+    #[allow(clippy::needless_pass_by_value)]
     pub fn try_new(
         subject_id: impl Into<String>,
         subject_actor_id: impl Into<String>,
@@ -1377,6 +1376,7 @@ impl HandoffArtifact {
     /// or `target` fails [`HandoffTarget::validate`], or
     /// [`PolicyError::RoleViolation`] if `target` pairs a non-gate role with
     /// [`HandoffTarget::Gate`].
+    #[allow(clippy::needless_pass_by_value)]
     pub fn try_new(
         from_role: ExecutionRole,
         target: HandoffTarget,
@@ -1484,15 +1484,21 @@ pub struct CampaignGrant {
 
 /// Violation returned by [`CampaignGrant`] validation, launch, delegation, or merge-gate checks.
 #[non_exhaustive]
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Error)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum GrantViolation {
     /// Grant configuration failed structural validation (for example blank IDs or missing gate role).
+    #[error("invalid campaign grant: {reason}")]
     InvalidGrant {
         /// Plain-language description of the malformed grant field.
         reason: String,
     },
     /// Campaign spend reached or exceeded [`CampaignGrant::max_total_cost`].
+    #[error(
+        "campaign cost ceiling reached: {} >= {}",
+        .current_spend.as_micros(),
+        .max_total_cost.as_micros()
+    )]
     CostBudgetExceeded {
         /// Observed campaign spend in [`MicroUsd`].
         current_spend: MicroUsd,
@@ -1500,6 +1506,7 @@ pub enum GrantViolation {
         max_total_cost: MicroUsd,
     },
     /// Campaign token usage reached or exceeded [`CampaignGrant::max_total_tokens`].
+    #[error("campaign token ceiling reached: {current_tokens} >= {max_total_tokens}")]
     TokenBudgetExceeded {
         /// Observed cumulative token count.
         current_tokens: u64,
@@ -1507,6 +1514,7 @@ pub enum GrantViolation {
         max_total_tokens: u64,
     },
     /// Active worker count reached or exceeded [`CampaignGrant::max_concurrent_workers`].
+    #[error("campaign concurrency ceiling reached: {active_workers} >= {max_concurrent_workers}")]
     ConcurrencyLimitExceeded {
         /// Number of currently running workers.
         active_workers: u32,
@@ -1514,98 +1522,46 @@ pub enum GrantViolation {
         max_concurrent_workers: u32,
     },
     /// Requested [`ExecutionRole`] is not listed in [`CampaignGrant::allowed_roles`].
+    #[error("role '{}' is not authorized by grant", .requested_role.as_str())]
     RoleNotAllowed {
         /// Role requested for launch or delegation.
         requested_role: ExecutionRole,
     },
     /// Attempted to spawn or delegate a forbidden role such as [`ExecutionRole::Sponsor`].
+    #[error("role escalation denied: cannot spawn '{}'", .requested_role.as_str())]
     RoleEscalationDenied {
         /// Disallowed target role.
         requested_role: ExecutionRole,
     },
     /// Caller's [`ExecutionRole`] does not hold `can_spawn_children`.
+    #[error("role '{}' cannot spawn children", .caller_role.as_str())]
     CallerCannotSpawn {
         /// Role of the caller that attempted delegation.
         caller_role: ExecutionRole,
     },
     /// Approver's [`ExecutionRole`] does not hold `can_approve_merge`.
+    #[error("role '{}' cannot approve merges", .approver_role.as_str())]
     ApproverCannotMerge {
         /// Role of the actor that attempted merge approval.
         approver_role: ExecutionRole,
     },
     /// Campaign requires independent verification, but no [`FrozenQualification`] was provided.
+    #[error("campaign grant requires independent verification before merge")]
     IndependentVerificationRequired,
     /// Provided [`FrozenQualification`] failed [`FrozenQualification::validate`].
+    #[error("qualification invalid: {error}")]
     QualificationInvalid {
         /// Underlying [`PolicyError`] explaining why the qualification failed validation.
+        #[source]
         error: PolicyError,
     },
     /// Provided [`FrozenQualification`] validated structurally, but its verdict was not [`QualificationVerdict::Pass`].
+    #[error("qualification verdict did not pass: {verdict:?}")]
     QualificationNotPassed {
         /// Non-passing verdict recorded on the qualification.
         verdict: QualificationVerdict,
     },
 }
-
-impl fmt::Display for GrantViolation {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidGrant { reason } => write!(f, "invalid campaign grant: {reason}"),
-            Self::CostBudgetExceeded {
-                current_spend,
-                max_total_cost,
-            } => write!(
-                f,
-                "campaign cost ceiling reached: {} >= {}",
-                current_spend.as_micros(),
-                max_total_cost.as_micros()
-            ),
-            Self::TokenBudgetExceeded {
-                current_tokens,
-                max_total_tokens,
-            } => write!(
-                f,
-                "campaign token ceiling reached: {current_tokens} >= {max_total_tokens}"
-            ),
-            Self::ConcurrencyLimitExceeded {
-                active_workers,
-                max_concurrent_workers,
-            } => write!(
-                f,
-                "campaign concurrency ceiling reached: {active_workers} >= {max_concurrent_workers}"
-            ),
-            Self::RoleNotAllowed { requested_role } => {
-                write!(
-                    f,
-                    "role '{}' is not authorized by grant",
-                    requested_role.as_str()
-                )
-            }
-            Self::RoleEscalationDenied { requested_role } => {
-                write!(
-                    f,
-                    "role escalation denied: cannot spawn '{}'",
-                    requested_role.as_str()
-                )
-            }
-            Self::CallerCannotSpawn { caller_role } => {
-                write!(f, "role '{}' cannot spawn children", caller_role.as_str())
-            }
-            Self::ApproverCannotMerge { approver_role } => {
-                write!(f, "role '{}' cannot approve merges", approver_role.as_str())
-            }
-            Self::IndependentVerificationRequired => {
-                f.write_str("campaign grant requires independent verification before merge")
-            }
-            Self::QualificationInvalid { error } => write!(f, "qualification invalid: {error}"),
-            Self::QualificationNotPassed { verdict } => {
-                write!(f, "qualification verdict did not pass: {verdict:?}")
-            }
-        }
-    }
-}
-
-impl std::error::Error for GrantViolation {}
 
 impl CampaignGrant {
     /// Validates structural invariants of this grant.
@@ -1742,15 +1698,6 @@ impl CampaignGrant {
             None => Ok(()),
         }
     }
-}
-
-fn hex_digest(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        use std::fmt::Write as _;
-        let _ = write!(out, "{b:02x}");
-    }
-    out
 }
 
 #[cfg(test)]

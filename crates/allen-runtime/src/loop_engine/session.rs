@@ -75,6 +75,11 @@ impl<S: AgentStore + 'static> SessionRuntime<S> {
     /// Returns any [`StoreError`] raised by the backing [`AgentStore`] during branch load,
     /// spend summation, crash recovery, receipt lookup, step commit, or run finalization
     /// (including [`StoreError::StaleFence`] when the lease fence is superseded).
+    #[tracing::instrument(
+        name = "allen_runtime.serve_session",
+        skip_all,
+        fields(tenant = lease.tenant_id().as_str(), session = lease.session_id().as_str(), run = lease.run_id().as_str())
+    )]
     pub async fn serve_session_with_outcome(
         &self,
         lease: LeaseToken,
@@ -686,8 +691,9 @@ impl<S: AgentStore + 'static> SessionRuntime<S> {
                     let final_status = state
                         .last_outcome
                         .as_ref()
-                        .map(|o| terminal_status_for_stop_reason(o.stop_reason))
-                        .unwrap_or(TerminalRunStatus::Completed);
+                        .map_or(TerminalRunStatus::Completed, |o| {
+                            terminal_status_for_stop_reason(o.stop_reason)
+                        });
                     self.store.finish_run(&lease, final_status, None).await?;
                     self.emit_lifecycle(&state);
                     self.events.emit(RuntimeEvent::CommandSettled {
@@ -714,6 +720,17 @@ impl<S: AgentStore + 'static> SessionRuntime<S> {
     ///
     /// Returns any [`StoreError`] propagated from [`Self::serve_session_with_outcome`] (such as
     /// [`StoreError::StaleFence`] or backend persistence errors).
+    #[tracing::instrument(
+        name = "allen_runtime.run_once",
+        skip_all,
+        fields(
+            tenant = lease.tenant_id().as_str(),
+            session = lease.session_id().as_str(),
+            run = lease.run_id().as_str(),
+            model = %options.model_id,
+            protocol = ?options.protocol
+        )
+    )]
     pub async fn run_once(
         &self,
         lease: LeaseToken,

@@ -12,8 +12,8 @@ use allen_types::money::{MicroUsd, SettledCost, TokenUsage};
 use allen_types::residency::ProviderPolicy;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
 use std::num::NonZeroU32;
+use thiserror::Error;
 
 const MAX_JSON_DEPTH: usize = 128;
 const DEFAULT_MAX_OUTPUT_TOKENS: u64 = 4_096;
@@ -45,7 +45,8 @@ impl RequestBody {
 }
 
 /// HTTP error response returned by a [`RequestHook`] to abort dispatch before hitting upstream.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+#[error("HTTP {status} ({code}): {message}")]
 pub struct HookRejection {
     /// HTTP status code written back to the client (for example `400` or `403`).
     pub status: u16,
@@ -66,14 +67,6 @@ impl HookRejection {
         }
     }
 }
-
-impl fmt::Display for HookRejection {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "HTTP {} ({}): {}", self.status, self.code, self.message)
-    }
-}
-
-impl std::error::Error for HookRejection {}
 
 /// Mutable request context inspected or rewritten by [`RequestHook`] before upstream dispatch.
 #[derive(Clone, Debug, PartialEq)]
@@ -187,27 +180,18 @@ pub struct PreparedChatRequest {
 }
 
 /// Validation error returned by [`rewrite_chat_completions_request`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum RequestRewriteError {
     /// The body was malformed JSON or was not a top-level JSON object.
+    #[error("{0}")]
     InvalidJson(String),
     /// The caller supplied a top-level key listed in [`RequestRewritePolicy::forbidden_request_keys`].
+    #[error("forbidden request key {0:?}")]
     ForbiddenKey(String),
     /// The `"model"` field was missing, empty, or outside [`RequestRewritePolicy::allowed_models`].
+    #[error("model {0:?} is not allowed")]
     ModelNotAllowed(String),
 }
-
-impl fmt::Display for RequestRewriteError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidJson(msg) => f.write_str(msg),
-            Self::ForbiddenKey(key) => write!(f, "forbidden request key {key:?}"),
-            Self::ModelNotAllowed(model) => write!(f, "model {model:?} is not allowed"),
-        }
-    }
-}
-
-impl std::error::Error for RequestRewriteError {}
 
 /// Answering provider, normalized token usage, and optional provider-reported cost extracted
 /// from a chat-completions JSON response or SSE stream.

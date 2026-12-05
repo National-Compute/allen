@@ -39,6 +39,11 @@ use tokio::sync::{mpsc, watch};
 
 impl<S: AgentStore + 'static> SessionRuntime<S> {
     #[allow(clippy::too_many_arguments)]
+    #[tracing::instrument(
+        name = "allen_runtime.execute_turn_loop",
+        skip_all,
+        fields(session = lease.session_id().as_str(), run = lease.run_id().as_str(), delivery = ?initial_behavior)
+    )]
     pub(super) async fn execute_turn_loop(
         &self,
         lease: &LeaseToken,
@@ -216,6 +221,16 @@ impl<S: AgentStore + 'static> SessionRuntime<S> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[tracing::instrument(
+        name = "allen_runtime.turn_loop_body",
+        skip_all,
+        fields(
+            session = lease.session_id().as_str(),
+            run = lease.run_id().as_str(),
+            initial_turns = initial_turns_completed,
+            pending_tools = initial_pending_tool_calls.len()
+        )
+    )]
     pub(super) async fn run_turn_loop_body(
         &self,
         lease: &LeaseToken,
@@ -467,14 +482,13 @@ impl<S: AgentStore + 'static> SessionRuntime<S> {
                         maybe_ev = stream.next() => {
                             let Some(ev) = maybe_ev else { break; };
                             match ev {
-                                StreamEvent::Start => {}
+                                StreamEvent::Start | StreamEvent::ToolCallDelta { .. } => {}
                                 StreamEvent::TextDelta(delta) => {
                                     self.events.emit(RuntimeEvent::TextDelta { delta });
                                 }
                                 StreamEvent::ThinkingDelta(delta) => {
                                     self.events.emit(RuntimeEvent::ThinkingDelta { delta });
                                 }
-                                StreamEvent::ToolCallDelta { .. } => {}
                                 StreamEvent::Done(resp) => {
                                     attempt_resp = Some(resp);
                                 }

@@ -9,6 +9,7 @@ use allen_types::ids::{ScopeEpochs, SessionRevision};
 use allen_types::lifecycle::{SessionLifecycleState, TurnState};
 use allen_types::money::MicroUsd;
 
+#[allow(clippy::needless_pass_by_value)]
 fn assert_json_roundtrip<T>(value: &T, expected: serde_json::Value)
 where
     T: serde::Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug,

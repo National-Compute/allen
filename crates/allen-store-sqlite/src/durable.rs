@@ -6,7 +6,7 @@
 //! - [`SESSIONS_INDEX_DB_FILE`] (`sessions_index.sqlite`): wire-envelope metadata including
 //!   session catalog rows, drafts, idempotent command receipts, and chat upload receipts.
 
-use crate::{JournalMode, SqliteAgentStore, SqliteStoreConfig};
+use crate::{JournalMode, SqliteAgentStore, SqliteStoreConfig, StoreError};
 use allen_protocol::admission::{AuthenticatedClient, CurrentAuthority, preflight};
 pub use allen_protocol::authority::{
     AdmittedCommand, AuthorityFuture, SessionAuthorityPort, SessionState, default_capabilities,
@@ -30,6 +30,28 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
+use thiserror::Error;
+
+/// Failure returned by [`AuthorityDatabases`] operations.
+#[non_exhaustive]
+#[derive(Debug, Error)]
+pub enum DurableStoreError {
+    /// Opening or configuring the SQLite database failed.
+    #[error("{0}")]
+    StoreConfig(String),
+    /// Store-level persistence failure from [`SqliteAgentStore`].
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    /// SQLite query or pool error on `sessions_index.sqlite`.
+    #[error("sqlite index query failed: {0}")]
+    Sqlx(#[from] sqlx::Error),
+    /// Persisted row data failed domain identifier validation.
+    #[error("invalid persisted index data: {0}")]
+    InvalidData(String),
+    /// Filesystem I/O failure.
+    #[error("durable store I/O failed: {0}")]
+    Io(#[from] std::io::Error),
+}
 
 /// Filename of the unified `SqliteAgentStore` database inside a server's private root.
 pub const SESSIONS_DB_FILE: &str = "sessions.sqlite";
@@ -130,36 +152,32 @@ impl AuthorityDatabases {
     ///
     /// # Errors
     ///
-    /// Returns an error if either SQLite file cannot be opened or its schema migration fails.
-    pub fn open(root: &Path) -> Pin<Box<dyn Future<Output = Result<Self, String>> + Send>> {
-        let root_owned = root.to_path_buf();
-        Box::pin(async move {
-            let store_path = root_owned.join(SESSIONS_DB_FILE);
-            let cfg = SqliteStoreConfig::try_new(store_path)
-                .map_err(|e| format!("sqlite store config: {e}"))?
-                .with_journal_mode(JournalMode::Wal);
-            let agent_store = SqliteAgentStore::connect_and_migrate(cfg)
-                .await
-                .map_err(|e| format!("open SqliteAgentStore: {e}"))?;
+    /// Returns [`DurableStoreError`] if either SQLite file cannot be opened or its schema
+    /// migration fails.
+    #[tracing::instrument(name = "allen_sqlite.authority_open", skip_all)]
+    pub async fn open(root: &Path) -> Result<Self, DurableStoreError> {
+        let store_path = root.join(SESSIONS_DB_FILE);
+        let cfg = SqliteStoreConfig::try_new(store_path)
+            .map_err(|e| DurableStoreError::StoreConfig(format!("sqlite store config: {e}")))?
+            .with_journal_mode(JournalMode::Wal);
+        let agent_store = SqliteAgentStore::connect_and_migrate(cfg).await?;
 
-            let index_path = root_owned.join(SESSIONS_INDEX_DB_FILE);
-            let index_pool = open_index_pool(index_path.clone()).await?;
-            for stmt in INDEX_SCHEMA
-                .split(';')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                sqlx::query(stmt)
-                    .execute(&index_pool)
-                    .await
-                    .map_err(|e| format!("migrate sessions_index.sqlite: {e}"))?;
-            }
-            Ok(Self {
-                root: root_owned,
-                agent_store: Arc::new(agent_store),
-                index_path,
-                index_pool,
-            })
+        let index_path = root.join(SESSIONS_INDEX_DB_FILE);
+        let index_pool = open_index_pool(index_path.clone())
+            .await
+            .map_err(DurableStoreError::StoreConfig)?;
+        for stmt in INDEX_SCHEMA
+            .split(';')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            sqlx::query(stmt).execute(&index_pool).await?;
+        }
+        Ok(Self {
+            root: root.to_path_buf(),
+            agent_store: Arc::new(agent_store),
+            index_path,
+            index_pool,
         })
     }
 
@@ -167,23 +185,18 @@ impl AuthorityDatabases {
     ///
     /// # Errors
     ///
-    /// Returns an error if the SQLite query fails or a stored ID fails validation.
-    pub fn list_session_ids(
-        &self,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<SessionId>, String>> + Send>> {
-        let pool = self.index_pool.clone();
-        Box::pin(async move {
-            let rows = sqlx::query("SELECT session_id FROM sessions_meta ORDER BY session_id ASC")
-                .fetch_all(&pool)
-                .await
-                .map_err(|e| format!("list sessions: {e}"))?;
-            let mut ids = Vec::with_capacity(rows.len());
-            for row in rows {
-                let raw: String = row.try_get(0).map_err(|e| e.to_string())?;
-                ids.push(SessionId::new(raw)?);
-            }
-            Ok(ids)
-        })
+    /// Returns [`DurableStoreError`] if the SQLite query fails or a stored ID fails validation.
+    #[tracing::instrument(name = "allen_sqlite.list_session_ids", skip_all)]
+    pub async fn list_session_ids(&self) -> Result<Vec<SessionId>, DurableStoreError> {
+        let rows = sqlx::query("SELECT session_id FROM sessions_meta ORDER BY session_id ASC")
+            .fetch_all(&self.index_pool)
+            .await?;
+        let mut ids = Vec::with_capacity(rows.len());
+        for row in rows {
+            let raw: String = row.try_get(0)?;
+            ids.push(SessionId::new(raw).map_err(DurableStoreError::InvalidData)?);
+        }
+        Ok(ids)
     }
 }
 
@@ -260,7 +273,9 @@ impl ActorSessionStore {
         let root_owned = root.to_path_buf();
         let epoch_owned = epoch.to_owned();
         Box::pin(async move {
-            let dbs = AuthorityDatabases::open(&root_owned).await?;
+            let dbs = AuthorityDatabases::open(&root_owned)
+                .await
+                .map_err(|e| e.to_string())?;
             Self::create_in_dbs(
                 dbs,
                 id,
@@ -312,6 +327,7 @@ impl ActorSessionStore {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[tracing::instrument(name = "allen_sqlite.actor_create", skip_all, fields(session = id.as_str()))]
     async fn create_in_dbs(
         dbs: AuthorityDatabases,
         id: SessionId,
@@ -420,6 +436,7 @@ impl ActorSessionStore {
         Box::pin(async move { Self::open_inner(dbs, id, epoch).await })
     }
 
+    #[tracing::instrument(name = "allen_sqlite.actor_open", skip_all, fields(session = id.as_str()))]
     async fn open_inner(
         dbs: AuthorityDatabases,
         id: SessionId,
@@ -527,7 +544,7 @@ impl ActorSessionStore {
             .await
         {
             let leaf = entries.last().map(|e| e.entry_id.as_str().to_owned());
-            state.native_state.selected_leaf = leaf.clone();
+            state.native_state.selected_leaf.clone_from(&leaf);
             state.authority.guard.selected_leaf = leaf.and_then(|id| EntryId::new(id).ok());
             for entry in entries {
                 if let Some(rec) = project_core_entry(&entry) {
@@ -540,21 +557,25 @@ impl ActorSessionStore {
     }
 
     /// Returns the shared [`SqliteAgentStore`] backing this session's transcript and leases.
+    #[must_use]
     pub fn agent_store(&self) -> Arc<SqliteAgentStore> {
         Arc::clone(&self.dbs.agent_store)
     }
 
     /// Returns the validated `allen_types` tenant ID (`org_id` or `"local"`).
+    #[must_use]
     pub fn core_tenant_id(&self) -> CoreTenantId {
         self.state.core_tenant_id()
     }
 
     /// Returns the validated `allen_types` session ID corresponding to this store.
+    #[must_use]
     pub fn core_session_id(&self) -> CoreSessionId {
         self.state.core_session_id()
     }
 
     /// Returns a shared reference to the in-memory [`SessionState`].
+    #[must_use]
     pub fn state(&self) -> &SessionState {
         &self.state
     }
@@ -565,11 +586,13 @@ impl ActorSessionStore {
     }
 
     /// Clones this session's current [`SessionCatalogEntry`].
+    #[must_use]
     pub fn catalog_entry(&self) -> SessionCatalogEntry {
         self.state.catalog_entry()
     }
 
     /// Returns the current [`ReplayCursor`] for the main session projection.
+    #[must_use]
     pub fn cursor(&self) -> ReplayCursor {
         ReplayCursor {
             projection_id: ProjectionId::new("session:main").expect("valid projection id"),
@@ -580,6 +603,7 @@ impl ActorSessionStore {
     }
 
     /// Computes the current [`Capability`] list for this session's lifecycle and pending gates.
+    #[must_use]
     pub fn current_capabilities(&self) -> Vec<Capability> {
         derive_capabilities(
             &self.state.catalog.lifecycle,
@@ -600,6 +624,12 @@ impl ActorSessionStore {
     }
 
     /// Builds a complete wire [`Snapshot`] from the current guard, cursor, capabilities, and facts.
+    #[must_use]
+    #[tracing::instrument(
+        name = "allen_sqlite.snapshot",
+        skip_all,
+        fields(facts_count = self.state.facts.len())
+    )]
     pub fn snapshot(&self) -> Snapshot {
         Snapshot {
             version: VERSION,
@@ -632,6 +662,7 @@ impl ActorSessionStore {
     /// # Errors
     ///
     /// Returns an error if the SQLite update fails.
+    #[tracing::instrument(name = "allen_sqlite.bump_revision", skip_all)]
     pub async fn bump_revision(&mut self) -> Result<Counter, String> {
         let next = Counter(self.state.authority.guard.revision.0 + 1);
         let now = wall_millis();
@@ -661,6 +692,7 @@ impl ActorSessionStore {
     /// # Errors
     ///
     /// Returns an error if the SQLite update fails.
+    #[tracing::instrument(name = "allen_sqlite.persist_lifecycle", skip_all)]
     pub async fn persist_lifecycle(&mut self, lifecycle: SessionLifecycle) -> Result<(), String> {
         let label = match lifecycle {
             SessionLifecycle::Draft => "draft",
@@ -682,6 +714,7 @@ impl ActorSessionStore {
     /// # Errors
     ///
     /// Returns an error if the SQLite update fails.
+    #[tracing::instrument(name = "allen_sqlite.persist_title", skip_all)]
     pub async fn persist_title(&mut self, title: String) -> Result<(), String> {
         self.state.catalog.title = PublicText(title.clone());
         sqlx::query("UPDATE sessions_meta SET title = ?1 WHERE session_id = ?2")
@@ -850,6 +883,11 @@ impl ActorSessionStore {
         self.store_receipt(receipt, &digest).await
     }
 
+    #[tracing::instrument(
+        name = "allen_sqlite.store_receipt",
+        skip_all,
+        fields(command_id = receipt.command_id.as_str())
+    )]
     async fn store_receipt(
         &mut self,
         receipt: &WireCommandReceipt,
@@ -988,7 +1026,7 @@ impl ActorSessionStore {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::needless_pass_by_value)]
 fn build_initial_state(
     session_id: SessionId,
     tenant_id: TenantId,

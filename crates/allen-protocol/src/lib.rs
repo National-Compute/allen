@@ -20,18 +20,8 @@ pub mod native_history;
 pub mod protocol;
 pub mod workspace_browse;
 
+pub use allen_types::text::hex_lower;
 use sha2::{Digest as _, Sha256};
-
-/// Formats `bytes` as lowercase hexadecimal ASCII without separators.
-#[must_use]
-pub fn hex_lower(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        let _ = write!(&mut out, "{b:02x}");
-    }
-    out
-}
 
 /// Computes the lowercase 64-character hex SHA-256 [`contracts::Digest`] of `bytes`.
 ///

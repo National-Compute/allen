@@ -45,8 +45,10 @@
 //!
 //! | Feature | Default | Description |
 //! | --- | --- | --- |
-//! | `default` | Yes (empty) | Builds every harness module with zero JSON Schema codegen dependencies. |
+//! | `default` | Yes (empty) | Builds every harness module with zero JSON Schema, subscriber, or profiler dependencies. |
+//! | `profiling` | No | Enables `allen-runtime/profiling` (`tracing-subscriber` initialization helper). |
 //! | `schemars` | No | Derives `schemars::JsonSchema` on [`prompt::SessionMode`], [`tools::TodoItem`], and [`tools::TodoStatus`], and enables `allen-types/schemars`, `allen-policy/schemars`, `allen-protocol/schemars`, and `allen-runtime/schemars`. |
+//! | `tracy` | No | Enables `profiling` plus `allen-runtime/tracy` and `allen-http/tracy` for live Tracy capture. |
 //!
 //! # Module Map
 //!

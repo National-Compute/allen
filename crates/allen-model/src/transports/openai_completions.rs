@@ -205,7 +205,7 @@ pub(super) async fn stream_openai_completions_live(
                             let entry = tool_calls.entry(idx).or_default();
                             let id_opt = tc.get("id").and_then(|v| v.as_str()).map(str::to_owned);
                             if let Some(ref id) = id_opt {
-                                entry.0 = id.clone();
+                                entry.0.clone_from(id);
                             }
                             let name_opt = tc
                                 .pointer("/function/name")
@@ -638,8 +638,7 @@ pub(super) fn parse_openai_completions_json(
                         .get("id")
                         .and_then(|v| v.as_str())
                         .filter(|s| !s.is_empty())
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| format!("call_{idx}"));
+                        .map_or_else(|| format!("call_{idx}"), str::to_owned);
                     let name = tc
                         .pointer("/function/name")
                         .and_then(|v| v.as_str())

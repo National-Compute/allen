@@ -23,23 +23,26 @@ use allen_model::provider::WireProtocol;
 use allen_types::secret::{SecretError, SecretString};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
-use std::fmt;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use thiserror::Error;
 
 #[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::DirBuilderExt;
 
 /// Failure returned by [`AuthFileStore`] and [`ProfileModelCatalog`] file operations.
 #[non_exhaustive]
-#[derive(Debug)]
+#[derive(Debug, Error)]
 pub enum ProfileStoreError {
     /// A provider identifier failed [`ProviderKey::try_new`] validation.
+    #[error("provider key must be non-empty and contain no whitespace or control characters")]
     InvalidProviderKey,
     /// A credential value failed [`SecretString`] validation.
-    InvalidSecret(SecretError),
+    #[error(transparent)]
+    InvalidSecret(#[from] SecretError),
     /// Creating the parent profile directory with `0700` permissions failed.
+    #[error("failed to create directory {}: {source}", .path.display())]
     CreateDir {
         /// Directory path that could not be created.
         path: PathBuf,
@@ -47,6 +50,7 @@ pub enum ProfileStoreError {
         source: std::io::Error,
     },
     /// Reading, creating, writing, syncing, or renaming a profile file failed.
+    #[error("failed to {operation} {}: {source}", .path.display())]
     Io {
         /// Short name of the failed filesystem operation (for example, `"read"` or `"sync"`).
         operation: &'static str,
@@ -56,6 +60,7 @@ pub enum ProfileStoreError {
         source: std::io::Error,
     },
     /// An existing profile JSON file could not be parsed as valid JSON.
+    #[error("invalid JSON in {}: {source}", .path.display())]
     InvalidJson {
         /// Path to the malformed JSON file.
         path: PathBuf,
@@ -63,62 +68,19 @@ pub enum ProfileStoreError {
         source: serde_json::Error,
     },
     /// An existing profile JSON file parsed as a non-object value (such as an array or primitive).
+    #[error("{} must contain a JSON object", .path.display())]
     NonObjectJson {
         /// Path to the file whose top-level JSON value was not an object.
         path: PathBuf,
     },
     /// Serializing updated profile data to pretty JSON failed.
+    #[error("failed to encode {target}: {source}")]
     EncodeJson {
         /// Logical file name being serialized (for example, `"auth.json"`).
         target: &'static str,
         /// Underlying `serde_json` serialization error.
         source: serde_json::Error,
     },
-}
-
-impl fmt::Display for ProfileStoreError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidProviderKey => f.write_str(
-                "provider key must be non-empty and contain no whitespace or control characters",
-            ),
-            Self::InvalidSecret(err) => fmt::Display::fmt(err, f),
-            Self::CreateDir { path, source } => {
-                write!(f, "failed to create directory {}: {source}", path.display())
-            }
-            Self::Io {
-                operation,
-                path,
-                source,
-            } => write!(f, "failed to {operation} {}: {source}", path.display()),
-            Self::InvalidJson { path, source } => {
-                write!(f, "invalid JSON in {}: {source}", path.display())
-            }
-            Self::NonObjectJson { path } => {
-                write!(f, "{} must contain a JSON object", path.display())
-            }
-            Self::EncodeJson { target, source } => {
-                write!(f, "failed to encode {target}: {source}")
-            }
-        }
-    }
-}
-
-impl std::error::Error for ProfileStoreError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::InvalidSecret(err) => Some(err),
-            Self::CreateDir { source, .. } | Self::Io { source, .. } => Some(source),
-            Self::InvalidJson { source, .. } | Self::EncodeJson { source, .. } => Some(source),
-            Self::InvalidProviderKey | Self::NonObjectJson { .. } => None,
-        }
-    }
-}
-
-impl From<SecretError> for ProfileStoreError {
-    fn from(err: SecretError) -> Self {
-        Self::InvalidSecret(err)
-    }
 }
 
 fn ensure_private_dir(dir: &Path) -> Result<(), ProfileStoreError> {
@@ -146,38 +108,39 @@ fn ensure_private_dir(dir: &Path) -> Result<(), ProfileStoreError> {
 }
 
 pub(crate) fn write_atomic_private(path: &Path, bytes: &[u8]) -> Result<(), ProfileStoreError> {
-    if let Some(parent) = path.parent() {
-        ensure_private_dir(parent)?;
-    }
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-    let mut opts = OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    opts.mode(0o600);
-    let mut file = opts.open(&tmp).map_err(|source| ProfileStoreError::Io {
-        operation: "create temp file",
-        path: tmp.clone(),
-        source,
-    })?;
-    file.write_all(bytes)
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    ensure_private_dir(parent)?;
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".allen-tmp-")
+        .tempfile_in(parent)
         .map_err(|source| ProfileStoreError::Io {
-            operation: "write",
-            path: tmp.clone(),
+            operation: "create temp file",
+            path: parent.to_path_buf(),
             source,
         })?;
-    file.sync_all().map_err(|source| ProfileStoreError::Io {
-        operation: "sync",
-        path: tmp.clone(),
-        source,
-    })?;
-    drop(file);
-    #[cfg(unix)]
-    let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
-    fs::rename(&tmp, path).map_err(|source| ProfileStoreError::Io {
+    tmp.as_file_mut()
+        .write_all(bytes)
+        .map_err(|source| ProfileStoreError::Io {
+            operation: "write",
+            path: tmp.path().to_path_buf(),
+            source,
+        })?;
+    tmp.as_file()
+        .sync_all()
+        .map_err(|source| ProfileStoreError::Io {
+            operation: "sync",
+            path: tmp.path().to_path_buf(),
+            source,
+        })?;
+    tmp.persist(path).map_err(|err| ProfileStoreError::Io {
         operation: "rename into",
         path: path.to_path_buf(),
-        source,
-    })
+        source: err.error,
+    })?;
+    Ok(())
 }
 
 /// Atomic `0600` JSON store for `<agent_dir>/auth.json` with an optional read fallback.
@@ -268,6 +231,7 @@ impl AuthFileStore {
     /// - [`ProfileStoreError::Io`] on filesystem read failures.
     /// - [`ProfileStoreError::InvalidJson`] or [`ProfileStoreError::NonObjectJson`] when
     ///   an existing file is corrupt.
+    #[tracing::instrument(name = "allen_credentials.auth_file_read", skip_all, fields(provider))]
     pub fn read(&self, provider: &str) -> Result<Option<Value>, ProfileStoreError> {
         let key =
             ProviderKey::try_new(provider).map_err(|_| ProfileStoreError::InvalidProviderKey)?;
@@ -342,6 +306,11 @@ impl AuthFileStore {
     ///   existing primary file is corrupt.
     /// - [`ProfileStoreError::CreateDir`], [`ProfileStoreError::EncodeJson`], or
     ///   [`ProfileStoreError::Io`] if persisting the updated file fails.
+    #[tracing::instrument(
+        name = "allen_credentials.auth_file_write",
+        skip_all,
+        fields(provider = provider.as_str())
+    )]
     pub fn write_api_key(
         &self,
         provider: &ProviderKey,
@@ -380,6 +349,11 @@ impl AuthFileStore {
     /// [`ProfileStoreError::NonObjectJson`], [`ProfileStoreError::EncodeJson`],
     /// [`ProfileStoreError::CreateDir`], or [`ProfileStoreError::Io`] on validation, parse,
     /// or write failures.
+    #[tracing::instrument(
+        name = "allen_credentials.auth_file_remove",
+        skip_all,
+        fields(provider)
+    )]
     pub fn remove(&self, provider: &str) -> Result<bool, ProfileStoreError> {
         let key =
             ProviderKey::try_new(provider).map_err(|_| ProfileStoreError::InvalidProviderKey)?;
@@ -564,6 +538,11 @@ impl ProfileModelCatalog {
     /// Returns [`ProfileStoreError::CreateDir`], [`ProfileStoreError::EncodeJson`], or
     /// [`ProfileStoreError::Io`] if creating `agent_dir`, serializing JSON, or atomically
     /// writing either catalog file fails.
+    #[tracing::instrument(
+        name = "allen_credentials.prune_and_merge_models",
+        skip_all,
+        fields(provider = provider.as_str(), incoming_count = records.len())
+    )]
     pub fn prune_and_merge_provider(
         agent_dir: &Path,
         provider: NativeProviderId,
@@ -667,12 +646,10 @@ fn parse_loose_record(val: &Value, default_provider: Option<&str>) -> Option<Cat
         return None;
     }
     let native = NativeProviderId::from_alias(provider);
-    let default_api = native
-        .map(|p| p.spec().api)
-        .unwrap_or(WireProtocol::OpenAiCompletions);
-    let default_base = native
-        .map(|p| p.spec().default_base_url)
-        .unwrap_or("https://openrouter.ai/api/v1");
+    let default_api = native.map_or(WireProtocol::OpenAiCompletions, |p| p.spec().api);
+    let default_base = native.map_or("https://openrouter.ai/api/v1", |p| {
+        p.spec().default_base_url
+    });
     let api = match obj.get("api") {
         Some(v) => {
             let raw = v.as_str()?.trim();
@@ -700,16 +677,15 @@ fn parse_loose_record(val: &Value, default_provider: Option<&str>) -> Option<Cat
         .get("reasoning")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let input = obj
-        .get("input")
-        .and_then(Value::as_array)
-        .map(|arr| {
+    let input = obj.get("input").and_then(Value::as_array).map_or_else(
+        || vec!["text".to_owned()],
+        |arr| {
             arr.iter()
                 .filter_map(Value::as_str)
                 .map(str::to_owned)
                 .collect()
-        })
-        .unwrap_or_else(|| vec!["text".to_owned()]);
+        },
+    );
     let cost = obj
         .get("cost")
         .and_then(|c| serde_json::from_value(c.clone()).ok())
@@ -745,11 +721,8 @@ mod tests {
 
     #[test]
     fn auth_file_store_propagates_corrupt_json_and_round_trips_secret() {
-        let dir =
-            std::env::temp_dir().join(format!("allen-auth-store-test-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let auth_path = dir.join("auth.json");
+        let dir = tempfile::tempdir().unwrap();
+        let auth_path = dir.path().join("auth.json");
         let store = AuthFileStore::file(&auth_path);
 
         // Missing file -> Ok(None)
@@ -771,18 +744,13 @@ mod tests {
         assert_eq!(read_back.expose_secret(), "sk-test-123");
         assert!(store.remove("openai").unwrap());
         assert_eq!(store.read_api_key("openai").unwrap(), None);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn profile_model_catalog_enforces_strict_provider_resolve_and_reports_source() {
-        let dir =
-            std::env::temp_dir().join(format!("allen-catalog-store-test-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let dir = tempfile::tempdir().unwrap();
 
-        let fallback = ProfileModelCatalog::load_authoritative(&dir);
+        let fallback = ProfileModelCatalog::load_authoritative(dir.path());
         assert_eq!(fallback.source, CatalogSource::BuiltinFallback);
 
         // Strict provider match must NOT fall back across providers
@@ -808,27 +776,22 @@ mod tests {
         // Persisting provider records switches source to ProfileFiles
         let openai_models = builtin_fallback_models(NativeProviderId::OpenAi);
         let written = ProfileModelCatalog::prune_and_merge_provider(
-            &dir,
+            dir.path(),
             NativeProviderId::OpenAi,
             &openai_models,
         )
         .unwrap();
         assert_eq!(written, openai_models.len());
 
-        let loaded = ProfileModelCatalog::load_authoritative(&dir);
+        let loaded = ProfileModelCatalog::load_authoritative(dir.path());
         assert_eq!(loaded.source, CatalogSource::ProfileFiles);
         assert!(loaded.catalog.resolve("openai", "gpt-5").is_some());
         assert!(loaded.catalog.resolve("anthropic", "gpt-5").is_none());
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn prune_and_merge_provider_preserves_builtin_and_prior_pricing() {
-        let dir =
-            std::env::temp_dir().join(format!("allen-catalog-pricing-test-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let dir = tempfile::tempdir().unwrap();
 
         // Seed a previously-priced custom OpenAI model so a later zero-cost live sync cannot wipe it.
         let seeded = vec![CatalogModelRecord {
@@ -848,8 +811,12 @@ mod tests {
             context_window: 256_000,
             max_tokens: 32_768,
         }];
-        ProfileModelCatalog::prune_and_merge_provider(&dir, NativeProviderId::OpenAi, &seeded)
-            .unwrap();
+        ProfileModelCatalog::prune_and_merge_provider(
+            dir.path(),
+            NativeProviderId::OpenAi,
+            &seeded,
+        )
+        .unwrap();
 
         // Simulate a live sync returning zero-cost records and placeholder default limits.
         let live_zero_cost = vec![
@@ -879,13 +846,13 @@ mod tests {
             },
         ];
         ProfileModelCatalog::prune_and_merge_provider(
-            &dir,
+            dir.path(),
             NativeProviderId::OpenAi,
             &live_zero_cost,
         )
         .unwrap();
 
-        let loaded = ProfileModelCatalog::load_authoritative(&dir);
+        let loaded = ProfileModelCatalog::load_authoritative(dir.path());
         let gpt5 = loaded.catalog.resolve("openai", "gpt-5").unwrap();
         assert_eq!(gpt5.cost.input, 1.25);
         assert_eq!(gpt5.cost.output, 10.0);
@@ -898,7 +865,5 @@ mod tests {
             .unwrap();
         assert_eq!(custom.cost.input, 4.5);
         assert_eq!(custom.cost.output, 12.0);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 }

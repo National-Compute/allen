@@ -37,6 +37,11 @@ pub(crate) enum CompactionMode {
 /// Projects `branch` and `prompt` into provider-ready [`Message`]s while honoring the latest
 /// [`SessionEntryPayload::CompactionSummary`], enforcing `ToolCall`/`ToolResult` pairing, and
 /// ensuring providers never receive an empty or assistant-leading post-compaction transcript.
+#[tracing::instrument(
+    name = "allen_runtime.project_branch",
+    skip_all,
+    fields(entry_count = branch.len())
+)]
 pub(crate) fn project_branch_messages(
     branch: &[SessionEntry],
     prompt: &PromptPrefix,
@@ -62,8 +67,7 @@ pub(crate) fn project_branch_messages(
         branch
             .iter()
             .position(|e| &e.entry_id == summarizes_up_to)
-            .map(|pos| pos + 1)
-            .unwrap_or(comp_idx + 1)
+            .map_or(comp_idx + 1, |pos| pos + 1)
     } else {
         0
     };
@@ -171,6 +175,11 @@ pub(crate) fn project_branch_messages(
 /// Builds a non-destructive [`SessionEntryPayload::CompactionSummary`] entry for `branch`
 /// according to `mode`, preserving tool-call batch boundaries and folding forward any earlier
 /// summary text.
+#[tracing::instrument(
+    name = "allen_runtime.compact_branch",
+    skip_all,
+    fields(session = lease.session_id().as_str(), entry_count = branch.len(), mode = ?mode)
+)]
 pub(crate) async fn build_compaction_entry(
     lease: &LeaseToken,
     branch: &[SessionEntry],
@@ -189,8 +198,7 @@ pub(crate) async fn build_compaction_entry(
     });
     let start_idx = prev_summary
         .and_then(|(id, _)| branch.iter().position(|e| &e.entry_id == id))
-        .map(|idx| idx + 1)
-        .unwrap_or(0);
+        .map_or(0, |idx| idx + 1);
     let uncompacted: Vec<SessionEntry> = branch[start_idx..]
         .iter()
         .filter(|e| !matches!(e.payload, SessionEntryPayload::CompactionSummary { .. }))
@@ -289,8 +297,7 @@ pub(crate) async fn build_compaction_entry(
     let to_summarize = &uncompacted[..compact_count];
     let summarizes_up_to = to_summarize
         .last()
-        .map(|e| e.entry_id.clone())
-        .unwrap_or_else(|| last_id.clone());
+        .map_or_else(|| last_id.clone(), |e| e.entry_id.clone());
 
     let base_summary = if let Some(custom) = options
         .compaction

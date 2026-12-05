@@ -39,8 +39,9 @@
 use crate::ids::{CommandId, EntryId, RunId, SessionId, SessionRevision, TenantId};
 use crate::money::{CostBasis, MicroUsd, TokenUsage};
 use serde::{Deserialize, Serialize};
-use std::fmt;
 use std::str::FromStr;
+use strum::VariantArray as _;
+use thiserror::Error;
 
 /// Execution mode governing a session's workspace isolation and role framing.
 ///
@@ -506,23 +507,29 @@ pub enum SessionCommandBody {
 }
 
 /// Error returned by [`FromStr`] when parsing an unrecognized [`RunStatus`] string.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+#[error("unknown run status '{0}'")]
 pub struct ParseRunStatusError(
     /// The unrecognized input string that failed to parse as a [`RunStatus`].
     pub String,
 );
 
-impl fmt::Display for ParseRunStatusError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "unknown run status '{}'", self.0)
-    }
-}
-
-impl std::error::Error for ParseRunStatusError {}
-
 /// Persisted execution status of an agent run.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Hash,
+    Serialize,
+    Deserialize,
+    strum::IntoStaticStr,
+    strum::Display,
+    strum::VariantArray,
+)]
 #[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
 pub enum RunStatus {
     /// Run is durably queued and waiting for a worker lease.
     Queued,
@@ -543,16 +550,8 @@ pub enum RunStatus {
 impl RunStatus {
     /// Returns the canonical `snake_case` wire representation of this status.
     #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Queued => "queued",
-            Self::Running => "running",
-            Self::WaitingApproval => "waiting_approval",
-            Self::Parked => "parked",
-            Self::Completed => "completed",
-            Self::Failed => "failed",
-            Self::Cancelled => "cancelled",
-        }
+    pub fn as_str(self) -> &'static str {
+        self.into()
     }
 
     /// Parses a canonical `snake_case` string into a [`RunStatus`], returning `None` if unrecognized.
@@ -567,22 +566,7 @@ impl RunStatus {
     /// ```
     #[must_use]
     pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "queued" => Some(Self::Queued),
-            "running" => Some(Self::Running),
-            "waiting_approval" => Some(Self::WaitingApproval),
-            "parked" => Some(Self::Parked),
-            "completed" => Some(Self::Completed),
-            "failed" => Some(Self::Failed),
-            "cancelled" => Some(Self::Cancelled),
-            _ => None,
-        }
-    }
-}
-
-impl fmt::Display for RunStatus {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+        Self::VARIANTS.iter().copied().find(|s| s.as_str() == value)
     }
 }
 

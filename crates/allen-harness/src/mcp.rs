@@ -160,6 +160,7 @@ pub async fn load_profile_mcp_tools(agent_dir: &Path, user_id: Option<&str>) -> 
 /// let _ = std::fs::remove_dir_all(&dir);
 /// # });
 /// ```
+#[tracing::instrument(name = "allen_harness.load_mcp_tools", skip_all)]
 pub async fn load_profile_mcp_tools_with_config(
     agent_dir: &Path,
     user_id: Option<&str>,
@@ -446,8 +447,10 @@ fn parse_tools_list_result(
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| format!("MCP tool {raw_name} from server {server_key}"));
+            .map_or_else(
+                || format!("MCP tool {raw_name} from server {server_key}"),
+                str::to_owned,
+            );
         let input_schema = match item.get("inputSchema") {
             Some(Value::Object(map)) => {
                 let mut normalized = map.clone();
@@ -512,14 +515,11 @@ fn format_mcp_call_output(result: &Value) -> ToolOutput {
 }
 
 fn truncate_utf8(s: &str, max_bytes: usize) -> (String, bool) {
-    if s.len() <= max_bytes {
-        return (s.to_owned(), false);
+    let (prefix, truncated) = allen_types::text::truncate_utf8_prefix(s, max_bytes);
+    if !truncated {
+        return (prefix.to_owned(), false);
     }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    (format!("{}…\n[truncated]", &s[..end]), true)
+    (format!("{prefix}…\n[truncated]"), true)
 }
 
 fn make_tool_declaration(full_name: String, item: &DiscoveredTool) -> ToolDeclaration {
@@ -567,7 +567,7 @@ impl fmt::Debug for HttpMcpClient {
             .field("server_key", &self.server_key)
             .field("url", &self.url)
             .field("headers_count", &self.headers.len())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -692,6 +692,11 @@ impl HttpMcpClient {
         }
     }
 
+    #[tracing::instrument(
+        name = "allen_harness.mcp_http_rpc",
+        skip_all,
+        fields(server = %self.server_key, method)
+    )]
     async fn rpc(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, String> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let payload = json!({
@@ -752,6 +757,11 @@ impl HttpMcpClient {
         .await;
     }
 
+    #[tracing::instrument(
+        name = "allen_harness.mcp_http_discover",
+        skip_all,
+        fields(server = %self.server_key)
+    )]
     async fn discover(&self) -> Result<Vec<DiscoveredTool>, String> {
         let _ = self
             .rpc("initialize", initialize_params(), DISCOVERY_TIMEOUT)
@@ -763,6 +773,11 @@ impl HttpMcpClient {
         parse_tools_list_result(&self.server_key, &list_result)
     }
 
+    #[tracing::instrument(
+        name = "allen_harness.mcp_http_call",
+        skip_all,
+        fields(server = %self.server_key, tool = raw_tool_name)
+    )]
     async fn call_tool(&self, raw_tool_name: &str, arguments: Value) -> Result<ToolOutput, String> {
         let args = match arguments {
             Value::Object(_) => arguments,
@@ -1119,7 +1134,7 @@ impl fmt::Debug for StdioMcpClient {
             .field("command", &self.command)
             .field("args_count", &self.args.len())
             .field("env_count", &self.env.len())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -1139,6 +1154,11 @@ impl StdioMcpClient {
         }
     }
 
+    #[tracing::instrument(
+        name = "allen_harness.mcp_stdio_discover",
+        skip_all,
+        fields(server = %self.server_key)
+    )]
     async fn discover(&self) -> Result<Vec<DiscoveredTool>, String> {
         let mut guard = self.process.lock().await;
         let mut proc =
@@ -1151,6 +1171,11 @@ impl StdioMcpClient {
         Ok(tools)
     }
 
+    #[tracing::instrument(
+        name = "allen_harness.mcp_stdio_call",
+        skip_all,
+        fields(server = %self.server_key, tool = raw_tool_name)
+    )]
     async fn call_tool(
         &self,
         raw_tool_name: &str,
@@ -1294,20 +1319,14 @@ mod tests {
     use super::*;
     use allen_http::EgressPolicy;
     use allen_policy::policy::{Allowlist, ExecutionRole, PolicyCeiling, StaticPolicyGate};
-    use std::path::PathBuf;
-    use std::time::{SystemTime, UNIX_EPOCH};
     use tokio::io::AsyncReadExt;
     use tokio::net::TcpListener;
 
-    fn scratch_dir(label: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
+    fn scratch_dir(label: &str) -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .prefix(&format!("allen-mcp-{label}-"))
+            .tempdir()
             .unwrap()
-            .as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("allen-mcp-{label}-{}-{nanos}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
     }
 
     async fn read_http_request(stream: &mut tokio::net::TcpStream) -> (String, Vec<u8>) {
@@ -1484,7 +1503,8 @@ mod tests {
             saw_methods
         });
 
-        let agent_dir = scratch_dir("http");
+        let temp = scratch_dir("http");
+        let agent_dir = temp.path();
         // Org config uses a stale token; personal config overrides the duplicate key.
         std::fs::write(
             agent_dir.join("mcp.json"),
@@ -1521,7 +1541,7 @@ mod tests {
             egress: EgressPolicy::AllowPrivateLoopback,
             ..SafeHttpConfig::default()
         };
-        let loaded = load_profile_mcp_tools_with_config(&agent_dir, Some("usr-1"), cfg).await;
+        let loaded = load_profile_mcp_tools_with_config(agent_dir, Some("usr-1"), cfg).await;
         assert!(
             loaded.warnings.is_empty(),
             "warnings: {:?}",
@@ -1567,13 +1587,12 @@ mod tests {
                 "tools/call"
             ]
         );
-
-        let _ = std::fs::remove_dir_all(&agent_dir);
     }
 
     #[tokio::test]
     async fn stdio_mcp_discovers_and_calls_tools_with_isolated_env() {
-        let agent_dir = scratch_dir("stdio");
+        let temp = scratch_dir("stdio");
+        let agent_dir = temp.path();
         let script = r#"
 while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
@@ -1608,7 +1627,7 @@ done
         )
         .unwrap();
 
-        let loaded = load_profile_mcp_tools(&agent_dir, None).await;
+        let loaded = load_profile_mcp_tools(agent_dir, None).await;
         assert!(
             loaded.warnings.is_empty(),
             "warnings: {:?}",
@@ -1643,8 +1662,6 @@ done
         let output = tool.execute(args, permit, gate, cancel).await;
         assert!(!output.is_error(), "unexpected error: {}", output.text());
         assert_eq!(output.text(), "declared=tok-9988");
-
-        let _ = std::fs::remove_dir_all(&agent_dir);
     }
 
     #[test]

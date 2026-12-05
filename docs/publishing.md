@@ -6,7 +6,7 @@ All 10 crates in this workspace publish to [crates.io](https://crates.io) at mat
 
 1. **Toolchain & targets:** Install the Rust toolchain pinned in [`rust-toolchain.toml`](../rust-toolchain.toml) along with `clippy`, `rustfmt`, and the `wasm32-unknown-unknown` target (`rustup target add wasm32-unknown-unknown`).
 2. **crates.io maintainer access (`tacryt-socryp`):** Ensure the local Cargo environment is authenticated as `tacryt-socryp` (via `cargo login` or an active token configured outside the repository) with `publish-new` and `publish-update` permissions. Never commit or paste credential files or tokens into repository files, logs, or CI definitions.
-3. **Clean release commit:** For real publishes (`--execute`), work from a clean `main` checkout matching the tagged release commit (for example `v1.0.0`).
+3. **Clean, tagged release commit on `main`:** Every crates.io release must have an explicit 1:1 correspondence with a Git commit on GitHub. For real publishes (`--execute`), check out a clean `main` commit, create and push an annotated Git tag `v<X.Y.Z>` pointing to `HEAD` (for example `v1.3.0`), and create the matching GitHub Release before publishing to crates.io. `scripts/publish-crates.sh --execute` fails closed if `v<X.Y.Z>` is missing locally, not pushed to `origin`, or points to a different commit than `HEAD`.
 
 ## Topological Publish Order
 
@@ -39,15 +39,21 @@ bash scripts/publish-crates.sh --verify-owner tacryt-socryp
 
 ## Executing a Release
 
-Run from a clean checkout on `main`:
+Run from a clean, tagged checkout on `main`:
 
 ```sh
+git checkout main
+git pull --ff-only origin main
+git tag -a v1.3.0 -m "Allen v1.3.0"
+git push origin v1.3.0
+gh release create v1.3.0 --verify-tag --title "Allen v1.3.0" --notes "Release notes..."
 bash scripts/publish-crates.sh --execute --verify-owner tacryt-socryp
 ```
 
 The script:
 
 - Verifies the working tree is clean (`git status --porcelain` is empty).
+- Verifies annotated/remote tag `v<VERSION>` exists on both the local checkout and `origin`, and matches `HEAD`.
 - Runs all preflight checks (`scripts/check-boundaries.sh`, `cargo fmt --all --check`, `cargo clippy`, `RUSTDOCFLAGS="-D warnings" cargo doc`, workspace tests, doctests, and `allen-store-sqlite` default-feature tests).
 - Queries `https://crates.io/api/v1/crates/<name>/<version>` so already-published crates are skipped idempotently.
 - Publishes unpublished crates via `cargo publish --locked -p <name>`.
@@ -88,9 +94,9 @@ Confirm each of the 10 crates is live, properly owned, and building documentatio
 for c in allen-types allen-http allen-policy allen-protocol allen-store \
          allen-model allen-store-sqlite allen-credentials allen-runtime allen-harness; do
   cargo owner --list "$c"
-  curl -sf -A "allen-release/verify" "https://crates.io/api/v1/crates/$c/1.0.0" >/dev/null
-  echo "OK: $c 1.0.0"
+  curl -sf -A "allen-release/verify" "https://crates.io/api/v1/crates/$c/1.3.0" >/dev/null
+  echo "OK: $c 1.3.0"
 done
 ```
 
-Also verify docs.rs builds once indexed (`https://docs.rs/crate/<name>/1.0.0`), which uses each crate's `[package.metadata.docs.rs]` (`all-features = true`).
+Also verify docs.rs builds once indexed (`https://docs.rs/crate/<name>/1.3.0`), which uses each crate's `[package.metadata.docs.rs]` (`all-features = true`).

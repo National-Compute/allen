@@ -30,30 +30,24 @@
 use serde::{Deserialize, Deserializer};
 use std::fmt;
 use std::str::FromStr;
+use thiserror::Error;
+use zeroize::Zeroizing;
 
 /// Error returned when a caller constructs a [`SecretString`] from invalid text.
 #[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
 pub enum SecretError {
     /// The supplied string is empty or contains only Unicode whitespace.
+    #[error("secret must not be empty or whitespace-only")]
     Empty,
     /// The supplied string contains an interior NUL (`'\0'`) byte.
+    #[error("secret must not contain NUL bytes")]
     ContainsNul,
 }
 
-impl fmt::Display for SecretError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Empty => f.write_str("secret must not be empty or whitespace-only"),
-            Self::ContainsNul => f.write_str("secret must not contain NUL bytes"),
-        }
-    }
-}
-
-impl std::error::Error for SecretError {}
-
 /// Validated non-empty secret string whose [`fmt::Debug`] and [`fmt::Display`]
-/// outputs are always `"[REDACTED]"`.
+/// outputs are always `"[REDACTED]"`, and whose underlying buffer is zeroized
+/// on drop via [`zeroize::Zeroizing`].
 ///
 /// `SecretString` enforces two invariants at construction and during Serde
 /// deserialization: the string contains at least one non-whitespace character
@@ -85,7 +79,7 @@ impl std::error::Error for SecretError {}
 /// # Ok::<(), SecretError>(())
 /// ```
 #[derive(Clone, PartialEq, Eq)]
-pub struct SecretString(String);
+pub struct SecretString(Zeroizing<String>);
 
 impl SecretString {
     /// Validates and wraps a non-empty secret string.
@@ -98,7 +92,7 @@ impl SecretString {
     /// Unicode whitespace, or [`SecretError::ContainsNul`] if `raw` contains
     /// an interior `'\0'` byte.
     pub fn try_new(raw: impl Into<String>) -> Result<Self, SecretError> {
-        let value = raw.into();
+        let value = Zeroizing::new(raw.into());
         if value.trim().is_empty() {
             return Err(SecretError::Empty);
         }
@@ -114,7 +108,7 @@ impl SecretString {
     /// the raw secret is required.
     #[must_use]
     pub fn expose_secret(&self) -> &str {
-        &self.0
+        self.0.as_str()
     }
 
     /// Returns the length of the underlying secret in UTF-8 bytes.

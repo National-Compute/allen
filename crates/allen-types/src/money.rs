@@ -13,6 +13,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
+use thiserror::Error;
 
 /// Number of microdollars in one US dollar (`$1.00 = 1_000_000 MicroUsd`).
 pub const MICRO_USD_PER_USD: u64 = 1_000_000;
@@ -43,33 +44,24 @@ pub const fn is_sub_floor_bypass(reported: MicroUsd, estimated: MicroUsd) -> boo
 
 /// Error returned when validating or computing monetary amounts, token counts, or thresholds.
 #[non_exhaustive]
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum SpendError {
     /// A USD floating-point input was `NaN`, infinite, negative, or above [`MAX_FINITE_USD`].
+    #[error("{0}")]
     InvalidUsd(String),
     /// A token count input was negative.
+    #[error("{0}")]
     NegativeTokens(String),
     /// A budget ratio or multiplier threshold lay outside its valid domain.
+    #[error("{0}")]
     InvalidThreshold(String),
     /// A monetary conversion or arithmetic operation exceeded [`MAX_MICRO_USD`] or `u64::MAX`.
+    #[error("monetary calculation overflowed MicroUsd bounds")]
     Overflow,
     /// A basis-points value exceeded `10_000` (`100%`).
+    #[error("basis points {0} must be in 0..=10000")]
     InvalidBps(u16),
 }
-
-impl fmt::Display for SpendError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidUsd(msg) | Self::NegativeTokens(msg) | Self::InvalidThreshold(msg) => {
-                f.write_str(msg)
-            }
-            Self::Overflow => f.write_str("monetary calculation overflowed MicroUsd bounds"),
-            Self::InvalidBps(bps) => write!(f, "basis points {bps} must be in 0..=10000"),
-        }
-    }
-}
-
-impl std::error::Error for SpendError {}
 
 /// Checked integer microdollars (`$1.00 = 1_000_000`), bounded to `0..=`[`MAX_MICRO_USD`].
 ///

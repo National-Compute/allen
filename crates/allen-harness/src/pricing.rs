@@ -120,26 +120,18 @@ pub fn build_profile_pricing_catalog(agent_dir: &Path) -> Arc<dyn PricingCatalog
 mod tests {
     use super::*;
     use allen_types::money::{CostBasis, TokenUsage};
-    use std::path::PathBuf;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
-    fn scratch_dir(label: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
+    fn scratch_dir(label: &str) -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .prefix(&format!("allen-harness-pricing-{label}-"))
+            .tempdir()
             .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "allen-harness-pricing-{label}-{}-{nanos}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
     }
 
     #[test]
     fn profile_pricing_catalog_prices_inkling_and_builtin_models_accurately() {
         let tmp = scratch_dir("inkling");
-        let catalog = build_profile_pricing_catalog(&tmp);
+        let catalog = build_profile_pricing_catalog(tmp.path());
 
         let usage = TokenUsage {
             input_tokens: 100_000,
@@ -158,7 +150,7 @@ mod tests {
         assert_eq!(prefixed.amount.as_micros(), 9_000);
 
         // Builtin fallback catalog models settle under both bare and provider-prefixed IDs.
-        let loaded = ProfileModelCatalog::load_authoritative(&tmp);
+        let loaded = ProfileModelCatalog::load_authoritative(tmp.path());
         let priced_builtin = loaded
             .catalog
             .entries()
@@ -188,8 +180,6 @@ mod tests {
         );
         assert_eq!(settled_reported.basis, CostBasis::ProviderReported);
         assert_eq!(settled_reported.amount, reported);
-
-        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

@@ -140,6 +140,11 @@ impl<S: AgentStore + 'static> SessionRuntime<S> {
     /// assert_eq!(out.turns, 1);
     /// # });
     /// ```
+    #[tracing::instrument(
+        name = "allen_runtime.resume_from_store",
+        skip_all,
+        fields(tenant = lease.tenant_id().as_str(), session = lease.session_id().as_str(), run = lease.run_id().as_str())
+    )]
     pub async fn resume_from_store(
         &self,
         lease: LeaseToken,

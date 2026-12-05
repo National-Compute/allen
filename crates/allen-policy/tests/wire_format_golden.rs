@@ -12,6 +12,7 @@ use allen_policy::spend::{
 };
 use allen_types::money::{CostBasis, MicroUsd, SettledCost, TokenUsage};
 
+#[allow(clippy::needless_pass_by_value)]
 fn assert_json_roundtrip<T>(value: &T, expected: serde_json::Value)
 where
     T: serde::Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug,

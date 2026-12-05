@@ -26,11 +26,23 @@
 use crate::ids::{EffectId, OwnerFence, RunId, TenantId};
 use rust_fsm::{StateMachine, StateMachineImpl};
 use serde::{Deserialize, Serialize};
-use std::fmt;
+use thiserror::Error;
 
 /// Lifecycle state of an external side effect in the durable effect journal.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Hash,
+    Serialize,
+    Deserialize,
+    strum::IntoStaticStr,
+    strum::EnumString,
+)]
 #[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
 pub enum EffectState {
     /// Journal record has been durably written, but no worker has claimed dispatch yet.
     Prepared,
@@ -47,14 +59,8 @@ pub enum EffectState {
 impl EffectState {
     /// Returns the canonical `snake_case` wire representation of this state.
     #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Prepared => "prepared",
-            Self::Claimed => "claimed",
-            Self::Observed => "observed",
-            Self::FailedBeforeDispatch => "failed_before_dispatch",
-            Self::Unknown => "unknown",
-        }
+    pub fn as_str(self) -> &'static str {
+        self.into()
     }
 
     /// Parses a canonical `snake_case` string into an [`EffectState`], returning `None` for unrecognized values.
@@ -73,14 +79,7 @@ impl EffectState {
     /// ```
     #[must_use]
     pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "prepared" => Some(Self::Prepared),
-            "claimed" => Some(Self::Claimed),
-            "observed" => Some(Self::Observed),
-            "failed_before_dispatch" => Some(Self::FailedBeforeDispatch),
-            "unknown" => Some(Self::Unknown),
-            _ => None,
-        }
+        value.parse().ok()
     }
 }
 
@@ -103,25 +102,14 @@ pub enum EffectEvent {
 }
 
 /// Error returned by [`transition_effect`] when `event` is illegal from `from`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+#[error("illegal effect transition from {from:?} on {event:?}")]
 pub struct IllegalEffectTransition {
     /// Effect state before the rejected transition.
     pub from: EffectState,
     /// Event rejected from [`Self::from`].
     pub event: EffectEvent,
 }
-
-impl fmt::Display for IllegalEffectTransition {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "illegal effect transition from {:?} on {:?}",
-            self.from, self.event
-        )
-    }
-}
-
-impl std::error::Error for IllegalEffectTransition {}
 
 pub(crate) struct EffectMachine;
 
@@ -134,18 +122,13 @@ impl StateMachineImpl for EffectMachine {
     fn transition(state: &EffectState, input: &EffectEvent) -> Option<EffectState> {
         match (state, input) {
             (EffectState::Prepared, EffectEvent::Claim) => Some(EffectState::Claimed),
-            (EffectState::Prepared, EffectEvent::FailBeforeDispatch) => {
+            (EffectState::Prepared | EffectState::Claimed, EffectEvent::FailBeforeDispatch)
+            | (EffectState::Unknown, EffectEvent::ReconcileAbsent) => {
                 Some(EffectState::FailedBeforeDispatch)
             }
-            (EffectState::Claimed, EffectEvent::Observe) => Some(EffectState::Observed),
-            (EffectState::Claimed, EffectEvent::FailBeforeDispatch) => {
-                Some(EffectState::FailedBeforeDispatch)
-            }
+            (EffectState::Claimed, EffectEvent::Observe)
+            | (EffectState::Unknown, EffectEvent::ReconcileObserved) => Some(EffectState::Observed),
             (EffectState::Claimed, EffectEvent::RecoverCrash) => Some(EffectState::Unknown),
-            (EffectState::Unknown, EffectEvent::ReconcileObserved) => Some(EffectState::Observed),
-            (EffectState::Unknown, EffectEvent::ReconcileAbsent) => {
-                Some(EffectState::FailedBeforeDispatch)
-            }
             _ => None,
         }
     }
