@@ -6,14 +6,16 @@
 //! DNS rebinding, validates every redirect hop manually, strips sensitive headers on
 //! cross-origin redirects, and enforces explicit timeouts and response size limits.
 
-use crate::client::{ResponseHeadError, build_tls_client_config, read_response_head};
+use crate::client::{
+    Http1RequestSpec, HyperSendError, ReadBodyError, build_http1_request, build_tls_client_config,
+    send_http1_over_io,
+};
 use allen_types::http::{HeaderPair, HttpTimeouts, HttpUrl, InvalidUrlError};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::num::NonZeroUsize;
 use std::str::FromStr;
 use strum::VariantArray as _;
 use thiserror::Error;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 const MAX_REDIRECTS: usize = 5;
@@ -462,171 +464,64 @@ async fn single_pinned_request(
     let path = url.path();
     let host_header = url.host_header();
     let use_tls = url.is_tls();
+    let req = build_http1_request(Http1RequestSpec {
+        method: method.as_str(),
+        request_target: &path,
+        host_header: &host_header,
+        headers,
+        body,
+        send_content_length_when_empty: method.sends_content_length_when_empty(),
+        default_user_agent: Some("allen-agent/0.1"),
+        default_accept_encoding: None,
+        proxy_basic_auth: None,
+        proxy_connection_close: false,
+    })
+    .map_err(|msg| {
+        SafeHttpError::WriteFailed(std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))
+    })?;
+
     let addr = resolve_and_check_addr(&host, port, config.egress).await?;
-
-    let mut req = format!(
-        "{} {path} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\nUser-Agent: allen-agent/0.1\r\n",
-        method.as_str(),
-    );
-    if !body.is_empty() || method.sends_content_length_when_empty() {
-        req.push_str(&format!("Content-Length: {}\r\n", body.len()));
-    }
-    for hdr in headers {
-        req.push_str(hdr.name());
-        req.push_str(": ");
-        req.push_str(hdr.value());
-        req.push_str("\r\n");
-    }
-    req.push_str("\r\n");
-
-    let mut req_bytes = Vec::with_capacity(req.len() + body.len());
-    req_bytes.extend_from_slice(req.as_bytes());
-    req_bytes.extend_from_slice(body);
-
     let connect_timeout = config.timeouts.connect.get();
     let tcp = tokio::time::timeout(connect_timeout, TcpStream::connect(addr))
         .await
         .map_err(|_| SafeHttpError::ConnectTimeout)?
         .map_err(SafeHttpError::ConnectFailed)?;
 
-    let mut reader: Box<dyn AsyncRead + Unpin + Send> = if use_tls {
+    let send_res = if use_tls {
         let tls_cfg = build_tls_client_config().map_err(SafeHttpError::TlsConfig)?;
         let connector = tokio_rustls::TlsConnector::from(tls_cfg);
         let server_name = rustls_pki_types::ServerName::try_from(host.clone())
             .map_err(|_| SafeHttpError::InvalidTlsServerName { host: host.clone() })?;
-        let mut tls = tokio::time::timeout(connect_timeout, connector.connect(server_name, tcp))
+        let tls = tokio::time::timeout(connect_timeout, connector.connect(server_name, tcp))
             .await
             .map_err(|_| SafeHttpError::TlsHandshakeTimeout)?
             .map_err(SafeHttpError::TlsHandshakeFailed)?;
-        tokio::time::timeout(connect_timeout, tls.write_all(&req_bytes))
-            .await
-            .map_err(|_| SafeHttpError::WriteTimeout)?
-            .map_err(SafeHttpError::WriteFailed)?;
-        tls.flush().await.map_err(SafeHttpError::WriteFailed)?;
-        Box::new(tls)
+        send_http1_over_io(tls, req, config.timeouts).await
     } else {
-        let mut tcp = tcp;
-        tokio::time::timeout(connect_timeout, tcp.write_all(&req_bytes))
-            .await
-            .map_err(|_| SafeHttpError::WriteTimeout)?
-            .map_err(SafeHttpError::WriteFailed)?;
-        tcp.flush().await.map_err(SafeHttpError::WriteFailed)?;
-        Box::new(tcp)
+        send_http1_over_io(tcp, req, config.timeouts).await
     };
 
-    let head = read_response_head(&mut *reader, config.timeouts.response_headers.get())
-        .await
-        .map_err(|err| match err {
-            ResponseHeadError::Timeout => SafeHttpError::ReadTimeout,
-            ResponseHeadError::HeadersTooLarge => SafeHttpError::HeadersTooLarge,
-            ResponseHeadError::Io(e) => SafeHttpError::ReadFailed(e),
-            ResponseHeadError::Truncated => {
-                SafeHttpError::MalformedResponse("truncated HTTP response headers".to_owned())
-            }
-            ResponseHeadError::Malformed(msg) => SafeHttpError::MalformedResponse(msg),
-        })?;
-    let status = head.status;
-    let resp_headers = head.headers;
-    let is_chunked = head.is_chunked;
-    let content_length = head.content_length;
+    let stream = send_res.map_err(|err| match err {
+        HyperSendError::HandshakeFailed(e) => SafeHttpError::WriteFailed(std::io::Error::other(e)),
+        HyperSendError::ResponseTimeout => SafeHttpError::ReadTimeout,
+        HyperSendError::HeadersTooLarge => SafeHttpError::HeadersTooLarge,
+        HyperSendError::Malformed(msg) => SafeHttpError::MalformedResponse(msg),
+        HyperSendError::Io(e) => SafeHttpError::ReadFailed(e),
+    })?;
 
-    let max_bytes = config.timeouts.max_response_bytes.get();
-    let chunk_idle = config.timeouts.chunk_idle.get();
-    let mut tail = head.tail;
-    let mut tmp = [0u8; 8192];
+    let status = stream.status;
+    let resp_headers = stream.headers.clone();
     if method == HttpMethod::Head {
         return Ok((status, resp_headers, Vec::new()));
     }
-    if is_chunked {
-        let mut decoded = Vec::new();
-        loop {
-            let pos = loop {
-                if let Some(pos) = tail.windows(2).position(|w| w == b"\r\n") {
-                    break pos;
-                }
-                if tail.len() > 4096 {
-                    return Err(SafeHttpError::MalformedResponse(
-                        "malformed chunked size line".to_owned(),
-                    ));
-                }
-                let n = tokio::time::timeout(chunk_idle, reader.read(&mut tmp))
-                    .await
-                    .map_err(|_| SafeHttpError::ReadTimeout)?
-                    .map_err(SafeHttpError::ReadFailed)?;
-                if n == 0 {
-                    return Err(SafeHttpError::MalformedResponse(
-                        "truncated chunked response".to_owned(),
-                    ));
-                }
-                tail.extend_from_slice(&tmp[..n]);
-            };
-            let size_str = std::str::from_utf8(&tail[..pos])
-                .map_err(|_| SafeHttpError::MalformedResponse("non-UTF8 chunk size".to_owned()))?
-                .split(';')
-                .next()
-                .unwrap_or("")
-                .trim()
-                .to_owned();
-            tail.drain(..pos + 2);
-            let chunk_size = usize::from_str_radix(&size_str, 16).map_err(|_| {
-                SafeHttpError::MalformedResponse("invalid hex chunk size".to_owned())
-            })?;
-            if chunk_size == 0 {
-                break;
-            }
-            if decoded.len().saturating_add(chunk_size) > max_bytes {
-                return Err(SafeHttpError::ResponseTooLarge { max_bytes });
-            }
-            while tail.len() < chunk_size + 2 {
-                let n = tokio::time::timeout(chunk_idle, reader.read(&mut tmp))
-                    .await
-                    .map_err(|_| SafeHttpError::ReadTimeout)?
-                    .map_err(SafeHttpError::ReadFailed)?;
-                if n == 0 {
-                    return Err(SafeHttpError::MalformedResponse(
-                        "truncated chunk payload".to_owned(),
-                    ));
-                }
-                tail.extend_from_slice(&tmp[..n]);
-            }
-            decoded.extend_from_slice(&tail[..chunk_size]);
-            tail.drain(..chunk_size + 2);
-        }
-        return Ok((status, resp_headers, decoded));
-    }
 
-    if let Some(cl) = content_length {
-        if cl > max_bytes {
-            return Err(SafeHttpError::ResponseTooLarge { max_bytes });
-        }
-        while tail.len() < cl {
-            let n = tokio::time::timeout(chunk_idle, reader.read(&mut tmp))
-                .await
-                .map_err(|_| SafeHttpError::ReadTimeout)?
-                .map_err(SafeHttpError::ReadFailed)?;
-            if n == 0 {
-                break;
-            }
-            tail.extend_from_slice(&tmp[..n]);
-        }
-        tail.truncate(cl);
-        return Ok((status, resp_headers, tail));
-    }
-
-    while tail.len() <= max_bytes {
-        let n = tokio::time::timeout(chunk_idle, reader.read(&mut tmp))
-            .await
-            .map_err(|_| SafeHttpError::ReadTimeout)?
-            .map_err(SafeHttpError::ReadFailed)?;
-        if n == 0 {
-            break;
-        }
-        if tail.len().saturating_add(n) > max_bytes {
-            return Err(SafeHttpError::ResponseTooLarge { max_bytes });
-        }
-        tail.extend_from_slice(&tmp[..n]);
-    }
-    Ok((status, resp_headers, tail))
+    let decoded = stream.read_all_typed().await.map_err(|err| match err {
+        ReadBodyError::Timeout => SafeHttpError::ReadTimeout,
+        ReadBodyError::TooLarge { max_bytes, .. } => SafeHttpError::ResponseTooLarge { max_bytes },
+        ReadBodyError::Malformed(msg) => SafeHttpError::MalformedResponse(msg),
+        ReadBodyError::Io(e) => SafeHttpError::ReadFailed(e),
+    })?;
+    Ok((status, resp_headers, decoded))
 }
 
 /// Executes an SSRF-guarded HTTP/1.1 + TLS request with manual redirect validation.
@@ -873,6 +768,58 @@ mod tests {
         assert_eq!(
             resolve_redirect(&base, "/next\r\nEvil: 1"),
             Err(InvalidUrlError::ControlCharacters)
+        );
+    }
+
+    #[tokio::test]
+    async fn safe_http_decodes_chunked_and_rejects_oversized_chunked_response() {
+        let ok_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ok_addr = ok_listener.local_addr().unwrap();
+        let ok_srv = tokio::spawn(async move {
+            let (mut s, _) = ok_listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf).await.unwrap();
+            let resp = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+            s.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let cfg = SafeHttpConfig {
+            egress: EgressPolicy::AllowPrivateLoopback,
+            timeouts: HttpTimeouts::try_new(
+                std::time::Duration::from_secs(2),
+                std::time::Duration::from_secs(2),
+                std::time::Duration::from_secs(2),
+                16,
+            )
+            .unwrap(),
+            ..SafeHttpConfig::default()
+        };
+        let ok_url = HttpUrl::try_new(format!("http://{ok_addr}/chunked")).unwrap();
+        let ok_resp = safe_http_request(&ok_url, HttpMethod::Get, &[], &[], cfg)
+            .await
+            .unwrap();
+        ok_srv.await.unwrap();
+        assert_eq!(ok_resp.status, 200);
+        assert_eq!(ok_resp.body, b"hello world");
+
+        let big_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let big_addr = big_listener.local_addr().unwrap();
+        let big_srv = tokio::spawn(async move {
+            let (mut s, _) = big_listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf).await.unwrap();
+            let resp = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n14\r\n01234567890123456789\r\n0\r\n\r\n";
+            let _ = s.write_all(resp.as_bytes()).await;
+        });
+
+        let big_url = HttpUrl::try_new(format!("http://{big_addr}/too-big")).unwrap();
+        let err = safe_http_request(&big_url, HttpMethod::Get, &[], &[], cfg)
+            .await
+            .unwrap_err();
+        big_srv.await.unwrap();
+        assert!(
+            matches!(err, SafeHttpError::ResponseTooLarge { max_bytes: 16 }),
+            "expected ResponseTooLarge, got {err:?}"
         );
     }
 }

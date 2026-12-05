@@ -1622,7 +1622,12 @@ mod tests {
         let req0 = srv0.await.unwrap();
         assert!(!out0.is_error(), "{}", out0.text());
         assert!(
-            req0.contains("Authorization: Bearer bearer-secret-key\r\n"),
+            req0.lines().any(|line| {
+                line.split_once(':').is_some_and(|(k, v)| {
+                    k.eq_ignore_ascii_case("authorization")
+                        && v.trim() == "Bearer bearer-secret-key"
+                })
+            }),
             "{req0}"
         );
 

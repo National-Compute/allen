@@ -15,7 +15,12 @@ description = "HTTP/1.1 + rustls transport streams, CONNECT proxy support, and S
 [dependencies]
 allen-types = { version = "1.2.0", path = "../allen-types" }
 base64 = "0.22"
+bytes = "1"
+http = "1"
+http-body-util = "0.1"
 httparse = "1.10"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
 rustls-native-certs = "0.8"
 rustls-pki-types = { version = "1.11", features = ["std"] }

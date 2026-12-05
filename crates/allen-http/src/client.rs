@@ -4,11 +4,18 @@
 use allen_types::http::{HeaderPair, HttpTimeouts, HttpUrl, InvalidUrlError};
 use allen_types::secret::SecretString;
 use base64::Engine as _;
+use bytes::Bytes;
+use http::header::{HeaderName, HeaderValue};
+use http::{Method, Request, Uri};
+use http_body_util::{BodyExt as _, Full};
+use hyper::body::Body as _;
+use hyper_util::rt::TokioIo;
+use std::error::Error as _;
 use std::fmt;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use thiserror::Error;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 /// Installs `ring` as the process-level `rustls` `CryptoProvider` (idempotent).
@@ -43,13 +50,6 @@ pub(crate) fn build_tls_client_config() -> Result<Arc<rustls::ClientConfig>, Str
 /// Decoded HTTP response tuple `(status_code, response_headers, body_bytes)`.
 pub type HttpResponseParts = (u16, Vec<(String, String)>, Vec<u8>);
 
-enum ChunkedState {
-    SizeLine,
-    Data(usize),
-    TrailerCrlf,
-    Done,
-}
-
 /// Incremental HTTP/1.1 response stream supporting `Transfer-Encoding: chunked`,
 /// fixed `Content-Length`, and EOF-delimited bodies.
 ///
@@ -57,17 +57,21 @@ enum ChunkedState {
 pub struct HttpResponseStream {
     /// Upstream HTTP status code.
     pub status: u16,
-    /// Upstream response headers preserved in wire order.
+    /// Upstream response headers preserved in lowercase `http::HeaderName` wire order.
     pub headers: Vec<(String, String)>,
-    reader: Box<dyn AsyncRead + Unpin + Send>,
-    raw_buf: Vec<u8>,
-    is_chunked: bool,
-    chunked_state: ChunkedState,
-    content_length: Option<usize>,
+    body: hyper::body::Incoming,
+    conn_task: tokio::task::JoinHandle<()>,
+    content_length: Option<u64>,
     body_read: usize,
     eof: bool,
     chunk_idle_timeout: Duration,
     max_response_bytes: usize,
+}
+
+impl Drop for HttpResponseStream {
+    fn drop(&mut self) {
+        self.conn_task.abort();
+    }
 }
 
 impl fmt::Debug for HttpResponseStream {
@@ -75,12 +79,44 @@ impl fmt::Debug for HttpResponseStream {
         f.debug_struct("HttpResponseStream")
             .field("status", &self.status)
             .field("header_count", &self.headers.len())
-            .field("is_chunked", &self.is_chunked)
             .field("content_length", &self.content_length)
             .field("body_read", &self.body_read)
             .field("eof", &self.eof)
             .finish()
     }
+}
+
+pub(crate) enum ReadBodyError {
+    Timeout,
+    TooLarge {
+        max_bytes: usize,
+        content_length: Option<u64>,
+    },
+    Malformed(String),
+    Io(std::io::Error),
+}
+
+fn classify_hyper_body_error(err: hyper::Error) -> ReadBodyError {
+    if err.is_parse()
+        || err.is_parse_status()
+        || err.is_incomplete_message()
+        || err.is_closed()
+        || err.is_canceled()
+    {
+        return ReadBodyError::Malformed(err.to_string());
+    }
+    if let Some(io_err) = err
+        .source()
+        .and_then(|s| s.downcast_ref::<std::io::Error>())
+    {
+        return match io_err.kind() {
+            std::io::ErrorKind::InvalidData | std::io::ErrorKind::UnexpectedEof => {
+                ReadBodyError::Malformed(format!("{err}: {io_err}"))
+            }
+            _ => ReadBodyError::Io(std::io::Error::new(io_err.kind(), io_err.to_string())),
+        };
+    }
+    ReadBodyError::Io(std::io::Error::other(err))
 }
 
 impl HttpResponseStream {
@@ -100,6 +136,36 @@ impl HttpResponseStream {
             .is_some_and(|v| v.to_ascii_lowercase().contains("text/event-stream"))
     }
 
+    async fn next_frame_data(&mut self) -> Result<Option<Bytes>, ReadBodyError> {
+        loop {
+            if self.eof {
+                return Ok(None);
+            }
+            let frame_res = tokio::time::timeout(self.chunk_idle_timeout, self.body.frame())
+                .await
+                .map_err(|_| ReadBodyError::Timeout)?;
+            match frame_res {
+                None => {
+                    self.eof = true;
+                    return Ok(None);
+                }
+                Some(Ok(frame)) => {
+                    if let Ok(data) = frame.into_data() {
+                        if data.is_empty() {
+                            continue;
+                        }
+                        self.body_read = self.body_read.saturating_add(data.len());
+                        return Ok(Some(data));
+                    }
+                    // Ignore HTTP/1.1 chunked trailer frames and wait for EOF.
+                }
+                Some(Err(err)) => {
+                    return Err(classify_hyper_body_error(err));
+                }
+            }
+        }
+    }
+
     /// Reads the next decoded body chunk as bytes arrive on the socket, bounded by `chunk_idle_timeout`.
     ///
     /// Returns `Ok(None)` cleanly at end-of-body.
@@ -109,125 +175,39 @@ impl HttpResponseStream {
     /// Returns an error string on idle timeout, I/O error, premature truncation, or malformed
     /// chunked transfer framing.
     pub async fn next_chunk(&mut self) -> Result<Option<Vec<u8>>, String> {
-        if self.is_chunked {
-            return self.next_chunked_piece().await;
-        }
+        self.next_frame_data()
+            .await
+            .map(|opt| opt.map(|bytes| bytes.to_vec()))
+            .map_err(|err| match err {
+                ReadBodyError::Timeout => "upstream response body timed out".to_owned(),
+                ReadBodyError::TooLarge { max_bytes, .. } => {
+                    format!("upstream response body exceeds max_response_bytes {max_bytes}")
+                }
+                ReadBodyError::Malformed(msg) => msg,
+                ReadBodyError::Io(e) => format!("read response failed: {e}"),
+            })
+    }
+
+    pub(crate) async fn read_all_typed(mut self) -> Result<Vec<u8>, ReadBodyError> {
         if let Some(cl) = self.content_length
-            && self.body_read >= cl
+            && cl > self.max_response_bytes as u64
         {
-            return Ok(None);
+            return Err(ReadBodyError::TooLarge {
+                max_bytes: self.max_response_bytes,
+                content_length: Some(cl),
+            });
         }
-        if !self.raw_buf.is_empty() {
-            let take = match self.content_length {
-                Some(cl) => self.raw_buf.len().min(cl.saturating_sub(self.body_read)),
-                None => self.raw_buf.len(),
-            };
-            let out: Vec<u8> = self.raw_buf.drain(..take).collect();
-            self.body_read += out.len();
-            return Ok(Some(out));
-        }
-        if self.eof {
-            return Ok(None);
-        }
-        let mut tmp = [0u8; 8192];
-        let n = tokio::time::timeout(self.chunk_idle_timeout, self.reader.read(&mut tmp))
-            .await
-            .map_err(|_| "upstream response body timed out".to_owned())?
-            .map_err(|e| format!("read response failed: {e}"))?;
-        if n == 0 {
-            self.eof = true;
-            if let Some(cl) = self.content_length
-                && self.body_read < cl
-            {
-                return Err(format!(
-                    "truncated upstream response body: received {} of {} bytes",
-                    self.body_read, cl
-                ));
+        let mut out = Vec::new();
+        while let Some(chunk) = self.next_frame_data().await? {
+            if out.len().saturating_add(chunk.len()) > self.max_response_bytes {
+                return Err(ReadBodyError::TooLarge {
+                    max_bytes: self.max_response_bytes,
+                    content_length: None,
+                });
             }
-            return Ok(None);
+            out.extend_from_slice(&chunk);
         }
-        let take = match self.content_length {
-            Some(cl) => n.min(cl.saturating_sub(self.body_read)),
-            None => n,
-        };
-        self.body_read += take;
-        Ok(Some(tmp[..take].to_vec()))
-    }
-
-    async fn next_chunked_piece(&mut self) -> Result<Option<Vec<u8>>, String> {
-        loop {
-            match self.chunked_state {
-                ChunkedState::Done => return Ok(None),
-                ChunkedState::SizeLine => {
-                    if let Some(pos) = self.raw_buf.windows(2).position(|w| w == b"\r\n") {
-                        let size_line = std::str::from_utf8(&self.raw_buf[..pos])
-                            .map_err(|_| "non-UTF8 chunk size".to_owned())?
-                            .split(';')
-                            .next()
-                            .unwrap_or("")
-                            .trim()
-                            .to_owned();
-                        self.raw_buf.drain(..pos + 2);
-                        let size = usize::from_str_radix(&size_line, 16)
-                            .map_err(|_| "invalid hex chunk size".to_owned())?;
-                        if size == 0 {
-                            self.chunked_state = ChunkedState::Done;
-                            return Ok(None);
-                        }
-                        self.chunked_state = ChunkedState::Data(size);
-                        continue;
-                    }
-                    if self.raw_buf.len() > 4096 {
-                        return Err("malformed chunked size line exceeds 4 KiB".to_owned());
-                    }
-                    if !self.fill_raw_buf().await? {
-                        return Err("truncated chunked size line".to_owned());
-                    }
-                }
-                ChunkedState::Data(rem) => {
-                    if !self.raw_buf.is_empty() {
-                        let take = self.raw_buf.len().min(rem);
-                        let out: Vec<u8> = self.raw_buf.drain(..take).collect();
-                        if take == rem {
-                            self.chunked_state = ChunkedState::TrailerCrlf;
-                        } else {
-                            self.chunked_state = ChunkedState::Data(rem - take);
-                        }
-                        return Ok(Some(out));
-                    }
-                    if !self.fill_raw_buf().await? {
-                        return Err("truncated chunk payload".to_owned());
-                    }
-                }
-                ChunkedState::TrailerCrlf => {
-                    if self.raw_buf.len() >= 2 {
-                        if &self.raw_buf[..2] != b"\r\n" {
-                            return Err("malformed chunked trailer CRLF".to_owned());
-                        }
-                        self.raw_buf.drain(..2);
-                        self.chunked_state = ChunkedState::SizeLine;
-                        continue;
-                    }
-                    if !self.fill_raw_buf().await? {
-                        return Err("truncated chunk trailer".to_owned());
-                    }
-                }
-            }
-        }
-    }
-
-    async fn fill_raw_buf(&mut self) -> Result<bool, String> {
-        let mut tmp = [0u8; 8192];
-        let n = tokio::time::timeout(self.chunk_idle_timeout, self.reader.read(&mut tmp))
-            .await
-            .map_err(|_| "upstream chunked response timed out".to_owned())?
-            .map_err(|e| format!("read response failed: {e}"))?;
-        if n == 0 {
-            self.eof = true;
-            return Ok(false);
-        }
-        self.raw_buf.extend_from_slice(&tmp[..n]);
-        Ok(true)
+        Ok(out)
     }
 
     /// Reads the entire remaining response body into memory, enforcing `max_response_bytes`.
@@ -236,26 +216,22 @@ impl HttpResponseStream {
     ///
     /// Returns an error string if the declared or decoded body exceeds `max_response_bytes`
     /// or if reading the stream fails.
-    pub async fn read_all(mut self) -> Result<Vec<u8>, String> {
-        if let Some(cl) = self.content_length
-            && cl > self.max_response_bytes
-        {
-            return Err(format!(
-                "upstream response Content-Length {cl} exceeds max_response_bytes {}",
-                self.max_response_bytes
-            ));
-        }
-        let mut out = Vec::new();
-        while let Some(chunk) = self.next_chunk().await? {
-            if out.len().saturating_add(chunk.len()) > self.max_response_bytes {
-                return Err(format!(
-                    "upstream response body exceeds max_response_bytes {}",
-                    self.max_response_bytes
-                ));
-            }
-            out.extend_from_slice(&chunk);
-        }
-        Ok(out)
+    pub async fn read_all(self) -> Result<Vec<u8>, String> {
+        self.read_all_typed().await.map_err(|err| match err {
+            ReadBodyError::TooLarge {
+                max_bytes,
+                content_length: Some(cl),
+            } => format!(
+                "upstream response Content-Length {cl} exceeds max_response_bytes {max_bytes}"
+            ),
+            ReadBodyError::TooLarge {
+                max_bytes,
+                content_length: None,
+            } => format!("upstream response body exceeds max_response_bytes {max_bytes}"),
+            ReadBodyError::Timeout => "upstream response body timed out".to_owned(),
+            ReadBodyError::Malformed(msg) => msg,
+            ReadBodyError::Io(e) => format!("read response failed: {e}"),
+        })
     }
 }
 
@@ -527,90 +503,176 @@ fn host_matches_no_proxy(target_host: &str, target_port: u16, no_proxy: &str) ->
     false
 }
 
-pub(crate) struct ResponseHead {
-    pub(crate) status: u16,
-    pub(crate) headers: Vec<(String, String)>,
-    pub(crate) is_chunked: bool,
-    pub(crate) content_length: Option<usize>,
-    pub(crate) tail: Vec<u8>,
-}
-
-pub(crate) enum ResponseHeadError {
-    Timeout,
+pub(crate) enum HyperSendError {
+    HandshakeFailed(hyper::Error),
+    ResponseTimeout,
     HeadersTooLarge,
     Io(std::io::Error),
-    Truncated,
     Malformed(String),
 }
 
-pub(crate) async fn read_response_head(
-    reader: &mut (dyn AsyncRead + Unpin + Send),
-    timeout: Duration,
-) -> Result<ResponseHead, ResponseHeadError> {
-    let mut raw_buf = Vec::with_capacity(8192);
-    let mut tmp = [0u8; 8192];
-    let body_offset = tokio::time::timeout(timeout, async {
-        loop {
-            if let Some(pos) = raw_buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                return Ok::<usize, ResponseHeadError>(pos + 4);
-            }
-            if raw_buf.len() > 65_536 {
-                return Err(ResponseHeadError::HeadersTooLarge);
-            }
-            let n = reader.read(&mut tmp).await.map_err(ResponseHeadError::Io)?;
-            if n == 0 {
-                return Err(ResponseHeadError::Truncated);
-            }
-            raw_buf.extend_from_slice(&tmp[..n]);
-        }
-    })
-    .await
-    .map_err(|_| ResponseHeadError::Timeout)??;
+pub(crate) struct Http1RequestSpec<'a> {
+    pub(crate) method: &'a str,
+    pub(crate) request_target: &'a str,
+    pub(crate) host_header: &'a str,
+    pub(crate) headers: &'a [HeaderPair],
+    pub(crate) body: &'a [u8],
+    pub(crate) send_content_length_when_empty: bool,
+    pub(crate) default_user_agent: Option<&'a str>,
+    pub(crate) default_accept_encoding: Option<&'a str>,
+    pub(crate) proxy_basic_auth: Option<&'a SecretString>,
+    pub(crate) proxy_connection_close: bool,
+}
 
-    let mut header_buf = [httparse::EMPTY_HEADER; 64];
-    let mut parsed_resp = httparse::Response::new(&mut header_buf);
-    match parsed_resp
-        .parse(&raw_buf[..body_offset])
-        .map_err(|e| ResponseHeadError::Malformed(format!("malformed HTTP response: {e}")))?
+fn has_header_ci(headers: &[HeaderPair], target: &str) -> bool {
+    headers
+        .iter()
+        .any(|h| h.name().eq_ignore_ascii_case(target))
+}
+
+pub(crate) fn build_http1_request(
+    spec: Http1RequestSpec<'_>,
+) -> Result<Request<Full<Bytes>>, String> {
+    if spec.method.is_empty() || !spec.method.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return Err("invalid HTTP method".to_owned());
+    }
+    let method =
+        Method::from_bytes(spec.method.as_bytes()).map_err(|_| "invalid HTTP method".to_owned())?;
+    let uri: Uri = spec
+        .request_target
+        .parse()
+        .map_err(|e| format!("invalid request target: {e}"))?;
+
+    let mut req = Request::builder().method(method).uri(uri);
+    let headers = req
+        .headers_mut()
+        .ok_or_else(|| "failed to build HTTP request headers".to_owned())?;
+
+    if !has_header_ci(spec.headers, "host") {
+        let val = HeaderValue::from_str(spec.host_header)
+            .map_err(|e| format!("invalid Host header: {e}"))?;
+        headers.insert(http::header::HOST, val);
+    }
+    if !has_header_ci(spec.headers, "connection") {
+        headers.insert(http::header::CONNECTION, HeaderValue::from_static("close"));
+    }
+    if spec.proxy_connection_close && !has_header_ci(spec.headers, "proxy-connection") {
+        headers.insert(
+            HeaderName::from_static("proxy-connection"),
+            HeaderValue::from_static("close"),
+        );
+    }
+    if let Some(auth) = spec.proxy_basic_auth
+        && !has_header_ci(spec.headers, "proxy-authorization")
     {
-        httparse::Status::Complete(_) => {}
-        httparse::Status::Partial => return Err(ResponseHeadError::Truncated),
+        let val = HeaderValue::from_str(auth.expose_secret())
+            .map_err(|e| format!("invalid Proxy-Authorization header: {e}"))?;
+        headers.insert(http::header::PROXY_AUTHORIZATION, val);
     }
-    let status = parsed_resp
-        .code
-        .ok_or_else(|| ResponseHeadError::Malformed("missing HTTP status code".to_owned()))?;
-    let mut resp_headers = Vec::new();
-    let mut is_chunked = false;
-    let mut content_length = None;
-    for h in parsed_resp.headers.iter() {
-        let name = h.name.to_owned();
-        let val = String::from_utf8_lossy(h.value).into_owned();
-        if name.eq_ignore_ascii_case("transfer-encoding")
-            && val.to_ascii_lowercase().contains("chunked")
-        {
-            is_chunked = true;
-        } else if name.eq_ignore_ascii_case("content-length") {
-            let cl = val.trim().parse::<usize>().map_err(|_| {
-                ResponseHeadError::Malformed("malformed Content-Length header".to_owned())
-            })?;
-            if let Some(prev) = content_length
-                && prev != cl
-            {
-                return Err(ResponseHeadError::Malformed(
-                    "conflicting Content-Length headers".to_owned(),
-                ));
-            }
-            content_length = Some(cl);
+    if let Some(ua) = spec.default_user_agent
+        && !has_header_ci(spec.headers, "user-agent")
+    {
+        let val = HeaderValue::from_str(ua).map_err(|e| format!("invalid User-Agent: {e}"))?;
+        headers.insert(http::header::USER_AGENT, val);
+    }
+    if let Some(ae) = spec.default_accept_encoding
+        && !has_header_ci(spec.headers, "accept-encoding")
+    {
+        let val = HeaderValue::from_str(ae).map_err(|e| format!("invalid Accept-Encoding: {e}"))?;
+        headers.insert(http::header::ACCEPT_ENCODING, val);
+    }
+    if spec.send_content_length_when_empty
+        && spec.body.is_empty()
+        && !has_header_ci(spec.headers, "content-length")
+    {
+        headers.insert(http::header::CONTENT_LENGTH, HeaderValue::from_static("0"));
+    }
+
+    for hdr in spec.headers {
+        let name = HeaderName::from_bytes(hdr.name().as_bytes())
+            .map_err(|e| format!("invalid header name {}: {e}", hdr.name()))?;
+        let val = HeaderValue::from_str(hdr.value())
+            .map_err(|e| format!("invalid header value for {}: {e}", hdr.name()))?;
+        headers.append(name, val);
+    }
+
+    req.body(Full::new(Bytes::copy_from_slice(spec.body)))
+        .map_err(|e| format!("failed to build HTTP request: {e}"))
+}
+
+fn classify_hyper_send_error(err: hyper::Error) -> HyperSendError {
+    if err.is_parse() {
+        let msg = err.to_string();
+        if msg.contains("too large") {
+            return HyperSendError::HeadersTooLarge;
         }
-        resp_headers.push((name, val));
+        return HyperSendError::Malformed(msg);
     }
-    raw_buf.drain(..body_offset);
-    Ok(ResponseHead {
+    if err.is_parse_status() || err.is_incomplete_message() || err.is_closed() || err.is_canceled()
+    {
+        return HyperSendError::Malformed(err.to_string());
+    }
+    HyperSendError::Io(std::io::Error::other(err))
+}
+
+pub(crate) async fn send_http1_over_io<I>(
+    io: I,
+    req: Request<Full<Bytes>>,
+    timeouts: HttpTimeouts,
+) -> Result<HttpResponseStream, HyperSendError>
+where
+    I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut sender, conn) = hyper::client::conn::http1::Builder::new()
+        .max_headers(64)
+        .max_header_size(64 * 1024)
+        .max_buf_size(64 * 1024)
+        .handshake(TokioIo::new(io))
+        .await
+        .map_err(HyperSendError::HandshakeFailed)?;
+
+    let conn_task = tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    let resp = match tokio::time::timeout(timeouts.response_headers.get(), sender.send_request(req))
+        .await
+    {
+        Ok(Ok(resp)) => resp,
+        Ok(Err(err)) => {
+            conn_task.abort();
+            return Err(classify_hyper_send_error(err));
+        }
+        Err(_) => {
+            conn_task.abort();
+            return Err(HyperSendError::ResponseTimeout);
+        }
+    };
+
+    let status = resp.status().as_u16();
+    let headers = resp
+        .headers()
+        .iter()
+        .map(|(k, v)| {
+            (
+                k.as_str().to_owned(),
+                String::from_utf8_lossy(v.as_bytes()).into_owned(),
+            )
+        })
+        .collect();
+    let body = resp.into_body();
+    let content_length = body.size_hint().exact();
+
+    Ok(HttpResponseStream {
         status,
-        headers: resp_headers,
-        is_chunked,
+        headers,
+        body,
+        conn_task,
         content_length,
-        tail: raw_buf,
+        body_read: 0,
+        eof: false,
+        chunk_idle_timeout: timeouts.chunk_idle.get(),
+        max_response_bytes: timeouts.max_response_bytes.get(),
     })
 }
 
@@ -619,14 +681,14 @@ pub(crate) async fn read_response_head(
 /// versus [`HttpStreamError::PostSend`].
 ///
 /// This helper uses the process-cached `rustls` client configuration, writes `Connection: close`
-/// and `Accept-Encoding: identity` (unless overridden), parses only up to the response header
-/// terminator (`\r\n\r\n`), and rejects duplicate conflicting `Content-Length` headers.
+/// and `Accept-Encoding: identity` (unless overridden), parses response headers via `hyper`,
+/// and rejects duplicate conflicting `Content-Length` headers.
 ///
 /// # Errors
 ///
-/// Returns [`HttpStreamError::PreSend`] if the method is invalid, TCP connect fails, or TLS
-/// handshake fails; returns [`HttpStreamError::PostSend`] if request write, response header
-/// read, or HTTP header parsing fails.
+/// Returns [`HttpStreamError::PreSend`] if the method or headers are invalid, TCP connect fails,
+/// or TLS handshake fails; returns [`HttpStreamError::PostSend`] if request write, response
+/// header read, or HTTP header parsing fails.
 pub async fn open_http_stream_classified(
     url: &HttpUrl,
     method: &str,
@@ -648,8 +710,8 @@ pub async fn open_http_stream_classified(
 ///
 /// # Errors
 ///
-/// Returns [`HttpStreamError::PreSend`] if the method is invalid, TCP connect fails, proxy
-/// `CONNECT` tunneling fails, or TLS handshake fails; returns [`HttpStreamError::PostSend`]
+/// Returns [`HttpStreamError::PreSend`] if the method or headers are invalid, TCP connect fails,
+/// proxy `CONNECT` tunneling fails, or TLS handshake fails; returns [`HttpStreamError::PostSend`]
 /// if request write, response header read, or HTTP header parsing fails.
 pub async fn open_http_stream_classified_with_proxy(
     url: &HttpUrl,
@@ -659,10 +721,6 @@ pub async fn open_http_stream_classified_with_proxy(
     timeouts: HttpTimeouts,
     proxy: Option<&HttpProxyConfig>,
 ) -> Result<HttpResponseStream, HttpStreamError> {
-    if method.is_empty() || !method.bytes().all(|b| b.is_ascii_alphabetic()) {
-        return Err(HttpStreamError::PreSend("invalid HTTP method".to_owned()));
-    }
-
     let target_host = url.host();
     let target_port = url.port();
     let target_host_header = url.host_header();
@@ -674,35 +732,24 @@ pub async fn open_http_stream_classified_with_proxy(
     } else {
         target_path
     };
-    let has_accept_encoding = headers
-        .iter()
-        .any(|h| h.name().eq_ignore_ascii_case("accept-encoding"));
-    let mut req = format!(
-        "{method} {request_target} HTTP/1.1\r\nHost: {target_host_header}\r\nConnection: close\r\nContent-Length: {}\r\n",
-        body.len()
-    );
-    if use_forward_http_proxy {
-        req.push_str("Proxy-Connection: close\r\n");
-        if let Some(auth) = proxy.and_then(|p| p.basic_auth_header.as_ref()) {
-            req.push_str("Proxy-Authorization: ");
-            req.push_str(auth.expose_secret());
-            req.push_str("\r\n");
-        }
-    }
-    if !has_accept_encoding {
-        req.push_str("Accept-Encoding: identity\r\n");
-    }
-    for hdr in headers {
-        req.push_str(hdr.name());
-        req.push_str(": ");
-        req.push_str(hdr.value());
-        req.push_str("\r\n");
-    }
-    req.push_str("\r\n");
 
-    let mut req_bytes = Vec::with_capacity(req.len() + body.len());
-    req_bytes.extend_from_slice(req.as_bytes());
-    req_bytes.extend_from_slice(body);
+    let req = build_http1_request(Http1RequestSpec {
+        method,
+        request_target: &request_target,
+        host_header: &target_host_header,
+        headers,
+        body,
+        send_content_length_when_empty: true,
+        default_user_agent: None,
+        default_accept_encoding: Some("identity"),
+        proxy_basic_auth: if use_forward_http_proxy {
+            proxy.and_then(|p| p.basic_auth_header.as_ref())
+        } else {
+            None
+        },
+        proxy_connection_close: use_forward_http_proxy,
+    })
+    .map_err(HttpStreamError::PreSend)?;
 
     let connect_timeout = timeouts.connect.get();
     let (connect_host, connect_port) = match proxy {
@@ -778,65 +825,32 @@ pub async fn open_http_stream_classified_with_proxy(
         .map_err(HttpStreamError::PreSend)?;
     }
 
-    let mut reader: Box<dyn AsyncRead + Unpin + Send> = if use_tls {
+    let send_res = if use_tls {
         let tls_cfg = build_tls_client_config().map_err(HttpStreamError::PreSend)?;
         let connector = tokio_rustls::TlsConnector::from(tls_cfg);
         let server_name = rustls_pki_types::ServerName::try_from(target_host.clone())
             .map_err(|_| HttpStreamError::PreSend("invalid TLS server name".to_owned()))?;
-        let mut tls = tokio::time::timeout(connect_timeout, connector.connect(server_name, tcp))
+        let tls = tokio::time::timeout(connect_timeout, connector.connect(server_name, tcp))
             .await
             .map_err(|_| HttpStreamError::PreSend("TLS handshake timed out".to_owned()))?
             .map_err(|e| HttpStreamError::PreSend(format!("TLS handshake failed: {e}")))?;
-        tokio::time::timeout(connect_timeout, tls.write_all(&req_bytes))
-            .await
-            .map_err(|_| HttpStreamError::PostSend("write request timed out".to_owned()))?
-            .map_err(|e| HttpStreamError::PostSend(format!("write request failed: {e}")))?;
-        tls.flush()
-            .await
-            .map_err(|e| HttpStreamError::PostSend(format!("flush failed: {e}")))?;
-        Box::new(tls)
+        send_http1_over_io(tls, req, timeouts).await
     } else {
-        tokio::time::timeout(connect_timeout, tcp.write_all(&req_bytes))
-            .await
-            .map_err(|_| HttpStreamError::PostSend("write request timed out".to_owned()))?
-            .map_err(|e| HttpStreamError::PostSend(format!("write request failed: {e}")))?;
-        tcp.flush()
-            .await
-            .map_err(|e| HttpStreamError::PostSend(format!("flush failed: {e}")))?;
-        Box::new(tcp)
+        send_http1_over_io(tcp, req, timeouts).await
     };
 
-    // Read only until response headers complete (`\r\n\r\n`) so body streams incrementally.
-    let head = read_response_head(&mut *reader, timeouts.response_headers.get())
-        .await
-        .map_err(|err| match err {
-            ResponseHeadError::Timeout => {
-                HttpStreamError::PostSend("upstream response headers timed out".to_owned())
-            }
-            ResponseHeadError::HeadersTooLarge => {
-                HttpStreamError::PostSend("upstream response headers exceed 64 KiB".to_owned())
-            }
-            ResponseHeadError::Io(e) => {
-                HttpStreamError::PostSend(format!("read response failed: {e}"))
-            }
-            ResponseHeadError::Truncated => {
-                HttpStreamError::PostSend("truncated HTTP response headers".to_owned())
-            }
-            ResponseHeadError::Malformed(msg) => HttpStreamError::PostSend(msg),
-        })?;
-
-    Ok(HttpResponseStream {
-        status: head.status,
-        headers: head.headers,
-        reader,
-        raw_buf: head.tail,
-        is_chunked: head.is_chunked,
-        chunked_state: ChunkedState::SizeLine,
-        content_length: head.content_length,
-        body_read: 0,
-        eof: false,
-        chunk_idle_timeout: timeouts.chunk_idle.get(),
-        max_response_bytes: timeouts.max_response_bytes.get(),
+    send_res.map_err(|err| match err {
+        HyperSendError::HandshakeFailed(e) => {
+            HttpStreamError::PreSend(format!("HTTP/1.1 client handshake failed: {e}"))
+        }
+        HyperSendError::ResponseTimeout => {
+            HttpStreamError::PostSend("upstream response headers timed out".to_owned())
+        }
+        HyperSendError::HeadersTooLarge => {
+            HttpStreamError::PostSend("upstream response headers exceed 64 KiB".to_owned())
+        }
+        HyperSendError::Malformed(msg) => HttpStreamError::PostSend(msg),
+        HyperSendError::Io(e) => HttpStreamError::PostSend(format!("read response failed: {e}")),
     })
 }
 
@@ -1137,5 +1151,125 @@ mod tests {
             HttpProxyConfig::parse("http://proxy.internal:99999"),
             Err(InvalidUrlError::InvalidPort)
         );
+    }
+
+    #[tokio::test]
+    async fn forward_http_proxy_sends_absolute_uri_and_proxy_headers() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let captured = Arc::new(Mutex::new(String::new()));
+        let cap_srv = Arc::clone(&captured);
+        let srv = tokio::spawn(async move {
+            if let Ok((mut s, _)) = listener.accept().await {
+                let mut req_buf = Vec::new();
+                let mut tmp = [0u8; 1024];
+                loop {
+                    let n = s.read(&mut tmp).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    req_buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let cl = String::from_utf8_lossy(&req_buf[..pos])
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        if req_buf.len() >= pos + 4 + cl {
+                            break;
+                        }
+                    }
+                }
+                *cap_srv.lock().unwrap() = String::from_utf8_lossy(&req_buf).into_owned();
+                let _ = s
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 9\r\nConnection: close\r\n\r\n{\"ok\":1}\n",
+                    )
+                    .await;
+                let _ = s.flush().await;
+            }
+        });
+
+        let proxy = HttpProxyConfig::parse(&format!("http://alice:pw@{proxy_addr}")).unwrap();
+        let target = HttpUrl::try_new("http://api.example.com:8080/v1/test?x=1").unwrap();
+        let stream = open_http_stream_classified_with_proxy(
+            &target,
+            "POST",
+            &[],
+            b"{}",
+            HttpTimeouts::default(),
+            Some(&proxy),
+        )
+        .await
+        .unwrap();
+        assert_eq!(stream.status, 200);
+        let body = stream.read_all().await.unwrap();
+        assert_eq!(body, b"{\"ok\":1}\n");
+        let _ = srv.await;
+
+        let raw = captured.lock().unwrap().clone();
+        let first_line = raw.lines().next().unwrap_or("");
+        assert_eq!(
+            first_line, "POST http://api.example.com:8080/v1/test?x=1 HTTP/1.1",
+            "unexpected proxy request line: {raw:?}"
+        );
+        let lower = raw.to_ascii_lowercase();
+        assert!(
+            lower.contains("\nhost: api.example.com:8080\r\n"),
+            "got {raw:?}"
+        );
+        assert!(
+            lower.contains("\nproxy-connection: close\r\n"),
+            "got {raw:?}"
+        );
+        assert!(
+            raw.contains("\r\nproxy-authorization: Basic ")
+                || raw.contains("\r\nProxy-Authorization: Basic "),
+            "missing Proxy-Authorization: {raw:?}"
+        );
+        assert!(raw.ends_with("{}"), "missing POST body: {raw:?}");
+    }
+
+    #[tokio::test]
+    async fn chunked_stream_delivers_chunks_incrementally_and_drop_closes_socket() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (closed_tx, closed_rx) = tokio::sync::oneshot::channel::<()>();
+        let srv = tokio::spawn(async move {
+            if let Ok((mut s, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf).await;
+                let _ = s
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n",
+                    )
+                    .await;
+                let _ = s.flush().await;
+                // Wait for client drop to close socket cleanly rather than finishing the response.
+                let mut wait = [0u8; 64];
+                let _ = s.read(&mut wait).await;
+                let _ = closed_tx.send(());
+            }
+        });
+
+        let url = HttpUrl::try_new(format!("http://{addr}/stream")).unwrap();
+        let mut stream =
+            open_http_stream_with_timeouts(&url, "GET", &[], &[], HttpTimeouts::default())
+                .await
+                .unwrap();
+        assert!(stream.is_sse());
+        let first = stream.next_chunk().await.unwrap().unwrap();
+        assert_eq!(first, b"hello");
+        drop(stream);
+
+        tokio::time::timeout(Duration::from_secs(2), closed_rx)
+            .await
+            .expect("dropping HttpResponseStream must close server socket promptly")
+            .unwrap();
+        srv.abort();
     }
 }
