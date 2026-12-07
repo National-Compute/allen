@@ -359,6 +359,9 @@ pub struct RuntimeOptions {
     /// Spend, token, and wall-clock limits evaluated on every turn via
     /// [`allen_policy::spend::BudgetSnapshot`].
     pub limits: BudgetLimits,
+    /// Optional shared spend ledger combining out-of-band [`decide()`](crate::decide()) usage with
+    /// in-band session turns against [`Self::limits`].
+    pub external_spend: Option<Arc<crate::decide::SharedSpendLedger>>,
     /// Billing classification recorded on every committed [`allen_store::NewSpendEntry`].
     /// Defaults to [`BillingClass::Billable`].
     pub billing_class: BillingClass,
@@ -444,6 +447,7 @@ impl RuntimeOptions {
             response_format: None,
             provider_policy: ProviderPolicy::default(),
             limits: BudgetLimits::default(),
+            external_spend: None,
             billing_class: BillingClass::Billable,
             pricing: Arc::new(StaticPricingCatalog::new()),
             max_turns: NonZeroU32::MIN.saturating_add(31),
@@ -511,6 +515,14 @@ impl RuntimeOptions {
     #[must_use]
     pub const fn with_limits(mut self, limits: BudgetLimits) -> Self {
         self.limits = limits;
+        self
+    }
+
+    /// Attaches [`Self::external_spend`] so out-of-band [`decide()`](crate::decide()) charges
+    /// count against [`Self::limits`] alongside in-band session turns.
+    #[must_use]
+    pub fn with_external_spend(mut self, ledger: Arc<crate::decide::SharedSpendLedger>) -> Self {
+        self.external_spend = Some(ledger);
         self
     }
 

@@ -45,6 +45,8 @@
 //! - [`profile_store`]: Atomic `0600` persistence for `<agent_dir>/auth.json`
 //!   ([`profile_store::AuthFileStore`]) and profile model catalogs
 //!   ([`profile_store::ProfileModelCatalog`]).
+//! - [`grants`]: Loads JSON / profile grant specifications into
+//!   [`allen_http::grants::InMemoryGrantStore`] with safe `$ENV_VAR` expansion.
 //!
 //! # Security & Durability Invariants
 //!
@@ -63,6 +65,7 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 pub mod codex;
+pub mod grants;
 pub mod profile_store;
 
 use allen_model::catalog::NativeProviderId;

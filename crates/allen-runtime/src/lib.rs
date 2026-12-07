@@ -180,6 +180,7 @@
 //! | Module | Contents |
 //! | --- | --- |
 //! | [`loop_engine`] | [`SessionRuntime`], [`SessionRuntimeBuilder`], turn execution, tool batching, and startup crash recovery. |
+//! | [`mod@decide`] | Out-of-band typed structured decisions ([`decide()`], [`DecisionRequest`], [`DecisionQuestion`], [`DecisionAnswer`], [`DecisionResult`], [`DecisionOptions`], [`DecisionError`], [`SharedSpendLedger`]). |
 //! | [`options`] | [`RuntimeOptions`], [`PromptPrefix`], [`CompactionConfig`], [`LeaseHeartbeat`], [`LeaseHeartbeatError`], and [`IdleCacheWarm`]. |
 //! | [`hooks`] | [`RuntimeHook`], [`UsageMetricsSink`], [`UsageMetricSample`], [`NoopUsageMetricsSink`], [`ModelCallContext`], [`AfterModelCallContext`], [`ToolCallContext`], [`ToolResultContext`], [`CompactionSummarizer`], [`DeterministicCompactionSummarizer`], [`CacheWarmHook`], [`EffectApprovalHook`], [`FinalAnswerCheck`], [`AnswerCheckVerdict`], [`ChildOrchestrator`], [`NoopChildOrchestrator`], and [`OrchestratorError`]. |
 //! | [`tools`] | [`Tool`], [`TypedTool`], [`TypedToolAdapter`], [`ToolRegistry`], [`StaticToolRegistry`], [`ExecutionMode`], [`ToolOutput`], [`ToolDescribeError`], and [`ToolRegistryError`]. |
@@ -218,6 +219,7 @@
 
 pub mod atif;
 pub mod compaction;
+pub mod decide;
 pub mod events;
 pub mod hooks;
 pub mod loop_engine;
@@ -228,6 +230,10 @@ pub mod tools;
 pub mod turn_fsm;
 pub mod web_tools;
 
+pub use decide::{
+    DecisionAnswer, DecisionError, DecisionOptions, DecisionQuestion, DecisionRequest,
+    DecisionResult, SharedSpendLedger, decide,
+};
 pub use events::{CollectingEventSink, EventSink, NoopEventSink, RunOutcome, RuntimeEvent};
 pub use hooks::{
     AfterModelCallContext, AnswerCheckVerdict, CacheWarmHook, ChildOrchestrator,

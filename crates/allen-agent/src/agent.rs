@@ -29,9 +29,10 @@ use allen_policy::policy::{
 use allen_policy::spend::BudgetLimits;
 use allen_runtime::tools::{StaticToolRegistry, Tool, ToolRegistryError};
 use allen_runtime::{
-    AfterModelCallContext, CompactionConfig, EffectApprovalHook, EventSink, PromptPrefix,
-    RunOutcome, RuntimeEvent, RuntimeHook, RuntimeOptions, SessionRuntime, ToolResultContext,
-    TurnStopReason,
+    AfterModelCallContext, CompactionConfig, DecisionError, DecisionOptions, DecisionQuestion,
+    DecisionRequest, DecisionResult, EffectApprovalHook, EventSink, PromptPrefix, RunOutcome,
+    RuntimeEvent, RuntimeHook, RuntimeOptions, SessionRuntime, SharedSpendLedger,
+    ToolResultContext, TurnStopReason, UsageMetricsSink, decide as runtime_decide,
 };
 use allen_store::{AgentStore, InMemoryStore, LeaseStore, OwnerId, SessionStore, StoreError};
 #[cfg(feature = "sqlite")]
@@ -39,6 +40,7 @@ use allen_store_sqlite::{SqliteAgentStore, SqliteStoreConfig};
 use allen_types::ids::{CommandId, InvalidIdError, SessionId, SessionRevision, TenantId};
 use allen_types::lifecycle::CommandSettlement;
 use allen_types::money::{MicroUsd, PricingCatalog, StaticPricingCatalog, TokenUsage};
+use allen_types::residency::{ProviderRegistry, ResidencyError, normalize_provider_identity};
 use allen_types::session::{
     ApprovalBinding, ContentBlock, InputBehavior, SessionCommand, SessionCommandBody, ThinkingLevel,
 };
@@ -108,6 +110,9 @@ pub enum AgentError {
     /// Background runtime actor failed or panicked.
     #[error("session runtime task failed: {0}")]
     RuntimeTask(String),
+    /// Out-of-band typed decision evaluation failed.
+    #[error("decision failed: {0}")]
+    Decision(#[from] DecisionError),
 }
 
 #[cfg(feature = "coding-tools")]
@@ -412,6 +417,7 @@ pub struct AgentBuilder<S: AgentStore = InMemoryStore> {
     approval_handler: Option<ApprovalHandlerFn>,
     event_callback: Option<EventCallbackFn>,
     runtime_hooks: Vec<Arc<dyn RuntimeHook>>,
+    usage_metrics_sink: Option<Arc<dyn UsageMetricsSink>>,
     compaction: Option<CompactionConfig>,
     session_id: Option<SessionId>,
     tenant_id: Option<TenantId>,
@@ -457,6 +463,7 @@ impl AgentBuilder<InMemoryStore> {
             approval_handler: None,
             event_callback: None,
             runtime_hooks: Vec::new(),
+            usage_metrics_sink: None,
             compaction: None,
             session_id: None,
             tenant_id: None,
@@ -615,6 +622,7 @@ impl<S: AgentStore + 'static> AgentBuilder<S> {
             approval_handler: self.approval_handler,
             event_callback: self.event_callback,
             runtime_hooks: self.runtime_hooks,
+            usage_metrics_sink: self.usage_metrics_sink,
             compaction: self.compaction,
             session_id: self.session_id,
             tenant_id: self.tenant_id,
@@ -669,6 +677,7 @@ impl<S: AgentStore + 'static> AgentBuilder<S> {
             approval_handler: self.approval_handler,
             event_callback: self.event_callback,
             runtime_hooks: self.runtime_hooks,
+            usage_metrics_sink: self.usage_metrics_sink,
             compaction: self.compaction,
             session_id: self.session_id,
             tenant_id: self.tenant_id,
@@ -791,6 +800,13 @@ impl<S: AgentStore + 'static> AgentBuilder<S> {
     #[must_use]
     pub fn with_runtime_hook(mut self, hook: Arc<dyn RuntimeHook>) -> Self {
         self.runtime_hooks.push(hook);
+        self
+    }
+
+    /// Configures a [`UsageMetricsSink`] receiving per-turn and out-of-band `decide()` telemetry.
+    #[must_use]
+    pub fn with_usage_metrics_sink(mut self, sink: Arc<dyn UsageMetricsSink>) -> Self {
+        self.usage_metrics_sink = Some(sink);
         self
     }
 
@@ -951,6 +967,7 @@ impl<S: AgentStore + 'static> AgentBuilder<S> {
             approval_handler: self.approval_handler,
             event_callback: self.event_callback,
             runtime_hooks: self.runtime_hooks,
+            usage_metrics_sink: self.usage_metrics_sink,
             compaction: self.compaction,
             session_id: self.session_id,
             tenant_id,
@@ -984,6 +1001,7 @@ pub struct Agent<S: AgentStore = InMemoryStore> {
     approval_handler: Option<ApprovalHandlerFn>,
     event_callback: Option<EventCallbackFn>,
     runtime_hooks: Vec<Arc<dyn RuntimeHook>>,
+    usage_metrics_sink: Option<Arc<dyn UsageMetricsSink>>,
     compaction: Option<CompactionConfig>,
     session_id: Option<SessionId>,
     tenant_id: TenantId,
@@ -1015,6 +1033,54 @@ impl<S: AgentStore + 'static> Agent<S> {
     #[must_use]
     pub fn model_id(&self) -> &str {
         &self.model_id
+    }
+
+    /// Returns the resolved [`WireProtocol`] for this agent.
+    #[must_use]
+    pub const fn protocol(&self) -> WireProtocol {
+        self.protocol
+    }
+
+    /// Evaluates an out-of-band typed decision request directly against this agent's model
+    /// provider without starting a session or reading/writing [`AgentStore`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AgentError::Decision`] on invalid question maps, budget cap refusal,
+    /// residency refusal, provider failure, or malformed structured output.
+    pub async fn decide<Q, K>(
+        &self,
+        context: impl Into<String>,
+        questions: Q,
+    ) -> Result<DecisionResult, AgentError>
+    where
+        Q: IntoIterator<Item = (K, DecisionQuestion)>,
+        K: Into<String>,
+    {
+        let map = build_question_map(questions)?;
+        let req = DecisionRequest::new(context, &self.model_id, self.protocol).with_questions(map);
+        self.decide_request(req).await
+    }
+
+    /// Evaluates an explicit [`DecisionRequest`] out-of-band against this agent's model
+    /// provider, pricing catalog, budget limits, and residency policy.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AgentError::Decision`] if validation, residency, budget, provider, or output
+    /// schema checks fail.
+    pub async fn decide_request(
+        &self,
+        request: DecisionRequest,
+    ) -> Result<DecisionResult, AgentError> {
+        let mut opts = DecisionOptions::new()
+            .with_limits(self.limits)
+            .with_pricing(Arc::clone(&self.pricing))
+            .with_telemetry_tenant_scope(self.tenant_id.as_str());
+        if let Some(ref sink) = self.usage_metrics_sink {
+            opts = opts.with_usage_metrics_sink(Arc::clone(sink));
+        }
+        execute_out_of_band_decide(self.provider.as_ref(), request, &self.residency, opts).await
     }
 
     /// Returns the current todo checklist snapshot when [`AgentBuilder::with_todo_tool`] was
@@ -1106,15 +1172,21 @@ impl<S: AgentStore + 'static> Agent<S> {
             ..ProviderPolicy::default()
         };
 
+        let spend_ledger = Arc::new(SharedSpendLedger::new());
+
         let mut options = RuntimeOptions::new(self.model_id.clone(), self.protocol)
             .with_thinking(self.thinking_level)
             .with_provider_policy(provider_policy)
             .with_limits(self.limits)
+            .with_external_spend(Arc::clone(&spend_ledger))
             .with_pricing(Arc::clone(&self.pricing))
             .with_max_turns(self.max_turns)
             .with_approval_hook(approval_hook)
             .with_runtime_hook(tracker_hook);
 
+        if let Some(ref sink) = self.usage_metrics_sink {
+            options = options.with_usage_metrics_sink(Arc::clone(sink));
+        }
         if let Some(ref comp) = self.compaction {
             options = options.with_compaction(comp.clone());
         }
@@ -1148,7 +1220,15 @@ impl<S: AgentStore + 'static> Agent<S> {
             pending_approval: None,
             task: Some(task),
             closed: false,
-            total_cost: MicroUsd::ZERO,
+            spend_ledger,
+            provider: Arc::clone(&self.provider),
+            model_id: self.model_id.clone(),
+            protocol: self.protocol,
+            residency: self.residency.clone(),
+            pricing: Arc::clone(&self.pricing),
+            limits: self.limits,
+            tenant_id: self.tenant_id.clone(),
+            usage_metrics_sink: self.usage_metrics_sink.clone(),
             todo_state: self.todo_state.clone(),
             _store: std::marker::PhantomData,
         };
@@ -1203,7 +1283,15 @@ pub struct AgentSession<S: AgentStore = InMemoryStore> {
     pending_approval: Option<PendingApprovalState>,
     task: Option<JoinHandle<Result<Option<RunOutcome>, StoreError>>>,
     closed: bool,
-    total_cost: MicroUsd,
+    spend_ledger: Arc<SharedSpendLedger>,
+    provider: Arc<dyn ModelProvider>,
+    model_id: String,
+    protocol: WireProtocol,
+    residency: ResidencyPolicy,
+    pricing: Arc<dyn PricingCatalog>,
+    limits: BudgetLimits,
+    tenant_id: TenantId,
+    usage_metrics_sink: Option<Arc<dyn UsageMetricsSink>>,
     todo_state: Option<Arc<Mutex<Vec<TodoItem>>>>,
     _store: std::marker::PhantomData<fn() -> S>,
 }
@@ -1227,10 +1315,61 @@ impl<S: AgentStore + 'static> AgentSession<S> {
         &self.session_id
     }
 
-    /// Returns the cumulative settled cost across completed submissions in this session.
+    /// Returns the cumulative settled cost across completed submissions and out-of-band
+    /// [`Self::decide`] calls in this session.
     #[must_use]
-    pub const fn total_cost(&self) -> MicroUsd {
-        self.total_cost
+    pub fn total_cost(&self) -> MicroUsd {
+        self.spend_ledger.totals().0
+    }
+
+    /// Evaluates an out-of-band typed decision request directly against this session's
+    /// model provider without reading/writing [`AgentStore`] or mutating conversation history.
+    ///
+    /// Works even when the session is idle, and tracks settled spend against the session's
+    /// cumulative [`BudgetLimits`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AgentError::SessionClosed`] if already closed, or [`AgentError::Decision`] on
+    /// invalid requests, budget refusal, residency refusal, provider errors, or invalid output.
+    pub async fn decide<Q, K>(
+        &self,
+        context: impl Into<String>,
+        questions: Q,
+    ) -> Result<DecisionResult, AgentError>
+    where
+        Q: IntoIterator<Item = (K, DecisionQuestion)>,
+        K: Into<String>,
+    {
+        let map = build_question_map(questions)?;
+        let req = DecisionRequest::new(context, &self.model_id, self.protocol).with_questions(map);
+        self.decide_request(req).await
+    }
+
+    /// Evaluates an explicit [`DecisionRequest`] out-of-band without reading/writing
+    /// [`AgentStore`] or mutating conversation history.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AgentError::SessionClosed`] if closed, or [`AgentError::Decision`] on invalid
+    /// requests, budget refusal, residency refusal, provider failure, or non-conforming output.
+    pub async fn decide_request(
+        &self,
+        request: DecisionRequest,
+    ) -> Result<DecisionResult, AgentError> {
+        if self.closed {
+            return Err(AgentError::SessionClosed);
+        }
+        let mut opts = DecisionOptions::new()
+            .with_limits(self.limits)
+            .with_pricing(Arc::clone(&self.pricing))
+            .with_spend_ledger(Arc::clone(&self.spend_ledger))
+            .with_telemetry_tenant_scope(self.tenant_id.as_str());
+        if let Some(ref sink) = self.usage_metrics_sink {
+            opts = opts.with_usage_metrics_sink(Arc::clone(sink));
+        }
+
+        execute_out_of_band_decide(self.provider.as_ref(), request, &self.residency, opts).await
     }
 
     /// Returns the currently paused approval request, if any.
@@ -1536,7 +1675,6 @@ impl<S: AgentStore + 'static> AgentSession<S> {
                         .take();
                     let mapped_stop = map_stop_reason(stop_reason, last_err);
                     let out = self.snapshot_output(mapped_stop.clone(), Some(turns));
-                    self.total_cost = self.total_cost.saturating_add(out.cost);
                     self.emit_event(AgentEvent::RunCompleted {
                         stop_reason: mapped_stop,
                         turns: out.turns,
@@ -2067,6 +2205,146 @@ fn discover_model_spec_from_env(profile_dir: Option<&Path>) -> Result<String, Ag
     ))
 }
 
+fn build_question_map<Q, K>(questions: Q) -> Result<BTreeMap<String, DecisionQuestion>, AgentError>
+where
+    Q: IntoIterator<Item = (K, DecisionQuestion)>,
+    K: Into<String>,
+{
+    let mut map = BTreeMap::new();
+    for (key, question) in questions {
+        let name = key.into();
+        if map.insert(name.clone(), question).is_some() {
+            return Err(AgentError::Decision(DecisionError::InvalidRequest(
+                format!("duplicate decision question '{name}'"),
+            )));
+        }
+    }
+    Ok(map)
+}
+
+fn enforce_residency_floor(
+    request_policy: Option<ProviderPolicy>,
+    default_residency: &ResidencyPolicy,
+) -> Result<Option<ProviderPolicy>, AgentError> {
+    let ResidencyPolicy::Enforced {
+        region: def_region,
+        allowlist: def_allow,
+    } = default_residency
+    else {
+        return Ok(request_policy);
+    };
+
+    let Some(mut policy) = request_policy else {
+        return Ok(Some(ProviderPolicy {
+            residency: default_residency.clone(),
+            ..ProviderPolicy::default()
+        }));
+    };
+
+    policy.allow_fallbacks = false;
+    match &policy.residency {
+        ResidencyPolicy::Global => {
+            policy.residency = default_residency.clone();
+        }
+        ResidencyPolicy::Enforced {
+            region: req_region,
+            allowlist: req_allow,
+        } => {
+            if req_region != def_region {
+                return Err(AgentError::Decision(DecisionError::ResidencyRefused(
+                    ResidencyError {
+                        provider: "<policy>".to_owned(),
+                        safe_message: format!(
+                            "decision residency region {req_region:?} conflicts with agent residency {def_region:?}"
+                        ),
+                    },
+                )));
+            }
+            match (def_allow, req_allow) {
+                (Some(_), None) => {
+                    policy.residency = default_residency.clone();
+                }
+                (Some(def_list), Some(req_list)) => {
+                    let allowed_norm: BTreeSet<String> = def_list
+                        .iter()
+                        .map(|s| normalize_provider_identity(s))
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    let mut valid_count = 0usize;
+                    for candidate in req_list {
+                        let norm = normalize_provider_identity(candidate);
+                        if !norm.is_empty() {
+                            if !allowed_norm.contains(&norm) {
+                                return Err(AgentError::Decision(DecisionError::ResidencyRefused(
+                                    ResidencyError {
+                                        provider: candidate.clone(),
+                                        safe_message: format!(
+                                            "decision allowlist entry {candidate:?} widens agent residency allowlist"
+                                        ),
+                                    },
+                                )));
+                            }
+                            valid_count += 1;
+                        }
+                    }
+                    if valid_count == 0 {
+                        return Err(AgentError::Decision(DecisionError::ResidencyRefused(
+                            ResidencyError {
+                                provider: "<allowlist>".to_owned(),
+                                safe_message: "decision residency allowlist has no valid entries"
+                                    .to_owned(),
+                            },
+                        )));
+                    }
+                }
+                (None, Some(req_list)) => {
+                    let registry = ProviderRegistry::builtin();
+                    let mut valid_count = 0usize;
+                    for candidate in req_list {
+                        let norm = normalize_provider_identity(candidate);
+                        if !norm.is_empty() {
+                            if !registry.allows(&norm, *def_region) {
+                                return Err(AgentError::Decision(DecisionError::ResidencyRefused(
+                                    ResidencyError {
+                                        provider: candidate.clone(),
+                                        safe_message: format!(
+                                            "decision allowlist entry {candidate:?} is outside agent {def_region:?} residency registry"
+                                        ),
+                                    },
+                                )));
+                            }
+                            valid_count += 1;
+                        }
+                    }
+                    if valid_count == 0 {
+                        return Err(AgentError::Decision(DecisionError::ResidencyRefused(
+                            ResidencyError {
+                                provider: "<allowlist>".to_owned(),
+                                safe_message: "decision residency allowlist has no valid entries"
+                                    .to_owned(),
+                            },
+                        )));
+                    }
+                }
+                (None, None) => {}
+            }
+        }
+    }
+
+    Ok(Some(policy))
+}
+
+async fn execute_out_of_band_decide(
+    provider: &dyn ModelProvider,
+    mut request: DecisionRequest,
+    default_residency: &ResidencyPolicy,
+    options: DecisionOptions,
+) -> Result<DecisionResult, AgentError> {
+    request.provider_policy =
+        enforce_residency_floor(request.provider_policy.take(), default_residency)?;
+    Ok(runtime_decide(provider, request, options).await?)
+}
+
 impl<S: AgentStore> fmt::Debug for Agent<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Agent")
@@ -2081,11 +2359,12 @@ impl<S: AgentStore> fmt::Debug for Agent<S> {
 
 impl<S: AgentStore> fmt::Debug for AgentSession<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let combined_cost = self.spend_ledger.totals().0;
         f.debug_struct("AgentSession")
             .field("session_id", &self.session_id)
             .field("closed", &self.closed)
             .field("has_pending_approval", &self.pending_approval.is_some())
-            .field("total_cost", &self.total_cost)
+            .field("total_cost", &combined_cost)
             .finish_non_exhaustive()
     }
 }
@@ -2607,5 +2886,423 @@ mod tests {
             bogus_prefix,
             Err(AgentError::InvalidConfiguration(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn agent_and_session_decide_run_out_of_band_and_enforce_budget_and_residency() {
+        let ws = tempfile::tempdir().unwrap();
+        let store = Arc::new(InMemoryStore::new());
+        let tenant = TenantId::try_new("org:agent-decide").unwrap();
+        let session_id = SessionId::try_new("sess:agent-decide").unwrap();
+        let provider = Arc::new(ScriptedProvider::new());
+
+        // 1. Agent::decide works standalone without opening a session or writing store entries.
+        provider.push_response(CompletionResponse {
+            content: vec![ContentBlock::text(
+                json!({
+                    "approve": true,
+                    "risk": "low",
+                    "confidence": 0.88
+                })
+                .to_string(),
+            )],
+            stop_reason: ModelStopReason::Stop,
+            usage: TokenUsage {
+                input_tokens: 40,
+                output_tokens: 15,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+            },
+            reported_cost: Some(MicroUsd::try_from_micros(300).unwrap()),
+            answering_provider: Some("anthropic".to_owned()),
+            model_id: "claude-sonnet-4-5".to_owned(),
+        });
+        // 2. Turn 1 in session
+        provider.push_response(text_response("Turn 1 complete."));
+        // 3. Idle session.decide(...) out-of-band
+        provider.push_response(CompletionResponse {
+            content: vec![ContentBlock::text(
+                json!({
+                    "route": "escalate",
+                    "score": 9.5
+                })
+                .to_string(),
+            )],
+            stop_reason: ModelStopReason::Stop,
+            usage: TokenUsage {
+                input_tokens: 30,
+                output_tokens: 10,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+            },
+            reported_cost: Some(MicroUsd::try_from_micros(400).unwrap()),
+            answering_provider: Some("anthropic".to_owned()),
+            model_id: "claude-sonnet-4-5".to_owned(),
+        });
+
+        let agent = Agent::builder()
+            .in_dir(ws.path())
+            .with_store(Arc::clone(&store))
+            .with_tenant_id(tenant.clone())
+            .with_session_id(session_id.clone())
+            .with_model("anthropic/claude-sonnet-4-5")
+            .with_provider(Arc::clone(&provider) as Arc<dyn ModelProvider>)
+            .with_residency(ResidencyPolicy::us())
+            .with_max_spend(MicroUsd::try_from_micros(1_400).unwrap())
+            .build()
+            .unwrap();
+
+        let standalone = agent
+            .decide(
+                "Read-only status check",
+                [
+                    ("approve", DecisionQuestion::Bool),
+                    (
+                        "risk",
+                        DecisionQuestion::Enum(vec!["low".into(), "high".into()]),
+                    ),
+                    ("confidence", DecisionQuestion::Number),
+                ],
+            )
+            .await
+            .unwrap();
+        assert_eq!(standalone.get_bool("approve"), Some(true));
+        assert_eq!(standalone.get_str("risk"), Some("low"));
+        assert!((standalone.get_f64("confidence").unwrap() - 0.88).abs() < 1e-9);
+        assert!(store.load_branch(&tenant, &session_id, None).await.is_err());
+
+        let mut session = agent.start().await.unwrap();
+        let t1 = session.send("Remember apple").await.unwrap();
+        assert_eq!(t1.text, "Turn 1 complete.");
+        assert_eq!(
+            session.total_cost(),
+            MicroUsd::try_from_micros(420).unwrap()
+        );
+
+        let branch_before = store.load_branch(&tenant, &session_id, None).await.unwrap();
+        let idle_dec = session
+            .decide(
+                "Should we escalate?",
+                [
+                    (
+                        "route",
+                        DecisionQuestion::Enum(vec!["ignore".into(), "escalate".into()]),
+                    ),
+                    ("score", DecisionQuestion::Number),
+                ],
+            )
+            .await
+            .unwrap();
+        assert_eq!(idle_dec.get_str("route"), Some("escalate"));
+        assert_eq!(
+            session.total_cost(),
+            MicroUsd::try_from_micros(820).unwrap()
+        );
+
+        let branch_after = store.load_branch(&tenant, &session_id, None).await.unwrap();
+        assert_eq!(branch_before.revision, branch_after.revision);
+        assert_eq!(branch_before.entries.len(), branch_after.entries.len());
+
+        // 4. Turn 2 in session (820 < 1_400) runs cleanly and must NOT see decide() history!
+        provider.push_response(text_response("Turn 2 complete."));
+        let t2 = session.send("What fruit?").await.unwrap();
+        assert_eq!(t2.text, "Turn 2 complete.");
+        assert_eq!(
+            session.total_cost(),
+            MicroUsd::try_from_micros(1_240).unwrap()
+        );
+
+        // Turn 2's messages contain "Remember apple", never "Should we escalate?"
+        let turn2_req = provider.recorded_requests().last().unwrap().clone();
+
+        // Subsequent session.decide that exceeds remaining hard cap (1_240 + 300 >= 1_400) is refused!
+        provider.push_response(CompletionResponse {
+            content: vec![ContentBlock::text(r#"{"route":"ignore","score":1}"#)],
+            stop_reason: ModelStopReason::Stop,
+            usage: TokenUsage::default(),
+            reported_cost: Some(MicroUsd::try_from_micros(300).unwrap()),
+            answering_provider: Some("anthropic".to_owned()),
+            model_id: "claude-sonnet-4-5".to_owned(),
+        });
+        let cap_err = session
+            .decide(
+                "Check budget",
+                [
+                    ("route", DecisionQuestion::Enum(vec!["ignore".into()])),
+                    ("score", DecisionQuestion::Number),
+                ],
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            cap_err,
+            AgentError::Decision(DecisionError::BudgetExceeded { .. })
+        ));
+
+        // Agent::decide enforces US residency configured on AgentBuilder.
+        provider.push_response(CompletionResponse {
+            content: vec![ContentBlock::text(r#"{"approve":true}"#)],
+            stop_reason: ModelStopReason::Stop,
+            usage: TokenUsage::default(),
+            reported_cost: None,
+            answering_provider: Some("deepseek-cn".to_owned()),
+            model_id: "deepseek-r1".to_owned(),
+        });
+        let res_err = agent
+            .decide("Check residency", [("approve", DecisionQuestion::Bool)])
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            res_err,
+            AgentError::Decision(DecisionError::ResidencyRefused(_))
+        ));
+
+        session.close().await.unwrap();
+
+        let joined: String = turn2_req
+            .messages
+            .iter()
+            .flat_map(|m| m.content.iter())
+            .filter_map(|b| match b {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("Remember apple"));
+        assert!(!joined.contains("Should we escalate?"));
+    }
+
+    #[tokio::test]
+    async fn concurrent_decide_invalid_outputs_combined_budget_and_residency_floor() {
+        use allen_types::residency::RestrictedRegion;
+
+        // 1. Concurrent session.decide() calls cannot race past hard_cost_cap.
+        let provider = Arc::new(ScriptedProvider::new());
+        for _ in 0..4 {
+            provider.push_response(CompletionResponse {
+                content: vec![ContentBlock::text(r#"{"ok":true}"#)],
+                stop_reason: ModelStopReason::Stop,
+                usage: TokenUsage {
+                    input_tokens: 10,
+                    output_tokens: 5,
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
+                },
+                reported_cost: Some(MicroUsd::try_from_micros(600).unwrap()),
+                answering_provider: Some("anthropic".to_owned()),
+                model_id: "claude-sonnet-4-5".to_owned(),
+            });
+        }
+        let ws = tempfile::tempdir().unwrap();
+        let agent = Agent::builder()
+            .in_dir(ws.path())
+            .with_model("anthropic/claude-sonnet-4-5")
+            .with_provider(Arc::clone(&provider) as Arc<dyn ModelProvider>)
+            .with_residency(ResidencyPolicy::us())
+            .with_max_spend(MicroUsd::try_from_micros(1_000).unwrap())
+            .build()
+            .unwrap();
+        let session = Arc::new(agent.start().await.unwrap());
+
+        let (r1, r2, r3) = tokio::join!(
+            session.decide("c1", [("ok", DecisionQuestion::Bool)]),
+            session.decide("c2", [("ok", DecisionQuestion::Bool)]),
+            session.decide("c3", [("ok", DecisionQuestion::Bool)]),
+        );
+        let ok_count = [r1.is_ok(), r2.is_ok(), r3.is_ok()]
+            .into_iter()
+            .filter(|b| *b)
+            .count();
+        assert_eq!(
+            ok_count, 1,
+            "only one 600-microUsd call can fit under 1_000 cap"
+        );
+        assert!(session.total_cost() >= MicroUsd::try_from_micros(1_000).unwrap());
+
+        // Regression: ResidencyPolicy::us() cannot be downgraded by passing
+        // ProviderPolicy { zero_data_retention: true, ..Default::default() } (Global residency).
+        let us_zdr_req = DecisionRequest::new(
+            "check zdr",
+            "claude-sonnet-4-5",
+            WireProtocol::AnthropicMessages,
+        )
+        .with_question("ok", DecisionQuestion::Bool)
+        .with_provider_policy(ProviderPolicy {
+            zero_data_retention: true,
+            ..ProviderPolicy::default()
+        });
+        let provider2 = Arc::new(ScriptedProvider::new());
+        provider2.push_response(CompletionResponse {
+            content: vec![ContentBlock::text(r#"{"ok":true}"#)],
+            stop_reason: ModelStopReason::Stop,
+            usage: TokenUsage::default(),
+            reported_cost: None,
+            answering_provider: Some("deepseek-cn".to_owned()),
+            model_id: "deepseek-r1".to_owned(),
+        });
+        let agent_zdr = Agent::builder()
+            .in_dir(ws.path())
+            .with_model("anthropic/claude-sonnet-4-5")
+            .with_provider(Arc::clone(&provider2) as Arc<dyn ModelProvider>)
+            .with_residency(ResidencyPolicy::us())
+            .build()
+            .unwrap();
+        let err = agent_zdr.decide_request(us_zdr_req).await.unwrap_err();
+        assert!(matches!(
+            err,
+            AgentError::Decision(DecisionError::ResidencyRefused(_))
+        ));
+
+        // Conflicting region or wider allowlist is also refused fail-closed.
+        let eu_req = DecisionRequest::new(
+            "check eu",
+            "claude-sonnet-4-5",
+            WireProtocol::AnthropicMessages,
+        )
+        .with_question("ok", DecisionQuestion::Bool)
+        .with_provider_policy(ProviderPolicy {
+            residency: ResidencyPolicy::eu(),
+            ..ProviderPolicy::default()
+        });
+        assert!(matches!(
+            agent_zdr.decide_request(eu_req).await.unwrap_err(),
+            AgentError::Decision(DecisionError::ResidencyRefused(_))
+        ));
+        let cn_allow_req = DecisionRequest::new(
+            "check cn allow",
+            "claude-sonnet-4-5",
+            WireProtocol::AnthropicMessages,
+        )
+        .with_question("ok", DecisionQuestion::Bool)
+        .with_provider_policy(ProviderPolicy {
+            residency: ResidencyPolicy::enforced(
+                RestrictedRegion::Us,
+                Some(vec!["deepseek-cn".to_owned()]),
+            ),
+            ..ProviderPolicy::default()
+        });
+        assert!(matches!(
+            agent_zdr.decide_request(cn_allow_req).await.unwrap_err(),
+            AgentError::Decision(DecisionError::ResidencyRefused(_))
+        ));
+
+        // 2. Repeated InvalidOutput on decide() accumulates spend and hits hard_cost_cap.
+        let p_invalid = Arc::new(ScriptedProvider::new());
+        p_invalid.push_response(CompletionResponse {
+            content: vec![ContentBlock::text("not-json")],
+            stop_reason: ModelStopReason::Stop,
+            usage: TokenUsage {
+                input_tokens: 10,
+                output_tokens: 5,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+            },
+            reported_cost: Some(MicroUsd::try_from_micros(600).unwrap()),
+            answering_provider: Some("anthropic".to_owned()),
+            model_id: "claude-sonnet-4-5".to_owned(),
+        });
+        p_invalid.push_response(CompletionResponse {
+            content: vec![ContentBlock::text("not-json-2")],
+            stop_reason: ModelStopReason::Stop,
+            usage: TokenUsage {
+                input_tokens: 10,
+                output_tokens: 5,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+            },
+            reported_cost: Some(MicroUsd::try_from_micros(500).unwrap()),
+            answering_provider: Some("anthropic".to_owned()),
+            model_id: "claude-sonnet-4-5".to_owned(),
+        });
+        let agent_inv = Agent::builder()
+            .in_dir(ws.path())
+            .with_model("anthropic/claude-sonnet-4-5")
+            .with_provider(Arc::clone(&p_invalid) as Arc<dyn ModelProvider>)
+            .with_residency(ResidencyPolicy::us())
+            .with_max_spend(MicroUsd::try_from_micros(1_000).unwrap())
+            .build()
+            .unwrap();
+        let sess_inv = agent_inv.start().await.unwrap();
+        let e1 = sess_inv
+            .decide("bad1", [("ok", DecisionQuestion::Bool)])
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            e1,
+            AgentError::Decision(DecisionError::InvalidOutput(_))
+        ));
+        assert_eq!(
+            sess_inv.total_cost(),
+            MicroUsd::try_from_micros(600).unwrap()
+        );
+        let e2 = sess_inv
+            .decide("bad2", [("ok", DecisionQuestion::Bool)])
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            e2,
+            AgentError::Decision(DecisionError::BudgetExceeded { .. })
+        ));
+        sess_inv.close().await.unwrap();
+
+        // 3. Combined decide() + send() share ONE cumulative hard_cost_cap (no 2x budget!).
+        let p_combined = Arc::new(ScriptedProvider::new());
+        p_combined.push_response(CompletionResponse {
+            content: vec![ContentBlock::text(r#"{"ok":true}"#)],
+            stop_reason: ModelStopReason::Stop,
+            usage: TokenUsage {
+                input_tokens: 20,
+                output_tokens: 5,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+            },
+            reported_cost: Some(MicroUsd::try_from_micros(600).unwrap()),
+            answering_provider: Some("anthropic".to_owned()),
+            model_id: "claude-sonnet-4-5".to_owned(),
+        });
+        p_combined.push_response(CompletionResponse {
+            content: vec![ContentBlock::text("Turn 1 spent 500")],
+            stop_reason: ModelStopReason::Stop,
+            usage: TokenUsage {
+                input_tokens: 20,
+                output_tokens: 10,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+            },
+            reported_cost: Some(MicroUsd::try_from_micros(500).unwrap()),
+            answering_provider: Some("anthropic".to_owned()),
+            model_id: "claude-sonnet-4-5".to_owned(),
+        });
+        let agent_comb = Agent::builder()
+            .in_dir(ws.path())
+            .with_model("anthropic/claude-sonnet-4-5")
+            .with_provider(Arc::clone(&p_combined) as Arc<dyn ModelProvider>)
+            .with_residency(ResidencyPolicy::us())
+            .with_max_spend(MicroUsd::try_from_micros(1_000).unwrap())
+            .build()
+            .unwrap();
+        let mut sess_comb = agent_comb.start().await.unwrap();
+        let d_ok = sess_comb
+            .decide("precheck", [("ok", DecisionQuestion::Bool)])
+            .await
+            .unwrap();
+        assert_eq!(d_ok.get_bool("ok"), Some(true));
+        let t_out = sess_comb.send("run turn 1").await.unwrap();
+        assert_eq!(
+            sess_comb.total_cost(),
+            MicroUsd::try_from_micros(1_100).unwrap()
+        );
+        // Next turn inside send() MUST be blocked pre-call by HardBudgetLimit (600 + 500 >= 1000)!
+        let reqs_before = p_combined.recorded_requests().len();
+        let blocked_send = sess_comb.send("turn 2 should block").await.unwrap();
+        assert_eq!(blocked_send.stop_reason, StopReason::HardBudgetLimit);
+        assert_eq!(p_combined.recorded_requests().len(), reqs_before);
+        let _ = t_out;
+        sess_comb.close().await.unwrap();
+
+        if let Ok(sess) = Arc::try_unwrap(session) {
+            sess.close().await.unwrap();
+        }
     }
 }

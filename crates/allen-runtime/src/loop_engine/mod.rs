@@ -160,6 +160,23 @@ impl<S: AgentStore> SessionRuntime<S> {
     pub fn final_check(&self) -> Option<&Arc<dyn FinalAnswerCheck>> {
         self.final_check.as_ref()
     }
+
+    /// Executes an out-of-band typed decision request using this runtime's [`ModelProvider`]
+    /// without reading or mutating the attached [`AgentStore`].
+    ///
+    /// Delegates directly to [`crate::decide::decide`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::decide::DecisionError`] on invalid requests/schemas, budget cap refusal,
+    /// residency refusal, provider errors, or malformed/non-conforming structured output.
+    pub async fn decide(
+        &self,
+        request: crate::decide::DecisionRequest,
+        options: crate::decide::DecisionOptions,
+    ) -> Result<crate::decide::DecisionResult, crate::decide::DecisionError> {
+        crate::decide::decide(self.provider.as_ref(), request, options).await
+    }
 }
 
 impl<S: AgentStore> SessionRuntimeBuilder<S> {

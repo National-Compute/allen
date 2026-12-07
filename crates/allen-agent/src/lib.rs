@@ -102,6 +102,10 @@ pub use agent::{
     Agent, AgentBuilder, AgentError, AgentEvent, AgentOutput, AgentSession, ApprovalAction,
     GitRepos, PendingApproval, StopReason, ToolCallRecord,
 };
+pub use allen_runtime::{
+    DecisionAnswer, DecisionError, DecisionOptions, DecisionQuestion, DecisionRequest,
+    DecisionResult, SharedSpendLedger, UsageMetricsSink,
+};
 #[cfg(feature = "coding-tools")]
 #[cfg_attr(docsrs, doc(cfg(feature = "coding-tools")))]
 pub use fs::{EditOutcome, WorkspaceFs, WorkspaceFsError, WorkspaceRead};

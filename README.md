@@ -2,7 +2,7 @@
   <img src="docs/assets/allen-banner.png" alt="Allen — Lightweight, durable Rust agent harness" width="100%" />
 </p>
 
-<h1 align="center">Allen 1.3</h1>
+<h1 align="center">Allen 1.4</h1>
 <p align="center">
   Lightweight, durable Rust agent harness for production AI workflows.<br />
   Dual-licensed under <code>MIT OR Apache-2.0</code> · Rust 2024 · MSRV <code>1.94</code> · Built by <a href="https://nationalcompute.io">National Compute</a>
@@ -15,13 +15,15 @@
   <a href="docs/workspace-layout.md">Crates</a> ·
   <a href="#quickstart">Quickstart</a> ·
   <a href="docs/standard/README.md">Standard Spec</a> ·
+  <a href="docs/skill.md">Skill Cookbook</a> ·
+  <a href="docs/llms-full.txt">llms-full.txt</a> ·
   <a href="#security--invariants">Security</a> ·
   <a href="#license">License</a>
 </p>
 
 Most AI agent frameworks break down once you run them in production: prompt rules slip under untrusted tool output, floating-point spend counters drift, crashed workers replay live HTTP or repository mutations, and unguarded fetchers follow redirects to internal metadata hosts.
 
-**Allen 1.3** is an open-source Rust agent harness engineered for lightweight memory use, compiled state-machine policy guards, durable append-only execution, single-owner Tokio actors, HTTP/2 pooled transport with post-quantum TLS, and DNS-pinned HTTP egress. Every crate enforces `#![forbid(unsafe_code)]`, `#![warn(missing_docs)]`, `warnings = "deny"`, Rust edition `2024`, and MSRV `1.94`.
+**Allen 1.4** is an open-source Rust agent harness engineered for lightweight memory use, compiled state-machine policy guards, durable append-only execution, single-owner Tokio actors, HTTP/2 pooled transport with post-quantum TLS, and DNS-pinned HTTP egress. Every crate enforces `#![forbid(unsafe_code)]`, `#![warn(missing_docs)]`, `warnings = "deny"`, Rust edition `2024`, and MSRV `1.94`.
 
 ## Why Allen
 
@@ -55,32 +57,39 @@ See [`docs/workspace-layout.md`](docs/workspace-layout.md) for the full 11-crate
 - [Layer 3 & 4 — Headless Runtime, Harness & High-Level Agent SDK](docs/standard/layer-3-runtime-harness.md) — `SessionRuntime`, `ToolRegistry`, `RuntimeHook`/`UsageMetricsSink`, `GuardApprovalHook`, `SkillWorkspace`, MCP discovery, Git/GitHub tools, and Layer 4 `allen-agent`.
 - [Conformance & Security](docs/standard/conformance-and-security.md) — threat model, layer boundary enforcement, and release verification gates.
 
+### Coding-Agent Guides
+
+- [Agent Service Cookbook (`docs/skill.md`)](docs/skill.md) — single-pass guide for scaffolding a self-hosted Rust service on `allen-agent` with `GuardApprovalHook`, `MicroUsd` budgets, origin-pinned `CredentialGrant` calls, and out-of-band `decide()`.
+- [Full Documentation Bundle (`docs/llms-full.txt`)](docs/llms-full.txt) — compact single-file context aggregating the overview, standard specification, fluent SDK examples, `CredentialGrant`, and `decide()`.
+
 ## Quickstart
 
 ### Consuming via Cargo
 
-Add `allen-agent` for the batteries-included builder and confined workspace coding tools, or pick lower-layer Allen crates from [crates.io](https://crates.io) in `Cargo.toml`:
+Add `allen-agent` (`1.4.0` on [crates.io](https://crates.io)) for the batteries-included builder and confined workspace coding tools, or pick lower-layer Allen crates directly in `Cargo.toml`:
 
 ```toml
 [dependencies]
-allen-agent = "1.3"
+allen-agent = "1.4"
 tokio = { version = "1.48", features = ["rt-multi-thread", "macros"] }
 ```
+
+`Allen 1.4` adds origin-pinned write-only HTTP credentials (`allen_http::grants::CredentialGrant`, `allen_credentials::grants::load_grant_store_from_file`), out-of-band typed `decide()` (`allen_runtime::decide`, `Agent::decide`, `AgentSession::decide`, `SharedSpendLedger`), and single-file guides (`docs/skill.md`, `docs/llms-full.txt`).
 
 Or wire Layers 0–3 directly:
 
 ```toml
 [dependencies]
-allen-types = "1.3"
-allen-policy = "1.3"
-allen-store = "1.3"
-allen-model = "1.3"
-allen-runtime = "1.3"
-allen-harness = "1.3"
+allen-types = "1.4"
+allen-policy = "1.4"
+allen-store = "1.4"
+allen-model = "1.4"
+allen-runtime = "1.4"
+allen-harness = "1.4"
 tokio = { version = "1.48", features = ["rt", "macros", "sync"] }
 ```
 
-Add `allen-store-sqlite = "1.3"` (or `allen-agent = { version = "1.3", features = ["sqlite"] }`) when persisting sessions to SQLite instead of `InMemoryStore`.
+Add `allen-store-sqlite = "1.4"` (or `allen-agent = { version = "1.4", features = ["sqlite"] }`) when persisting sessions to SQLite instead of `InMemoryStore`.
 
 ### Minimal Layer 4 Agent Example
 
