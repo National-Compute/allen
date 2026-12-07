@@ -21,6 +21,10 @@ pub use crate::tools::{EditTool, ReadTool, WriteTool, coding_tools, read_only_to
 pub use allen_model::provider::{ModelProvider, ResidencyPolicy, SecretString, WireProtocol};
 pub use allen_policy::spend::BudgetLimits;
 pub use allen_runtime::tools::Tool;
+pub use allen_runtime::{
+    DecisionAnswer, DecisionError, DecisionOptions, DecisionQuestion, DecisionRequest,
+    DecisionResult, SharedSpendLedger, UsageMetricsSink,
+};
 pub use allen_store::InMemoryStore;
 #[cfg(feature = "sqlite")]
 #[cfg_attr(docsrs, doc(cfg(feature = "sqlite")))]

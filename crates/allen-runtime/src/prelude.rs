@@ -4,6 +4,10 @@
 //! [`RuntimeOptions`], registering [`RuntimeHook`] middleware, or exporting ATIF trajectories.
 
 pub use crate::atif::{AtifExportOptions, export_entries_to_atif_json};
+pub use crate::decide::{
+    DecisionAnswer, DecisionError, DecisionOptions, DecisionQuestion, DecisionRequest,
+    DecisionResult, SharedSpendLedger, decide,
+};
 pub use crate::events::{CollectingEventSink, EventSink, NoopEventSink, RunOutcome, RuntimeEvent};
 pub use crate::hooks::{
     AfterModelCallContext, AnswerCheckVerdict, CacheWarmHook, ChildOrchestrator,

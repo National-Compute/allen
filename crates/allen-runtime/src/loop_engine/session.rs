@@ -121,6 +121,9 @@ impl<S: AgentStore + 'static> SessionRuntime<S> {
             tool_failures: ToolFailureTracker::default(),
             tainted_by_untrusted_input: options.initially_tainted || branch_tainted,
         };
+        if let Some(ref ledger) = options.external_spend {
+            ledger.sync_session_committed(state.committed_cost, state.committed_tokens);
+        }
 
         // Replay durable model, thinking, and tool allowlist state so restarted or recycled
         // runtimes preserve exact session configuration.
@@ -774,12 +777,18 @@ impl<S: AgentStore + 'static> SessionRuntime<S> {
         let outcome = self
             .serve_session_with_outcome(lease, prompt, options.clone(), rx, cancel)
             .await?;
-        Ok(outcome.unwrap_or(RunOutcome {
-            stop_reason: TurnStopReason::Cancelled,
-            final_response: None,
-            budget: BudgetSnapshot::evaluate(MicroUsd::ZERO, MicroUsd::ZERO, 0, options.limits),
-            turns: 0,
-            blank_restarts: 0,
+        Ok(outcome.unwrap_or_else(|| {
+            let (cost, tokens) = options
+                .external_spend
+                .as_ref()
+                .map_or((MicroUsd::ZERO, 0), |l| l.totals());
+            RunOutcome {
+                stop_reason: TurnStopReason::Cancelled,
+                final_response: None,
+                budget: BudgetSnapshot::evaluate(cost, MicroUsd::ZERO, tokens, options.limits),
+                turns: 0,
+                blank_restarts: 0,
+            }
         }))
     }
 }

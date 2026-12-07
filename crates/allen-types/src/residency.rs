@@ -412,6 +412,12 @@ impl ProviderRegistry {
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
+
+    /// Returns `true` if at least one provider in this registry is assigned to `region`.
+    #[must_use]
+    pub fn has_any_for(&self, region: RestrictedRegion) -> bool {
+        self.entries.values().any(|entry| *entry == region)
+    }
 }
 
 impl ProviderPolicy {

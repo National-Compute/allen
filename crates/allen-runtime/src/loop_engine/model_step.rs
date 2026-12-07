@@ -152,7 +152,7 @@ impl<S: AgentStore + 'static> SessionRuntime<S> {
             transition_session_lifecycle(state.lifecycle, SessionLifecycleEvent::TurnSettled)
                 .map_err(|e| StoreError::Backend(e.to_string()))?;
 
-        let final_budget = state.budget_snapshot(options.limits);
+        let final_budget = state.budget_snapshot(options.limits, options.external_spend.as_deref());
         let mut finish_step = StepCommit::empty(state.revision);
         let mut receipt_payload = serde_json::json!({
             "stop_reason": stop_reason,
@@ -269,7 +269,8 @@ impl<S: AgentStore + 'static> SessionRuntime<S> {
                     stop_requested,
                 });
             }
-            let pre_budget = state.budget_snapshot(options.limits);
+            let pre_budget =
+                state.budget_snapshot(options.limits, options.external_spend.as_deref());
             if matches!(
                 pre_budget.verdict,
                 SpendVerdict::DenyHardLimit | SpendVerdict::FailClosed
@@ -364,7 +365,7 @@ impl<S: AgentStore + 'static> SessionRuntime<S> {
                 break TurnStopReason::Cancelled;
             }
             let pre_step_budget = apply_external_soft_stop(
-                state.budget_snapshot(options.limits),
+                state.budget_snapshot(options.limits, options.external_spend.as_deref()),
                 options,
                 final_turn_used,
             );
@@ -769,7 +770,7 @@ impl<S: AgentStore + 'static> SessionRuntime<S> {
             }
             state.committed_cost = state.committed_cost.saturating_add(settled.amount);
             state.committed_tokens = state.committed_tokens.saturating_add(resp.usage.total());
-            let budget = state.budget_snapshot(options.limits);
+            let budget = state.budget_snapshot(options.limits, options.external_spend.as_deref());
             self.events.emit(RuntimeEvent::BudgetUpdated { budget });
 
             // Blank-first-reply restart check before counting a completed turn.
@@ -997,7 +998,7 @@ impl<S: AgentStore + 'static> SessionRuntime<S> {
                     self.flush_pending_steers(lease, state, &mut live.pending_steers)
                         .await?;
                     let post_tool_budget = apply_external_soft_stop(
-                        state.budget_snapshot(options.limits),
+                        state.budget_snapshot(options.limits, options.external_spend.as_deref()),
                         options,
                         final_turn_used,
                     );

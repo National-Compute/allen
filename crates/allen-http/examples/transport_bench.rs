@@ -354,6 +354,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if cfg.tracy_wait_ms > 0 && allen_http::is_tracy_connected() {
         tokio::time::sleep(Duration::from_millis(cfg.tracy_wait_ms.min(500))).await;
     }
+    #[cfg(not(feature = "tracy"))]
+    let _ = cfg.tracy_wait_ms;
 
     Ok(())
 }

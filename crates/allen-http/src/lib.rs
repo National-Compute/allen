@@ -14,6 +14,9 @@
 //!   `install_default_tls_provider`).
 //! - [`egress`] — SSRF-hardened egress client (`safe_http_request`, `is_public_ip`,
 //!   `EgressPolicy`, `SafeHttpConfig`, `SafeHttpError`, `SafeHttpResponse`, `HttpMethod`).
+//! - [`grants`] — Origin-pinned write-only HTTP credential grants (`CredentialGrant`,
+//!   `CredentialGrantStore`, `InMemoryGrantStore`, `granted_http_request`) with response
+//!   secret scrubbing.
 //! - `pool` (re-exported at crate root) — Connection pooling, `TransportMode`, `HttpVersion`,
 //!   and per-phase [`RequestTimings`].
 
@@ -24,6 +27,7 @@
 
 pub mod client;
 pub mod egress;
+pub mod grants;
 mod pool;
 
 pub use client::{
@@ -36,6 +40,12 @@ pub use egress::{
     EgressPolicy, HttpMethod, InvalidHttpMethodError, PublicUrlError, SafeHttpConfig,
     SafeHttpError, SafeHttpResponse, is_forbidden_hostname, is_public_ip, safe_http_request,
     validate_public_http_url,
+};
+pub use grants::{
+    CredentialGrant, CredentialGrantStore, GrantAllowPolicy, GrantError, GrantFuture, GrantKind,
+    GrantName, GrantPolicy, GrantedHttpRequest, InMemoryGrantStore, MAX_CALLER_ID_LEN,
+    MAX_GRANT_NAME_LEN, MAX_GRANT_ORIGINS, MIN_GRANT_SECRET_LEN, OriginPattern,
+    granted_http_request,
 };
 pub use pool::{HttpVersion, RequestTimings, TransportMode, clear_http_connection_pool};
 

@@ -15,6 +15,8 @@
   <a href="docs/workspace-layout.md">Crates</a> ·
   <a href="#quickstart">Quickstart</a> ·
   <a href="docs/standard/README.md">Standard Spec</a> ·
+  <a href="docs/skill.md">Skill Cookbook</a> ·
+  <a href="docs/llms-full.txt">llms-full.txt</a> ·
   <a href="#security--invariants">Security</a> ·
   <a href="#license">License</a>
 </p>
@@ -55,17 +57,24 @@ See [`docs/workspace-layout.md`](docs/workspace-layout.md) for the full 11-crate
 - [Layer 3 & 4 — Headless Runtime, Harness & High-Level Agent SDK](docs/standard/layer-3-runtime-harness.md) — `SessionRuntime`, `ToolRegistry`, `RuntimeHook`/`UsageMetricsSink`, `GuardApprovalHook`, `SkillWorkspace`, MCP discovery, Git/GitHub tools, and Layer 4 `allen-agent`.
 - [Conformance & Security](docs/standard/conformance-and-security.md) — threat model, layer boundary enforcement, and release verification gates.
 
+### Coding-Agent Guides
+
+- [Agent Service Cookbook (`docs/skill.md`)](docs/skill.md) — single-pass guide for scaffolding a self-hosted Rust service on `allen-agent` with `GuardApprovalHook`, `MicroUsd` budgets, origin-pinned `CredentialGrant` calls, and out-of-band `decide()`.
+- [Full Documentation Bundle (`docs/llms-full.txt`)](docs/llms-full.txt) — compact single-file context aggregating the overview, standard specification, fluent SDK examples, `CredentialGrant`, and `decide()`.
+
 ## Quickstart
 
 ### Consuming via Cargo
 
-Add `allen-agent` for the batteries-included builder and confined workspace coding tools, or pick lower-layer Allen crates from [crates.io](https://crates.io) in `Cargo.toml`:
+Add `allen-agent` (`1.3.0` on [crates.io](https://crates.io)) for the batteries-included builder and confined workspace coding tools, or pick lower-layer Allen crates directly in `Cargo.toml`:
 
 ```toml
 [dependencies]
 allen-agent = "1.3"
 tokio = { version = "1.48", features = ["rt-multi-thread", "macros"] }
 ```
+
+> **Note on `v1.4` primitives:** Origin-pinned HTTP grants (`allen_http::grants::CredentialGrant`, `allen_credentials::grants::load_grant_store_from_file`) and out-of-band `decide()` (`allen_runtime::decide`, `Agent::decide`, `AgentSession::decide`, `SharedSpendLedger`) are `v1.4` additions on the repository branch and are not yet included in `1.3.0` on crates.io; depend on the repository `git` URL or workspace `path` crates until `1.4.0` is published.
 
 Or wire Layers 0–3 directly:
 

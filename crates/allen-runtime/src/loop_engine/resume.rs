@@ -213,6 +213,10 @@ impl<S: AgentStore + 'static> SessionRuntime<S> {
             tainted_by_untrusted_input: options.initially_tainted || branch_tainted,
         };
 
+        if let Some(ref ledger) = options.external_spend {
+            ledger.sync_session_committed(state.committed_cost, state.committed_tokens);
+        }
+
         if let Some(model_id) = latest_model_from_branch(&state.branch) {
             state.model_id = model_id;
         }
@@ -265,7 +269,8 @@ impl<S: AgentStore + 'static> SessionRuntime<S> {
                 )
                 .await?;
             } else {
-                let final_budget = state.budget_snapshot(options.limits);
+                let final_budget =
+                    state.budget_snapshot(options.limits, options.external_spend.as_deref());
                 self.store
                     .finish_run(&lease, TerminalRunStatus::Completed, None)
                     .await?;
@@ -310,7 +315,7 @@ impl<S: AgentStore + 'static> SessionRuntime<S> {
             )
             .await?;
 
-        let final_budget = state.budget_snapshot(options.limits);
+        let final_budget = state.budget_snapshot(options.limits, options.external_spend.as_deref());
         let final_status = terminal_status_for_stop_reason(res.stop_reason);
         self.store.finish_run(&lease, final_status, None).await?;
         self.events.emit(RuntimeEvent::RunCompleted {

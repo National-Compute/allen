@@ -372,13 +372,31 @@ impl SessionState {
         self.branch.last().map(|e| e.entry_id.clone())
     }
 
-    pub(super) fn budget_snapshot(&self, limits: BudgetLimits) -> BudgetSnapshot {
-        BudgetSnapshot::evaluate(
-            self.committed_cost,
-            MicroUsd::ZERO,
-            self.committed_tokens,
-            limits,
-        )
+    pub(super) fn budget_snapshot(
+        &self,
+        limits: BudgetLimits,
+        external_spend: Option<&crate::decide::SharedSpendLedger>,
+    ) -> BudgetSnapshot {
+        let Some(ledger) = external_spend else {
+            return BudgetSnapshot::evaluate(
+                self.committed_cost,
+                MicroUsd::ZERO,
+                self.committed_tokens,
+                limits,
+            );
+        };
+        ledger.sync_session_committed(self.committed_cost, self.committed_tokens);
+        let (checked_cost, checked_tokens) = ledger.checked_totals();
+        let (Some(total_cost), Some(total_tokens)) = (checked_cost, checked_tokens) else {
+            let (fallback_cost, fallback_tokens) = ledger.totals();
+            return BudgetSnapshot {
+                committed_cost: fallback_cost,
+                reserved_in_flight: MicroUsd::ZERO,
+                committed_tokens: fallback_tokens,
+                verdict: SpendVerdict::FailClosed,
+            };
+        };
+        BudgetSnapshot::evaluate(total_cost, MicroUsd::ZERO, total_tokens, limits)
     }
 
     pub(crate) fn build_messages(&self, prompt: &PromptPrefix) -> Vec<Message> {

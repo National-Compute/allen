@@ -1,0 +1,900 @@
+# Allen Full Context (`llms-full.txt`)
+
+Self-contained technical context for the Allen open-source Rust agent harness (`MIT OR Apache-2.0`, Rust edition `2024`, MSRV `1.94`, `#![forbid(unsafe_code)]`).
+Aggregates the repository overview, workspace layout, Layered Standard Specification (`docs/standard/*.md`), and compiling SDK recipes for `allen-agent`, `CredentialGrant`, and `decide()`.
+
+> **Crate Versions (`1.3.0` vs `v1.4`):** Released `1.3.0` crates on crates.io cover Layers 0–4 (`Agent`, `SessionRuntime`, `GuardApprovalHook`, `MicroUsd`). The `v1.4` primitives shown in the recipes below—`allen_http::grants::CredentialGrant`, `allen_credentials::grants::load_grant_store_from_file`, and `allen_runtime::decide` / `Agent::decide` / `SharedSpendLedger`—live on the repository branch until `1.4.0` is published; use the repository `git` URL or workspace `path` crates when building them.
+
+---
+
+
+<!-- Repository Overview (`README.md`) -->
+
+<p align="center">
+  <img src="docs/assets/allen-banner.png" alt="Allen — Lightweight, durable Rust agent harness" width="100%" />
+</p>
+
+<h1 align="center">Allen 1.3</h1>
+<p align="center">
+  Lightweight, durable Rust agent harness for production AI workflows.<br />
+  Dual-licensed under <code>MIT OR Apache-2.0</code> · Rust 2024 · MSRV <code>1.94</code> · Built by <a href="https://nationalcompute.io">National Compute</a>
+</p>
+
+<p align="center">
+  <a href="#why-allen">Why Allen</a> ·
+  <a href="#transport-cryptography--supply-chain">Transport &amp; Supply Chain</a> ·
+  <a href="#layered-architecture">Architecture</a> ·
+  <a href="docs/workspace-layout.md">Crates</a> ·
+  <a href="#quickstart">Quickstart</a> ·
+  <a href="docs/standard/README.md">Standard Spec</a> ·
+  <a href="docs/skill.md">Skill Cookbook</a> ·
+  <a href="docs/llms-full.txt">llms-full.txt</a> ·
+  <a href="#security--invariants">Security</a> ·
+  <a href="#license">License</a>
+</p>
+
+Most AI agent frameworks break down once you run them in production: prompt rules slip under untrusted tool output, floating-point spend counters drift, crashed workers replay live HTTP or repository mutations, and unguarded fetchers follow redirects to internal metadata hosts.
+
+**Allen 1.3** is an open-source Rust agent harness engineered for lightweight memory use, compiled state-machine policy guards, durable append-only execution, single-owner Tokio actors, HTTP/2 pooled transport with post-quantum TLS, and DNS-pinned HTTP egress. Every crate enforces `#![forbid(unsafe_code)]`, `#![warn(missing_docs)]`, `warnings = "deny"`, Rust edition `2024`, and MSRV `1.94`.
+
+## Why Allen
+
+- **Fail-closed crash recovery and atomic step commits ([`allen-runtime`](crates/allen-runtime/README.md), [`allen-store`](crates/allen-store/README.md), [`allen-store-sqlite`](crates/allen-store-sqlite/README.md)):** Every message, model turn, tool claim, spend entry, and idempotent `CommandId` receipt commits in a single atomic `StepCommit` fenced by `OwnerFence` leases and `SessionRevision` CAS. When a worker crashes mid-request, startup recovery transitions interrupted `Claimed` effects to `Unknown` and fails closed on resume until the host reconciles them externally, blocking blind double-execution of non-idempotent side effects.
+- **Compiled separation of duties and integer spend caps ([`allen-policy`](crates/allen-policy/README.md), [`allen-types`](crates/allen-types/README.md)):** A 7-role `ExecutionRole` delegation matrix separates authorities (`Sponsor`, `Manager`), builders (`Worker`, `Support`), and read-only verifiers (`Reviewer`, `Verifier`, `Auditor`) so builders cannot approve their own work, while child agents monotonically narrow their parent `PolicyCeiling`. Exact integer `MicroUsd` accounting (`$1 = 1_000_000`) eliminates floating-point drift, conservative fallback pricing substitutes safe rates for artificially low cost reports, and `BudgetLimits` halts turns before effects exceed spend caps.
+- **Five-dialect streaming, post-quantum HTTP/2 transport, and DNS-pinned SSRF defense ([`allen-model`](crates/allen-model/README.md), [`allen-credentials`](crates/allen-credentials/README.md), [`allen-http`](crates/allen-http/README.md)):** Streams SSE across `AnthropicMessages`, `OpenAiResponses`, `OpenAiCompletions`, `OpenAiCodexResponses`, and `GoogleGenerativeAi` over pooled `hyper` v1 HTTP/1.1 and HTTP/2 connections with `rustls` on `aws-lc-rs` (`X25519MLKEM768`) and per-phase `RequestTimings`. `ProviderPolicy` enforces ZDR and residency verification before delivering unverified chunks, `LayeredCredentialProvider` loads `0600` credential stores without shell command substitution, and `safe_http_request` pins the validated `SocketAddr` across redirect hops to stop DNS-rebinding TOCTOU.
+- **Pure `wasm32` policy cores, typed boundaries, and fluent Layer 4 SDK ([`allen-protocol`](crates/allen-protocol/README.md), [`allen-harness`](crates/allen-harness/README.md), [`allen-agent`](crates/allen-agent/README.md)):** `allen-types`, `allen-policy`, `allen-protocol`, and default-free `allen-model` compile to `wasm32-unknown-unknown` with zero Tokio, SQL drivers, or filesystem I/O, checked by [`scripts/check-boundaries.sh`](scripts/check-boundaries.sh). Runtime and I/O crates emit structured `tracing` spans (`profiling` and `tracy` stay opt-in) and surface typed `thiserror` error contracts while leaving storage, sandboxes, and telemetry swappable via traits, and [`allen-agent`](crates/allen-agent/README.md) wraps those primitives into a minimal builder/session API with confined `read`/`write`/`edit`/`bash` tools and pause/resume guard approvals.
+
+## Transport, Cryptography & Supply Chain
+
+- **Post-quantum hybrid TLS and HTTP/2 pooling (`allen-http`):** Outbound connections use `hyper` v1 (`HTTP/1.1` + `HTTP/2` ALPN multiplexing with warm connection reuse) over `tokio-rustls` / `rustls 0.23` backed by `aws-lc-rs` with `prefer-post-quantum` (`X25519MLKEM768` hybrid key exchange) and report DNS, TCP, proxy `CONNECT`, TLS handshake, response-header, and setup timings in `RequestTimings`.
+- **Curated minimal supply chain:** Workspace versions are centralized in root [`Cargo.toml`](Cargo.toml) (`hyper`, `http`, `http-body-util`, `httparse`, `url`, `base64`, `thiserror`, `strum`, `tempfile`, `rustix`, `tracing`), replacing ad-hoc framing and shell/path wrappers with audited primitives while gating `tracing-subscriber` (`profiling`) and `tracing-tracy` (`tracy`) behind opt-in features so default builds stay lean.
+- **Verified layer isolation:** `allen-harness` confines workspace file reads via `rustix` `openat` + `O_NOFOLLOW`, `allen-types::text` provides one shared UTF-8 boundary truncation and hex helper, and CI verifies `wasm32-unknown-unknown` builds plus zero-SQL/zero-Tokio isolation rules on every pull request.
+
+## Layered Architecture
+
+Dependencies flow strictly downward from Layer 4 ([`allen-agent`](crates/allen-agent/README.md)) through Layers 3–0 so application orchestration, headless runtimes, model transports, persistence, HTTP egress, and pure policy stay cleanly separated:
+
+<p align="center">
+  <img src="docs/assets/allen-architecture.png" alt="Allen crate architecture flowing downward from Runtime & Harness (Layer 3) to Core & Policy (Layer 0), extended by Layer 4 (allen-agent)" width="100%" />
+</p>
+
+See [`docs/workspace-layout.md`](docs/workspace-layout.md) for the full 11-crate dependency graph (including Layer 4 [`allen-agent`](crates/allen-agent/README.md)), feature flags, module breakdown, and crate README links.
+
+### Standard Specification
+
+- [Standard Overview](docs/standard/README.md) — layered architecture, feature matrix, and compatibility guarantees.
+- [Layer 0 — Pure Core & Policy](docs/standard/layer-0-core.md) — boundary types, `MicroUsd` arithmetic, separation-of-duties policy, and FSMs.
+- [Layer 1 — Persistence, Transport & Protocol](docs/standard/layer-1-store.md) — `AgentStore`, atomic `StepCommit`, SQLite backend, SSRF-guarded HTTP, and protocol extension envelopes.
+- [Layer 2 — Model Transport & Credentials](docs/standard/layer-2-model.md) — five-dialect LLM streaming, residency/ZDR contracts, offline/live catalogs, and layered `CredentialProvider` resolution.
+- [Layer 3 & 4 — Headless Runtime, Harness & High-Level Agent SDK](docs/standard/layer-3-runtime-harness.md) — `SessionRuntime`, `ToolRegistry`, `RuntimeHook`/`UsageMetricsSink`, `GuardApprovalHook`, `SkillWorkspace`, MCP discovery, Git/GitHub tools, and Layer 4 `allen-agent`.
+- [Conformance & Security](docs/standard/conformance-and-security.md) — threat model, layer boundary enforcement, and release verification gates.
+
+### Coding-Agent Guides
+
+- [Agent Service Cookbook (`docs/skill.md`)](docs/skill.md) — single-pass guide for scaffolding a self-hosted Rust service on `allen-agent` with `GuardApprovalHook`, `MicroUsd` budgets, origin-pinned `CredentialGrant` calls, and out-of-band `decide()`.
+- [Full Documentation Bundle (`docs/llms-full.txt`)](docs/llms-full.txt) — compact single-file context aggregating the overview, standard specification, fluent SDK examples, `CredentialGrant`, and `decide()`.
+
+## Quickstart
+
+### Consuming via Cargo
+
+Add `allen-agent` (`1.3.0` on [crates.io](https://crates.io)) for the batteries-included builder and confined workspace coding tools, or pick lower-layer Allen crates directly in `Cargo.toml`:
+
+```toml
+[dependencies]
+allen-agent = "1.3"
+tokio = { version = "1.48", features = ["rt-multi-thread", "macros"] }
+```
+
+> **Note on `v1.4` primitives:** Origin-pinned HTTP grants (`allen_http::grants::CredentialGrant`, `allen_credentials::grants::load_grant_store_from_file`) and out-of-band `decide()` (`allen_runtime::decide`, `Agent::decide`, `AgentSession::decide`, `SharedSpendLedger`) are `v1.4` additions on the repository branch and are not yet included in `1.3.0` on crates.io; depend on the repository `git` URL or workspace `path` crates until `1.4.0` is published.
+
+Or wire Layers 0–3 directly:
+
+```toml
+[dependencies]
+allen-types = "1.3"
+allen-policy = "1.3"
+allen-store = "1.3"
+allen-model = "1.3"
+allen-runtime = "1.3"
+allen-harness = "1.3"
+tokio = { version = "1.48", features = ["rt", "macros", "sync"] }
+```
+
+Add `allen-store-sqlite = "1.3"` (or `allen-agent = { version = "1.3", features = ["sqlite"] }`) when persisting sessions to SQLite instead of `InMemoryStore`.
+
+### Minimal Layer 4 Agent Example
+
+```rust,no_run
+use allen_agent::prelude::*;
+
+#[tokio::main]
+async fn main() -> Result<(), AgentError> {
+    let agent = Agent::builder()
+        .in_dir(".")
+        .with_coding_tools()
+        .with_model_from_env()
+        .build()?;
+
+    let mut session = agent.start().await?;
+    let mut out = session.send("Inspect Cargo.toml and summarize dependencies.").await?;
+    while let StopReason::AwaitingApproval(pending) = out.stop_reason {
+        out = session.deny(&pending.approval_id, "dry-run").await?;
+    }
+    println!("{}", out.text);
+    session.close().await?;
+    Ok(())
+}
+```
+
+### Minimal Runtime and Harness Example
+
+```rust
+use allen_harness::prelude::*;
+use allen_model::provider::{CompletionResponse, ScriptedProvider, StopReason, WireProtocol};
+use allen_policy::policy::{Allowlist, EffectClass, ExecutionRole, PolicyCeiling, StaticPolicyGate};
+use allen_policy::spend::BudgetLimits;
+use allen_runtime::prelude::*;
+use allen_store::{InMemoryStore, LeaseStore, OwnerId, SessionStore};
+use allen_types::ids::{SessionId, TenantId};
+use allen_types::money::{MicroUsd, TokenUsage};
+use allen_types::session::{ContentBlock, ThinkingLevel};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::watch;
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let store = Arc::new(InMemoryStore::new());
+    let tenant = TenantId::try_new("org:demo")?;
+    let session = SessionId::try_new("sess:1")?;
+    let owner = OwnerId::try_new("worker-1")?;
+    store.create_session(&tenant, &session, None).await?;
+    let lease = store
+        .acquire_session_lease(&tenant, &session, &owner, Duration::from_secs(30))
+        .await?;
+
+    let provider = Arc::new(ScriptedProvider::new());
+    provider.push_response(CompletionResponse {
+        content: vec![ContentBlock::text("All checks green.")],
+        stop_reason: StopReason::Stop,
+        usage: TokenUsage::default(),
+        reported_cost: None,
+        answering_provider: Some("anthropic".into()),
+        model_id: "claude-sonnet-4-5".into(),
+    });
+
+    let ceiling = PolicyCeiling::try_new(
+        ExecutionRole::Auditor,
+        vec![EffectClass::ReadFs],
+        Allowlist::deny_all(),                // allowed_tools
+        Allowlist::Any,                       // read_roots
+        Allowlist::deny_all(),                // write_roots
+        Some(MicroUsd::try_from_micros(1_000_000)?), // max_spend ($1.00)
+        0,                                    // max_depth
+    )?;
+    let gate = Arc::new(StaticPolicyGate::new(ceiling, /* revision */ 1));
+    let tools = Arc::new(StaticToolRegistry::try_new(vec![])?);
+    let system_prompt = build_stable_system_prompt(SessionMode::Code, false, &[]);
+
+    let runtime = SessionRuntime::builder(store, provider, gate, tools).build();
+    let options = RuntimeOptions::new("claude-sonnet-4-5", WireProtocol::AnthropicMessages)
+        .with_thinking(ThinkingLevel::Low)
+        .with_limits(BudgetLimits {
+            hard_cost_cap: Some(MicroUsd::try_from_micros(1_000_000)?),
+            ..BudgetLimits::default()
+        })
+        .with_approval_hook(Arc::new(GuardApprovalHook));
+
+    let (_tx, cancel) = watch::channel(false);
+    let outcome = runtime
+        .run_once(
+            lease,
+            PromptPrefix::stable_only(system_prompt),
+            vec![ContentBlock::text("Verify status")],
+            options,
+            cancel,
+        )
+        .await?;
+    assert_eq!(outcome.stop_reason, TurnStopReason::Completed);
+    Ok(())
+}
+```
+
+Run the included workspace examples directly:
+
+```sh
+cargo run -p allen-policy --example policy_and_budget
+cargo run -p allen-http --example transport_bench -- --local
+cargo run -p allen-runtime --example in_memory_turn_loop
+cargo run -p allen-harness --example skills_and_prompt
+cargo run -p allen-agent --example headless_agent -- --demo
+```
+
+### Verification Suite
+
+Run the full local verification and boundary suite from the repository root:
+
+```sh
+cargo fmt --all --check
+cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps --all-features
+cargo test --locked --workspace --all-features
+cargo test --locked --workspace --doc --all-features
+cargo test --locked -p allen-store-sqlite
+bash scripts/check-boundaries.sh
+gitleaks detect --source . --config .gitleaks.toml --redact
+bash scripts/gitleaks-canary.sh
+```
+
+## Built With Allen
+
+[National Compute](https://nationalcompute.io) builds [SentryTower](https://sentrytower.com) on the Allen runtime, policy, and persistence crates.
+
+## Security & Invariants
+
+Every Allen crate enforces `#![forbid(unsafe_code)]`, fences state mutations with `OwnerFence` leases and `SessionRevision` CAS, and verifies SQLite migrations with SHA-256 checksums. Runtime and transport boundaries redact `SecretString` values, store local credentials in `0600` files, pin validated `SocketAddr` connections across redirects in `allen-http`, reject duplicate JSON top-level keys in `allen-policy::policy_codec`, and confine skill paths via `SkillWorkspace`. Automated layer isolation and secret-scanning gates are documented in [Conformance & Security](docs/standard/conformance-and-security.md).
+
+Report suspected security vulnerabilities privately to [security@nationalcompute.io](mailto:security@nationalcompute.io) rather than opening a public issue.
+
+## Contributing
+
+Read [`AGENTS.md`](AGENTS.md) and [`docs/standard/README.md`](docs/standard/README.md) before opening a pull request. Contributors must preserve `#![forbid(unsafe_code)]`, layer boundaries, zero-warning `clippy` and `rustdoc` checks, and SHA-pinned workflows.
+
+## License
+
+Dual-licensed under either of:
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+- MIT License ([LICENSE-MIT](LICENSE-MIT))
+
+at your option.
+
+
+<!-- Workspace Layout (`docs/workspace-layout.md`) -->
+
+# Workspace Layout
+
+Allen splits across 11 crates in Layers 0–4 so host applications can adopt the fluent Layer 4 `allen-agent` SDK or compose pure core and policy primitives, storage, model transports, or runtime orchestration independently. Every crate under [`crates/`](../crates/) enforces `#![forbid(unsafe_code)]`, `#![warn(missing_docs)]`, `warnings = "deny"`, Rust edition `2024`, and MSRV `1.94`.
+
+## Dependency Graph
+
+Dependencies flow strictly downward from Layer 4 to Layer 0, verified automatically by [`scripts/check-boundaries.sh`](../scripts/check-boundaries.sh):
+
+```mermaid
+flowchart TB
+    subgraph L4["Layer 4 — Fluent Agent SDK"]
+        Agent["allen-agent (Agent/AgentBuilder/AgentSession, decide, WorkspaceFs coding tools, Pi prompt, GuardApprovalHook)"]
+    end
+
+    subgraph L3["Layer 3 — Headless Runtime & Client-Agnostic Harness"]
+        Harness["allen-harness (prompts, GuardApprovalHook, SkillWorkspace, ask/todo, MCP, git, settings)"]
+        Runtime["allen-runtime (SessionRuntime, turn_fsm, decide, Tool/ToolRegistry, RuntimeHook, web_tools, ATIF)"]
+    end
+
+    subgraph L2["Layer 2 — Model Transports & Credentials"]
+        Credentials["allen-credentials (LayeredCredentialProvider, AuthFileStore, OAuthRefresher, grant loader)"]
+        Model["allen-model (5 wire dialects, residency/ZDR, ModelCatalog)"]
+    end
+
+    subgraph L1["Layer 1 — Persistence, Wire Transport & Protocol"]
+        Sqlite["allen-store-sqlite (SqliteAgentStore, optional durable sessions_index)"]
+        Store["allen-store (AgentStore typeclass, InMemoryStore, conformance)"]
+        Http["allen-http (HTTP/1.1 + HTTP/2 + rustls pool, CONNECT proxy, SSRF egress, CredentialGrant)"]
+        Protocol["allen-protocol (ProtocolSchema<ExtReq, ExtRes>, Request/Response<Ext>, Fact/Delta)"]
+    end
+
+    subgraph L0["Layer 0 — Pure Core & Policy (wasm32-ready, zero I/O, zero Tokio, zero SQL)"]
+        Policy["allen-policy (7x7 ExecutionRole, PolicyCeiling, spend guardrails, policy_codec)"]
+        Types["allen-types (ids, secret, time, http, money, residency, tool, lifecycle, journal, session)"]
+    end
+
+    Agent --> Harness & Runtime & Credentials & Model & Store & Policy & Http & Types
+    Agent -. "sqlite" .-> Sqlite
+    Harness --> Runtime & Credentials & Model & Protocol & Policy & Http & Types
+    Runtime --> Store & Model & Policy & Http & Types
+    Credentials --> Model & Http & Types
+    Model -. "http (default)" .-> Http
+    Model --> Types
+    Sqlite --> Store & Types
+    Sqlite -. "durable" .-> Protocol
+    Store --> Types
+    Http --> Types
+    Protocol --> Types
+    Policy --> Types
+```
+
+## Crates
+
+| Layer | Crate | Role | Features | Specification |
+| --- | --- | --- | --- | --- |
+| Layer 0 | [`allen-types`](../crates/allen-types/README.md) | Validated IDs, `SecretString`, `text` UTF-8/hex helpers, `PositiveDuration`, HTTP primitives, checked integer `MicroUsd` money/pricing math, residency policy, tool declarations, `SessionLifecycleMachine`, `EffectMachine`, and session entries (`wasm32`-ready, zero workspace deps) | `schemars` | [Layer 0](standard/layer-0-core.md) |
+| Layer 0 | [`allen-policy`](../crates/allen-policy/README.md) | Three-way separation of duties (`ExecutionRole` 7×7 delegation matrix), monotonic `PolicyCeiling::narrow`, signed `Permit` verification, `CampaignGrant`, `FrozenQualification`, multi-scope spend guardrails, and pure `policy_codec` with `RequestHook` / `SettlementHook` contracts (`wasm32`-ready) | `schemars` | [Layer 0](standard/layer-0-core.md) |
+| Layer 1 | [`allen-store`](../crates/allen-store/README.md) | Storage-agnostic `AgentStore` persistence typeclass (`LeaseStore + CommandStore + SessionStore + SpendStore`), `InMemoryStore`, atomic `StepCommit`, and shared backend conformance/concurrency suites | `conformance` | [Layer 1](standard/layer-1-store.md) |
+| Layer 1 | [`allen-store-sqlite`](../crates/allen-store-sqlite/README.md) | Single-owner Tokio actor SQLite backend (`BEGIN IMMEDIATE`, `PRAGMA synchronous = FULL`, SHA-256 migrations, `tracing`, and optional `durable` session-index store) | `durable` | [Layer 1](standard/layer-1-store.md) |
+| Layer 1 | [`allen-http`](../crates/allen-http/README.md) | Pooled `hyper` v1 HTTP/1.1 + HTTP/2 + `rustls` (`aws-lc-rs`, post-quantum `X25519MLKEM768`) transport streams, `RequestTimings`, `CONNECT` proxy support, `tracing`, SSRF-hardened outbound HTTP client, and origin-pinned `CredentialGrant` injection with response scrubbing | `tracy` | [Layer 1](standard/layer-1-store.md) |
+| Layer 1 | [`allen-protocol`](../crates/allen-protocol/README.md) | Pure `wasm32`-ready wire contracts (`Fact`, `FactKind`, `Delta`, `Snapshot`, `CommandEnvelope`), generic RPC envelopes (`Request<Ext>`, `Response<Ext>`, `ProtocolSchema<ExtReq, ExtRes>`), admission preflight, delta validation, and `SessionAuthorityPort` | `schemars` | [Layer 1](standard/layer-1-store.md) |
+| Layer 2 | [`allen-model`](../crates/allen-model/README.md) | Five-dialect incremental LLM streaming (`AnthropicMessages`, `OpenAiResponses`, `OpenAiCompletions`, `OpenAiCodexResponses`, `GoogleGenerativeAi`), ZDR/US residency enforcement, prompt caching, and live `/models` discovery (`--no-default-features` compiles to `wasm32`) | `http` (default) | [Layer 2](standard/layer-2-model.md) |
+| Layer 2 | [`allen-credentials`](../crates/allen-credentials/README.md) | Layered `CredentialProvider` resolution, `0600` per-profile `auth.json` + model catalog persistence, `$VAR` expansion rejecting command substitution, `0600` `InMemoryGrantStore` JSON loading, `tracing`, and OAuth expiry-skew refresh | — | [Layer 2](standard/layer-2-model.md) |
+| Layer 3 | [`allen-runtime`](../crates/allen-runtime/README.md) | Unified headless interactive & batch `SessionRuntime`, deterministic `turn_fsm`, out-of-band typed `decide()`, crash recovery, mid-turn steer/follow-up/priority-stop canceling, `Tool`/`TypedTool`/`ToolRegistry`, composable `RuntimeHook`/`UsageMetricsSink`, `tracing`, optional `profiling`, SSRF web tools, and Harbor ATIF-v1.8 export | `profiling`, `schemars`, `tracy` | [Layer 3](standard/layer-3-runtime-harness.md) |
+| Layer 3b | [`allen-harness`](../crates/allen-harness/README.md) | Client-agnostic harness primitives on `allen-runtime`: static prompt catalog (`prompts`), tool-accurate prompt builder + shell/path `GuardApprovalHook` (`prompt`), `SkillWorkspace`-confined skill discovery + `ReadSkillTool` (`skills`), `AskTool`/`TodoTool`, `GitReadTool`/`GithubReadTool`/`GithubWriteTool` with `PublicRepoWriteGate`, native HTTP/stdio MCP client, profile settings CAS, `tracing`, and pricing catalogs | `profiling`, `schemars`, `tracy` | [Layer 3](standard/layer-3-runtime-harness.md) |
+| Layer 4 | [`allen-agent`](../crates/allen-agent/README.md) | High-level fluent agent SDK (`Agent::builder`, `Agent`, `AgentSession`, `decide`) over `allen-runtime` + `allen-harness`: `WorkspaceFs`-confined `read`/`write`/`edit`/`bash` coding tools, cache-stable Pi system prompt with root `AGENTS.md`/`CLAUDE.md` discovery, default `GuardApprovalHook` pause/resume approvals, `InMemoryStore` default (zero SQLite), and opt-in `sqlite` sessions | `coding-tools` (default), `sqlite`, `profiling`, `tracy` | [Layer 3 & 4](standard/layer-3-runtime-harness.md) |
+
+## Standard Specification
+
+- [Standard Overview](standard/README.md) — layered architecture, feature matrix, and compatibility guarantees.
+- [Layer 0 — Pure Core & Policy](standard/layer-0-core.md) — boundary types, `MicroUsd` arithmetic, separation-of-duties policy, and FSMs.
+- [Layer 1 — Persistence, Transport & Protocol](standard/layer-1-store.md) — `AgentStore`, atomic `StepCommit`, SQLite backend, SSRF-guarded HTTP, and protocol extension envelopes.
+- [Layer 2 — Model Transport & Credentials](standard/layer-2-model.md) — five-dialect LLM streaming, residency/ZDR contracts, offline/live catalogs, and layered `CredentialProvider` resolution.
+- [Layer 3 & 4 — Headless Runtime, Harness & Agent SDK](standard/layer-3-runtime-harness.md) — `SessionRuntime`, `ToolRegistry`, `RuntimeHook`/`UsageMetricsSink`, `GuardApprovalHook`, `SkillWorkspace`, MCP discovery, Git/GitHub tools, and Layer 4 `allen-agent`.
+- [Conformance & Security](standard/conformance-and-security.md) — threat model, layer boundary enforcement, and release verification gates.
+
+
+<!-- Standard Overview (`docs/standard/README.md`) -->
+
+# Allen Open Agent Infrastructure Standard
+
+Allen defines a modular, zero-`unsafe` Rust foundation for durable, policy-gated AI agent systems. All **11 crates** across Layers 0–4 live under [`crates/`](../../crates/) under dual `MIT OR Apache-2.0` licensing, with automated dependency isolation, deterministic state machines, checked integer spend accounting, and shared backend conformance suites.
+
+## Design Goals
+
+1. **Deterministic pure core & policy:** Domain vocabulary, validated IDs, `SecretString`, UTF-8/hex helpers (`allen_types::text`), `PositiveDuration`, `MicroUsd` money math, `SessionLifecycleMachine`, and `EffectMachine` live in `allen-types` (zero internal workspace dependencies), while separation-of-duties `PolicyGate`, spend guardrails, and pure `policy_codec` request rewriting live in `allen-policy`. Both compile cleanly to `wasm32-unknown-unknown` with zero async runtime, zero I/O, zero system clock reads, and zero SQL dependencies.
+2. **Atomic durability without lock contention:** `allen-store` defines the storage-agnostic `AgentStore` supertrait (`LeaseStore + CommandStore + SessionStore + SpendStore`) and atomic `StepCommit` semantics fenced by `OwnerFence` and optimistic `SessionRevision` CAS. `InMemoryStore` and `SqliteAgentStore` pass the identical conformance and concurrency suites.
+3. **Hardened network transport & generic wire protocol:** `allen-http` provides a shared `hyper` v1 connection-pooled HTTP/1.1 + HTTP/2 + `rustls` (`aws-lc-rs`, post-quantum `X25519MLKEM768`) client, per-phase `RequestTimings`, typed errors (`HttpBodyError`, `PublicUrlError`), `CONNECT` proxy support, and SSRF-hardened outbound egress (`is_public_ip`, `EgressPolicy`). `allen-protocol` supplies closed core session wire contracts (`Fact`, `FactKind`, `Delta`, `Snapshot`, `CommandEnvelope`) and generic `Request<Ext>` / `Response<Ext>` / `ProtocolSchema<ExtReq, ExtRes>` extension envelopes.
+4. **Multi-dialect model transports & isolated credentials:** `allen-model` abstracts five LLM wire dialects, prompt caching, and US/ZDR residency enforcement, while `allen-credentials` isolates workstation/profile `0600` stores and OAuth expiry-skew refresh behind `CredentialProvider`.
+5. **Headless durable runtime, client-agnostic harness, and opt-in profiling:** `allen-runtime` drives interactive command streams and batch runs with crash recovery, live mid-turn steer/follow-up/priority-stop canceling, generic `Tool`/`TypedTool`/`ToolRegistry` abstractions, composable `RuntimeHook`/`UsageMetricsSink` traits, SSRF web tools, Harbor ATIF-v1.8 export, and structured `tracing` spans (with opt-in `profiling` subscriber setup and `tracy` zone capture); `allen-harness` supplies static prompt catalogs, tool-accurate prompt assembly, shell/path approval guards, `SkillWorkspace`-confined recursive skills, `AskTool`/`TodoTool`, native HTTP/stdio MCP, settings CAS, model catalog sync, and Git/GitHub tools.
+6. **High-level fluent Layer 4 SDK (`allen-agent`):** Wraps `allen-runtime` and `allen-harness` into `Agent::builder()`, `Agent`, and `AgentSession` with workspace-confined Pi-style coding tools (`read`, `write`, `edit`, `bash`), cache-stable system prompts loading bounded root `AGENTS.md`/`CLAUDE.md`, `InMemoryStore` by default (zero SQLite, opt-in `sqlite`), and pause/resume guard approvals (`StopReason::AwaitingApproval`).
+
+## Layered Architecture (11 Crates across Layers 0–4)
+
+```mermaid
+flowchart TB
+    subgraph L4["Layer 4 — High-Level Agent SDK"]
+        Agent["allen-agent (Agent/AgentBuilder/AgentSession, WorkspaceFs coding tools, Pi prompt, GuardApprovalHook pauses)"]
+    end
+
+    subgraph L3["Layer 3 — Headless Runtime & Client-Agnostic Harness"]
+        Harness["allen-harness (prompts, GuardApprovalHook, SkillWorkspace skills, ask/todo, MCP, git tools, settings)"]
+        Runtime["allen-runtime (SessionRuntime, turn_fsm, Tool/ToolRegistry, UsageMetricsSink, web_tools, ATIF)"]
+    end
+
+    subgraph L2["Layer 2 — Model Transports & Credentials"]
+        Credentials["allen-credentials (LayeredCredentialProvider, AuthFileStore, OAuthRefresher)"]
+        Model["allen-model (5 wire protocols, residency/ZDR, offline/live ModelCatalog)"]
+    end
+
+    subgraph L1["Layer 1 — Persistence, Wire Transport & Protocol"]
+        Sqlite["allen-store-sqlite (SqliteAgentStore, optional durable sessions_index)"]
+        Store["allen-store (AgentStore typeclass, InMemoryStore, conformance)"]
+        Http["allen-http (HTTP/1.1 + HTTP/2 + rustls pool, CONNECT proxy, SSRF egress)"]
+        Protocol["allen-protocol (ProtocolSchema<ExtReq, ExtRes>, Request/Response<Ext>, Fact/Delta, admission)"]
+    end
+
+    subgraph L0["Layer 0 — Pure Core & Policy (wasm32-ready, zero I/O, zero Tokio, zero SQL)"]
+        Policy["allen-policy (7x7 ExecutionRole, PolicyCeiling, spend guardrails, policy_codec)"]
+        Types["allen-types (ids, secret, time, http, money, residency, tool, lifecycle, journal, session)"]
+    end
+
+    Agent --> Harness & Runtime & Credentials & Model & Store & Policy & Http & Types
+    Agent -. "sqlite" .-> Sqlite
+    Harness --> Runtime & Credentials & Model & Protocol & Policy & Http & Types
+    Runtime --> Store & Model & Policy & Http & Types
+    Credentials --> Model & Http & Types
+    Model -. "http (default)" .-> Http
+    Model --> Types
+    Sqlite --> Store & Types
+    Sqlite -. "durable" .-> Protocol
+    Store --> Types
+    Http --> Types
+    Protocol --> Types
+    Policy --> Types
+```
+
+Host applications supply concrete persistence backends, specialized execution sandboxes, product-specific session actors, or OpenTelemetry exporters through the traits in `allen-store`, `allen-runtime`, and `allen-harness` without modifying the core workspace crates.
+
+## Specification Index
+
+| Document | Layer | Crates Covered | Scope |
+| --- | --- | --- | --- |
+| [Layer 0 — Pure Core & Policy](layer-0-core.md) | Layer 0 | `allen-types`, `allen-policy` | Validated IDs, `SecretString`, `PositiveDuration`, `MicroUsd` checked arithmetic & guardrails, `SessionLifecycleMachine`, `EffectMachine`, `ExecutionRole` 7x7 separation of duties, `PolicyCeiling::narrow`, and `wasm32`-ready `policy_codec` |
+| [Layer 1 — Persistence, Transport & Protocol](layer-1-store.md) | Layer 1 | `allen-store`, `allen-store-sqlite`, `allen-http`, `allen-protocol` | `AgentStore` supertrait, atomic `StepCommit`, `OwnerFence` fencing, CAS, SQLite single-actor model & `durable` index, SSRF-guarded HTTP/TLS, and generic `ProtocolSchema` wire contracts |
+| [Layer 2 — Model Transport & Credentials](layer-2-model.md) | Layer 2 | `allen-model`, `allen-credentials` | Five-dialect incremental LLM streaming, ZDR/US residency enforcement, prompt caching, `/models` discovery, `LayeredCredentialProvider`, `0600` file stores, and OAuth refresh |
+| [Layer 3 & 4 — Headless Runtime, Harness & Agent SDK](layer-3-runtime-harness.md) | Layer 3–4 | `allen-runtime`, `allen-harness`, `allen-agent` | `SessionRuntime` interactive/batch engine, `turn_fsm`, crash recovery, `Tool`/`ToolRegistry`, `RuntimeHook`/`UsageMetricsSink`, Harbor ATIF-v1.8 export, prompts, approval guards, `SkillWorkspace`, MCP, settings CAS, Git tools, and `allen-agent` |
+| [Conformance & Security](conformance-and-security.md) | Cross-cutting | All 11 crates | Threat model, security invariant matrix, automated boundary verification (`scripts/check-boundaries.sh`), `wasm32-unknown-unknown` purity checks, MSRV & publishing checklist |
+
+## Crate & Feature Matrix
+
+All 11 crates enforce `#![forbid(unsafe_code)]`, `#![warn(missing_docs)]`, `warnings = "deny"`, `edition = "2024"`, `rust-version = "1.94"`, and `license = "MIT OR Apache-2.0"`.
+
+| Layer | Crate | README | Optional Features | Default Features |
+| --- | --- | --- | --- | --- |
+| L0 | `allen-types` | [crates/allen-types/README.md](../../crates/allen-types/README.md) | `schemars` | none |
+| L0 | `allen-policy` | [crates/allen-policy/README.md](../../crates/allen-policy/README.md) | `schemars` | none |
+| L1 | `allen-store` | [crates/allen-store/README.md](../../crates/allen-store/README.md) | `conformance` | none |
+| L1 | `allen-store-sqlite` | [crates/allen-store-sqlite/README.md](../../crates/allen-store-sqlite/README.md) | `durable` | none |
+| L1 | `allen-http` | [crates/allen-http/README.md](../../crates/allen-http/README.md) | `tracy` | none |
+| L1 | `allen-protocol` | [crates/allen-protocol/README.md](../../crates/allen-protocol/README.md) | `schemars` | none |
+| L2 | `allen-model` | [crates/allen-model/README.md](../../crates/allen-model/README.md) | `http` | `http` |
+| L2 | `allen-credentials` | [crates/allen-credentials/README.md](../../crates/allen-credentials/README.md) | none | none |
+| L3 | `allen-runtime` | [crates/allen-runtime/README.md](../../crates/allen-runtime/README.md) | `profiling`, `schemars`, `tracy` | none |
+| L3b | `allen-harness` | [crates/allen-harness/README.md](../../crates/allen-harness/README.md) | `profiling`, `schemars`, `tracy` | none |
+| L4 | `allen-agent` | [crates/allen-agent/README.md](../../crates/allen-agent/README.md) | `coding-tools`, `sqlite`, `profiling`, `tracy` | `coding-tools` |
+
+## Versioning & Wire Compatibility
+
+- Every public wire type in `allen-types`, `allen-policy`, `allen-protocol`, and `allen-runtime` events/FSM is locked by golden JSON and schema tests.
+- SQL migrations in `allen-store-sqlite` are strictly append-only and SHA-256 checksummed on startup; drifted databases fail closed with `StoreError::SchemaDrift`.
+- Any breaking wire-format, migration, or trait contract change increments the crate major/minor version according to SemVer.
+
+
+<!-- Layer 0 — Core & Policy (`docs/standard/layer-0-core.md`) -->
+
+# Layer 0 — Pure Domain Core & Policy (`allen-types`, `allen-policy`)
+
+Layer 0 splits Allen's pure, zero-I/O domain foundations across two `wasm32`-ready crates with zero Tokio, zero filesystem or network I/O, zero system clock reads, and zero SQL drivers:
+
+- **Leaf Vocabulary & Finite State Machines:** [crates/allen-types/](../../crates/allen-types/) (`#![forbid(unsafe_code)]`, zero internal workspace dependencies)
+- **Governance, Spend Guardrails & Policy Codec:** [crates/allen-policy/](../../crates/allen-policy/) (`#![forbid(unsafe_code)]`, depends only on `allen-types`)
+
+---
+
+## 1. Identifiers, Secrets, Time & HTTP Primitives (`allen_types`)
+
+All entity identifiers, boundary primitives, and session records are typed newtypes in `allen-types`:
+
+| Module | Key Types | Role |
+| --- | --- | --- |
+| `ids` | `TenantId`, `SessionId`, `RunId`, `CommandId`, `EntryId`, `EffectId`, `ModelId`, `ProviderId`, `OwnerFence(u64)`, `SessionRevision(u64)`, `ScopeEpochs { branch_epoch, activity_epoch }` | Explicit multi-tenant & DAG entity keys, monotonic fencing epochs (`StoreError::StaleFence`), optimistic CAS revisions, and `/tree` branch vs. activity epoch separation |
+| `secret` | `SecretString` | Redacted secret wrapper (`Debug`/`Display` emit `"[REDACTED]"`, never implements `Serialize`, drop-time memory scrubbing via `zeroize`) |
+| `text` | `hex_lower`, `truncate_utf8_prefix` | Lowercase hexadecimal digest encoding and UTF-8 char-boundary truncation shared across policy, protocol, SQLite, runtime, and harness crates |
+| `time` | `PositiveDuration` | Strictly non-zero duration wrapper for timeouts, retry intervals, and lease TTLs |
+| `http` | `HttpUrl`, `HeaderPair`, `HttpTimeouts` | Validated URLs, CRLF/NUL-safe headers, and explicit `connect` / `response_headers` / `idle_read` bounds |
+| `residency` | `ResidencyPolicy`, `ProviderPolicy`, `ProviderRegistry`, `CachePolicy` | Jurisdictional residency, ZDR, prompt-cache retention/warming, and post-response provider verification |
+| `tool` | `ToolDeclaration` | Model-visible tool JSON Schema metadata and deterministic `schema_sha256` digest |
+
+---
+
+## 2. Checked Integer Money & Spend Guardrails (`allen_types::money`, `allen_policy::spend`)
+
+All monetary calculations use exact checked integer `MicroUsd` (`$1.00 = 1_000_000 MicroUsd`, ceiling `MAX_MICRO_USD = 10^18` = `$1T`) defined in `allen_types::money`. Floating-point accumulation is forbidden on spend totals.
+
+### Core Contracts
+
+- **`MicroUsd` & `PricingCatalog` (`allen_types::money`):** `checked_add`, `checked_sub`, `checked_mul`, `saturating_add`, `saturating_sub`, `try_from_usd_nearest`, `try_from_usd_floor`, `try_from_usd_ceil`, `format_usd_2`, `format_usd_4`, `ModelPricing::CONSERVATIVE_FALLBACK` (`$15` input / `$75` output per 1M tokens), `SpendCategory::{Inference, SandboxCompute, ExternalTool}`, and `BillingClass::{Billable, InternalNonBillable}`.
+- **`BudgetSnapshot::evaluate` (`allen_policy::spend`):** Evaluates `committed_cost + reserved_in_flight` and `committed_tokens` against `BudgetLimits` (`hard_cost_cap`, `hard_token_cap`, `soft_stop_bps`). Returns `SpendVerdict::{Allow, SoftStopForFinalTurn, DenyHardLimit, FailClosed}` (overflow or `soft_stop_bps > 10_000` fails closed).
+- **Conservative model-family pricing & multi-scope guardrails (`allen_policy::spend`):** `resolve_conservative_model_rates`, `estimate_conservative_cost_micros`, `resolve_effective_worker_cost`, and `evaluate_spend_guardrail_micros` enforce organization, project-window, and campaign caps alongside missing-telemetry, sub-floor bypass (`< $0.0001` reported when conservative estimate `>= $0.01`), and burn-rate anomaly guardrails (broadest blast radius first: `Organization -> ProjectWindow -> Campaign`).
+
+---
+
+## 3. Separation-of-Duties Policy & Request Codec (`allen_policy::policy`, `allen_policy::policy_codec`)
+
+Three-way separation of duties distinguishes authorities, builders, and independent read-only gates (`ExecutionRole` 7x7 delegation matrix):
+
+| Role (`ExecutionRole`) | Mutate Workspace | Spawn Children | Approve Merge | Independent Gate |
+| --- | :---: | :---: | :---: | :---: |
+| `Sponsor` | No | Yes | Yes | No |
+| `Manager` | No | Yes | Yes | No |
+| `Worker`, `Support` | Yes | No | No | No |
+| `Reviewer`, `Verifier`, `Auditor` | No | No | No | Yes |
+
+### Invariants
+
+- **`Sponsor` is non-delegable:** `from.can_delegate_to(ExecutionRole::Sponsor)` is always `false`.
+- **Monotonic `PolicyCeiling::narrow`:** Child ceilings strictly decrease `max_depth`, never increase `max_spend`, intersect `allowed_effects` and `allowed_tools`, keep `read_roots`/`write_roots` inside parent roots, and forbid write/spawn/delegate effects or non-empty `write_roots` on independent gates.
+- **Synchronous `PolicyGate` (`StaticPolicyGate`):** Pure in-memory permit minting (`authorize`) and verification (`verify_permit`) bound to `policy_revision` and deterministic `ActionDescriptor::compute_digest` SHA-256.
+- **`CampaignGrant`, `FrozenQualification`, `HandoffArtifact`, `ApprovalPolicy`:** Enforce cost/token/concurrency launch gates, block self-review (`evaluator_id == subject_actor_id`), require pinned snapshot digests (`frozen_digest`) for independent gate handoffs and merges, and restrict approval policies to humans (`SinglePersonHuman`, `TwoPartyHuman`).
+- **`allen_policy::policy_codec` (`wasm32`-ready):** Pure chat-completions request validation and rewriting (`rewrite_chat_completions_request`, preserving lone UTF-16 surrogates while rejecting duplicate top-level JSON key smuggling), `build_provider_policy_object`, `extract_json_metadata`, `extract_sse_metadata`, incremental `SseMetadataAccumulator`, and proxy/transport-agnostic request and settlement hook contracts (`RequestHook`, `RequestContext`, `HookRejection`, `SettlementHook`, `SettledCallEvent`, `SettledCallOutcome`).
+
+---
+
+## 4. Finite State Machines (`allen_types::lifecycle`, `allen_types::journal`)
+
+### Session Lifecycle (`allen_types::lifecycle::SessionLifecycleMachine`)
+
+```mermaid
+stateDiagram-v2
+    [*] --> Draft
+    Draft --> Opening: BeginOpen
+    Draft --> Closed: Close
+    Opening --> Ready_Idle: OpenSucceeded
+    Opening --> Draft: OpenFailed
+    Ready_Idle --> Ready_ApplyingControl: BeginControl
+    Ready_ApplyingControl --> Ready_Idle: ControlSettled
+    Ready_Idle --> Ready_Running: SubmitTurn
+    Ready_Running --> Ready_Running: SteerTurn
+    Ready_Running --> Ready_Waiting: AwaitHuman
+    Ready_Waiting --> Ready_Running: HumanResponded
+    Ready_Running --> Ready_Stopping: RequestStop
+    Ready_Waiting --> Ready_Stopping: RequestStop
+    Ready_Running --> Ready_Idle: TurnSettled
+    Ready_Stopping --> Ready_Idle: TurnSettled
+    Ready_Idle --> Closed: Close
+    Closed --> [*]
+```
+
+`classify_submit(state, allow_steer)` returns `WaitForLifecycleSettlement` for `Draft`, `Opening`, and `Ready(ApplyingControl)` so callers never misclassify setup or control settlement as `RejectBusy`. `Closed` is strictly absorbing across all 12 events.
+
+### External Effect Journal (`allen_types::journal::EffectMachine`)
+
+```mermaid
+stateDiagram-v2
+    [*] --> Prepared
+    Prepared --> Claimed: Claim
+    Prepared --> FailedBeforeDispatch: FailBeforeDispatch
+    Claimed --> Observed: Observe
+    Claimed --> FailedBeforeDispatch: FailBeforeDispatch
+    Claimed --> Unknown: RecoverCrash
+    Unknown --> Observed: ReconcileObserved
+    Unknown --> FailedBeforeDispatch: ReconcileAbsent
+    Observed --> [*]
+    FailedBeforeDispatch --> [*]
+```
+
+`Observed` and `FailedBeforeDispatch` are strictly absorbing. `Unknown` effects cannot be re-claimed without read-only reconciliation.
+
+---
+
+## 5. Wire Format Stability
+
+`allen_types::session` (`ContentBlock`, `SessionEntryPayload`, `SessionCommand`, `SessionCommandBody`, `ControlAction`, `RunStatus`, `RuntimeEvent` wiring), `allen_types::lifecycle`, `allen_types::journal`, and `allen_policy::{policy, spend}` use explicit `#[serde(tag = ..., rename_all = "snake_case")]` discriminators locked by [allen-types/tests/wire_format_golden.rs](../../crates/allen-types/tests/wire_format_golden.rs) and [allen-policy/tests/wire_format_golden.rs](../../crates/allen-policy/tests/wire_format_golden.rs). Enabling `--features schemars` derives JSON Schema directly for client code generation.
+
+
+<!-- Layer 1 — Store, HTTP & Protocol (`docs/standard/layer-1-store.md`) -->
+
+# Layer 1 — Persistence, Transport & Protocol (`allen-store`, `allen-store-sqlite`, `allen-http`, `allen-protocol`)
+
+Layer 1 defines one storage-agnostic persistence typeclass (`AgentStore`) implemented by an in-memory reference backend and a local single-node SQLite actor, alongside the shared HTTP/TLS client boundary (`allen-http`) and wire protocol contracts (`allen-protocol`).
+
+- **Trait & Reference:** [crates/allen-store/](../../crates/allen-store/) (depends only on `allen-types`; zero SQL drivers)
+- **SQLite Backend:** [crates/allen-store-sqlite/](../../crates/allen-store-sqlite/) (`sqlx` SQLite; optional `durable` feature for `sessions_index.sqlite`)
+- **HTTP/TLS & SSRF Egress:** [crates/allen-http/](../../crates/allen-http/) (pooled HTTP/1.1 + HTTP/2 + `rustls`/`aws-lc-rs`, `CONNECT` proxy, and SSRF-hardened egress)
+- **Wire Contracts & Envelopes:** [crates/allen-protocol/](../../crates/allen-protocol/) (pure `wasm32`-ready schemas, generic `ProtocolSchema<ExtReq, ExtRes>`, `Request<Ext>`/`Response<Ext>`, `FactKind`, admission preflight)
+
+---
+
+## 1. The `AgentStore` Typeclass
+
+`AgentStore` is a blanket supertrait over four focused traits (`LeaseStore + CommandStore + SessionStore + SpendStore`):
+
+| Sub-Trait | Methods | Responsibility |
+| --- | --- | --- |
+| `LeaseStore` | `enqueue_run`, `acquire_session_lease`, `claim_queued_run`, `reclaim_expired_run`, `renew_lease`, `finish_run`, `recover_expired_run`, `force_recover_run` | On-demand interactive session leasing, pull-queue claiming, heartbeat renewal, and crash recovery (`Claimed -> Unknown` + `OwnerFence` bump) |
+| `CommandStore` | `lookup_receipt`, `commit_step`, `list_unknown_effects`, `list_claimed_effects` | Idempotent `CommandId` receipt lookup, single-transaction boundary commits, and effect inspection |
+| `SessionStore` | `create_session`, `load_branch` | Tree-structured session creation and root-to-leaf branch loading with cycle detection |
+| `SpendStore` | `sum_spend_since`, `sum_run_spend` | Integer `MicroUsd` spend queries filtered by tenant, timestamp window, `BillingClass`, or `RunId` |
+
+---
+
+## 2. Single-Transaction Atomic `StepCommit`
+
+Every durable boundary commits through one `StepCommit` payload:
+
+```rust
+pub struct StepCommit {
+    pub expected_revision: SessionRevision,
+    pub entries: Vec<SessionEntry>,
+    pub new_leaf: Option<EntryId>,
+    pub bump_branch_epoch: bool,
+    pub bump_activity_epoch: bool,
+    pub prepare_effects: Vec<NewEffect>,
+    pub effect_transitions: Vec<EffectTransition>,
+    pub spend: Vec<NewSpendEntry>,
+    pub receipt: Option<PendingCommandReceipt>,
+}
+```
+
+### Required Atomicity & Fencing Guarantees
+
+Inside one transaction (`BEGIN IMMEDIATE` on SQLite):
+
+1. Verify the run belongs to `(lease.tenant_id, lease.session_id)` and `runs.owner_epoch == lease.fence.0`; otherwise fail with `StoreError::TenantMismatch` or `StoreError::StaleFence` and roll back.
+2. Verify `sessions.revision == commit.expected_revision.0`; otherwise fail with `StoreError::RevisionConflict` and roll back **all** entries, effects, spend rows, and receipts.
+3. Enforce tenant ownership on every entry, effect, spend row, and receipt; reject duplicate effect `idempotency_key` or duplicate `command_id` with `StoreError::DuplicateIdempotencyKey`.
+4. Validate every `EffectTransition` through `allen_types::journal::transition_effect`; illegal edges fail with `StoreError::IllegalTransition` and roll back.
+5. Advance `sessions.revision`, update `branch_epoch`/`activity_epoch`/`active_leaf`, and commit atomically.
+
+---
+
+## 3. Concrete Backends
+
+### `InMemoryStore` (`allen-store`)
+Synchronous `Mutex`-backed reference implementation for ephemeral runs and offline unit tests.
+
+### `SqliteAgentStore` (`allen-store-sqlite`)
+- Owns a single `SqliteConnection` inside a dedicated Tokio actor over a bounded `mpsc` channel (eliminating lock contention and `SQLITE_BUSY` write races).
+- Configures `PRAGMA foreign_keys = ON`, `PRAGMA synchronous = FULL`, optional `WAL` journal mode, `busy_timeout = 5s`, and executes every mutation inside `BEGIN IMMEDIATE`.
+- Verifies SHA-256 checksums of append-only migrations in `schema_migrations` on startup and refuses drifted schemas with `StoreError::SchemaDrift`.
+- Under `--features durable`, `allen_store_sqlite::durable` exposes `AuthorityDatabases`, `ActorSessionStore`, and typed `DurableStoreError`, pairing `sessions.sqlite` with `sessions_index.sqlite` (session catalog metadata, unsent drafts, idempotent command receipts, and chat upload receipts).
+
+---
+
+## 4. Shared Conformance & Stress Suites
+
+Every backend MUST pass the identical shared conformance and concurrency suites in [crates/allen-store/src/conformance.rs](../../crates/allen-store/src/conformance.rs):
+
+- `conformance::run_all`: lease fencing, `RevisionConflict` full rollback of entries and spend, cross-tenant `TenantMismatch` enforcement on sessions, leases, `list_claimed_effects`, and `list_unknown_effects`, duplicate `CommandId` rejection, `recover_expired_run` atomic `Claimed -> Unknown` + fence advance, `/tree` branching & leaf switching, `BillingClass` spend filtering, and `enqueue_run` / `claim_queued_run` / `renew_lease` / `finish_run`.
+- `conformance::run_concurrency`: 10 concurrent workers racing 5 queued runs (strictly 5 unique wins, 0 double-claims) and 8 concurrent `commit_step` writers targeting revision 0 (strictly 1 winner, 7 `RevisionConflict`, exact single entry & spend row).
+- SQLite backend tests verify process-restart durability, corrupt JSON payload rejection, and 20-session multi-tenant interleaving ([crates/allen-store-sqlite/tests/durability_and_isolation.rs](../../crates/allen-store-sqlite/tests/durability_and_isolation.rs)).
+
+---
+
+## 5. Network Transport (`allen-http`) & Wire Protocol (`allen-protocol`)
+
+- **`allen-http`:** Owns the shared `hyper` v1 connection-pooled HTTP/1.1 + HTTP/2 + `rustls` (`aws-lc-rs` with `prefer-post-quantum` / `X25519MLKEM768`) transport plumbing (`client::open_http_stream_classified`, `open_http_stream_classified_with_proxy`, `open_http_stream_with_mode`, `send_http_request`, `HttpBodyError`, `RequestTimings`, `TransportMode`, `HttpVersion`, `clear_http_connection_pool`, `HttpProxyConfig`, redacted `ProxyEnv`, `install_default_tls_provider`), typed SSRF egress errors (`egress::safe_http_request`, `validate_public_http_url`, `PublicUrlError`, `is_public_ip`, `EgressPolicy`), write-only origin-pinned HTTP credential grants (`grants::CredentialGrant`, `GrantName`, `GrantKind`, `OriginPattern`, `GrantAllowPolicy`, `GrantPolicy`, `CredentialGrantStore`, `InMemoryGrantStore`, `GrantedHttpRequest`, `GrantError`, `MIN_GRANT_SECRET_LEN`, `granted_http_request` preserving DNS-pinned SSRF checks, enforcing `Accept-Encoding: identity` / rejecting compressed responses, blocking cross-origin redirects, and scrubbing raw/`%XX`/Base64/JSON-`\/`/`Basic` secret echoes from responses), structured `tracing` spans (`allen_http.*`), and optional `tracy` frame-mark helpers.
+- **`allen-protocol`:** Pure, `wasm32`-ready crate defining closed session wire contracts (`contracts::Fact`, `FactKind`, `Delta`, `Snapshot`, `CommandEnvelope`), generic extension envelopes (`protocol::Request<Ext = serde_json::Value>`, `protocol::Response<Ext = serde_json::Value>`, `protocol::ProtocolSchema<ExtReq, ExtRes>`, `protocol_schema()`, `protocol_schema_for::<ExtReq, ExtRes>()`), `admission::preflight`, `clients::{reconnect, validate_delta}`, `authority::{SessionAuthorityPort, project_core_entry, project_history_entry}`, `chat_upload`, and `workspace_browse`. Both `Request::Extension(Box<Ext>)` and `Response::Extension(Box<Ext>)` serialize with `"type": "extension"` while preserving clean identifier `$defs` keys (`Request`, `Response`, `ProtocolSchema`) for schema-driven code generation. Locked by [crates/allen-protocol/tests/fact_kinds.rs](../../crates/allen-protocol/tests/fact_kinds.rs).
+
+
+<!-- Layer 2 — Model & Credentials (`docs/standard/layer-2-model.md`) -->
+
+# Layer 2 — Model Transport & Credentials
+
+Layer 2 builds model streaming and secret-safe credential resolution on top of [`allen-types`](../../crates/allen-types/README.md) and [`allen-http`](../../crates/allen-http/README.md) with zero database, filesystem sandbox, or application coupling.
+
+## `allen-model`
+
+- **Wire dialects (`WireProtocol`):** Incremental streaming implementations for Anthropic Messages, OpenAI Responses, OpenAI Chat Completions, OpenAI Codex Responses, and Google `generateContent`.
+- **Residency & zero-data-retention policy:** Enforces explicit `ProviderPolicy`, US residency guarantees, prompt-cache warmup policies (`CachePolicy`), and fail-closed unknown-provider rejection.
+- **Catalog & test doubles (`catalog`, `ScriptedProvider`):** Offline built-in model fallbacks plus `/models` discovery under the default `http` feature; compiling with `--no-default-features` strips async HTTP and compiles cleanly to `wasm32-unknown-unknown`.
+
+## `allen-credentials`
+
+- **Layered resolution (`LayeredCredentialProvider`):** Resolves credentials in strict priority order across in-memory overrides, automatic OAuth expiry-skew refresh (`OAuthRefresher`), optional `0600` organization credential files, optional fallback files, and explicit environment variables.
+- **Safe expansion, grant loading & atomic profile stores (`profile_store`, `grants`):** Expands `$VAR` / `${VAR}` references while rejecting command substitution (`$(...)` and backticks), persists per-profile `auth.json` and `models-store.json` with atomic `0600` writes, loads `1 MiB`-capped non-symlink regular JSON bundles (`mode & 0o077 == 0` owner-only permissions such as `0o600`/`0o400` on Unix) into write-only `allen_http::grants::InMemoryGrantStore` instances (`grants::load_grant_store_from_json`, `load_grant_store_from_file`, `GrantFileError`), and redacts secret values in every `Debug` and `Display` representation.
+
+
+<!-- Layer 3 & 4 — Runtime, Harness & Agent SDK (`docs/standard/layer-3-runtime-harness.md`) -->
+
+# Layers 3 & 4 — Headless Runtime, Client-Agnostic Harness & Agent SDK
+
+Layer 3 separates durable turn orchestration (`allen-runtime`) from reusable client-facing harness primitives (`allen-harness`) behind trait ports (`AgentStore`, `ModelProvider`, `PolicyGate`, `ToolRegistry`, `RuntimeHook`, `UsageMetricsSink`, `SkillWorkspace`, and `PublicRepoWriteGate`). Layer 4 (`allen-agent`) wraps those primitives into a minimal high-level builder and session SDK.
+
+## `allen-runtime`
+
+- **Unified FSM & command loop (`SessionRuntime`, `turn_fsm`, `decide`):** Drives interactive command streams (`serve_session`, `serve_session_with_outcome`) and batch runs (`run_once`, `resume_from_store`) against any `AgentStore` with optimistic `SessionRevision` CAS, idempotent `CommandId` receipts, crash-safe `Claimed -> Unknown` recovery, and background `LeaseHeartbeat`. Exposes out-of-band typed `decide()` and `SessionRuntime::decide()` (`DecisionQuestion`, `DecisionRequest`, `DecisionResult`, `DecisionOptions`, `DecisionError`, `SharedSpendLedger`) to answer `Bool`, `Enum`, `Number`, and `JsonSchema` questions with zero `AgentStore` reads/writes while enforcing `ProviderPolicy` residency, integer `MicroUsd` `BudgetLimits`, and `UsageMetricsSink` emission.
+- **Live control & bounded safety:** Handles mid-turn `Steer`, `FollowUp`, `PriorityStop`, `/tree` branch switches (`SwitchLeaf`), external soft-stop, `Running -> Waiting -> Running` dialog/approval pauses, bounded transient retries without duplicate spend or turns, non-destructive compaction (`CompactionSummarizer`), and idle cache warmup.
+- **Tool & hook abstractions (`tools`, `hooks`):** Defines `Tool`, `TypedTool`, `TypedToolAdapter`, `ToolRegistry`, `StaticToolRegistry`, `ExecutionMode`, `RuntimeHook` (four interception points around model and tool steps), `EffectApprovalHook`, `FinalAnswerCheck`, `ChildOrchestrator`, and host telemetry callbacks via `UsageMetricsSink` (`UsageMetricSample`).
+- **Built-in web tools, trajectories & profiling (`web_tools`, `atif`, `profiling`):** Provides SSRF-hardened `WebFetchTool` and `WebSearchTool` on `allen-http`, Harbor ATIF-v1.8 trajectory export with secret redaction (`atif::redact_json_secrets`), structured `tracing` spans (`allen_runtime.*`), and optional `profiling` (`ProfilingConfig`, `ProfilingError`, `init_profiling`) and `tracy` (`frame_mark`, `secondary_frame_mark`, `is_tracy_connected`, `wait_for_tracy_connection`) features.
+
+## `allen-harness` (Layer 3b)
+
+- **Compiled prompt catalog & assembler (`prompts`, `prompt`):** Compiles static guidelines and tool prose into `TextId` / `CATALOG` constants at build time, assembles cache-stable system prompts (`build_stable_system_prompt_with_options`) scoped strictly to active tool names, exposes typed `HarnessPreset` parsing (`InvalidHarnessPresetError`), and provides `GuardApprovalHook` for shell pipelines and sensitive paths.
+- **Confined skills (`skills`):** Scans curated profile skill directories and workspace trees through `SkillWorkspace` (defaulting to `#![forbid(unsafe_code)]` `ConfinedFsWorkspace` with `rustix` `openat` + `O_NOFOLLOW` on Unix and per-segment `symlink_metadata` rejection elsewhere), serves `ReadSkillTool`, and supports caller-supplied built-ins (`with_builtin_skills`) and disabled-skill filters.
+- **Interactive tools, MCP, settings & Git (`tools`, `mcp`, `settings`, `model_catalog`, `pricing`, `profile`, `git_read`):** Provides `AskTool`, `TodoTool`, HTTP/stdio MCP discovery with SSRF/env isolation, `SettingsService` CAS over `<agent_dir>/settings.json`, catalog sync, typed profile path resolution (`ProfilePathError`), integer pricing catalogs, structured `tracing` spans (`allen_harness.*`), and read/write Git/GitHub tools (`GitReadTool`, `GithubReadTool`, `GithubWriteTool` delegating public-repo writes to `PublicRepoWriteGate`).
+
+## `allen-agent` (Layer 4)
+
+- **Fluent builder, single-shot, out-of-band `decide()` & multi-turn API (`agent`):** Exposes `Agent::builder()`, `Agent`, and `AgentSession` over `SessionRuntime::serve_session_with_outcome`, supporting `Agent::run` single-shot calls, stateful `AgentSession::send` conversations, out-of-band `Agent::decide` / `AgentSession::decide` (`decide_request`) structured evaluations sharing one `SharedSpendLedger` and non-downgradeable `ResidencyPolicy` floor, model resolution via `with_model` or `with_model_from_env` (`ALLEN_MODEL`, provider API keys, or profile credentials), `InMemoryStore` default (zero SQLite), opt-in `with_sqlite(path)` (`sqlite` feature), `with_skills`, `with_todo_tool`, `with_ask_tool`, `with_git_read_tool`, `with_mcp_from_profile`, `with_usage_metrics_sink`, and live `AgentEvent` callbacks.
+- **Confined workspace coding tools (`fs`, `tools`):** Under the default `coding-tools` feature, provides `read`, `write`, `edit`, and `bash` backed by `WorkspaceFs` (`ConfinedFsWorkspace` + `rustix::fs` `openat`/`mkdirat`/`renameat` with `O_NOFOLLOW` on Unix) and `LocalProcessManager`. Accepts relative and in-root absolute paths while rejecting `..` traversal, out-of-root paths, symlinks, NUL/binary contents, and non-unique edits.
+- **Cache-stable Pi prompt & approval pauses (`prompt`, `agent`):** Assembles concise system prompts scoped strictly to active registered tools (with bounded root `AGENTS.md` / `CLAUDE.md` loading) without wall-clock timestamps, and attaches `GuardApprovalHook` by default so flagged shell commands or sensitive writes pause cleanly with `StopReason::AwaitingApproval(PendingApproval)` for `session.approve(&id)` / `session.deny(&id, reason)` unless routed to `.on_approval(...)` or opted out via `.allow_unguarded_effects()`.
+
+
+<!-- Conformance & Security (`docs/standard/conformance-and-security.md`) -->
+
+# Conformance, Threat Model & Security Invariants
+
+This document specifies the threat model, automated boundary checks, conformance suites, and pre-publish verification gates for all 11 crates (`allen-*`, Layers 0–4) of the Allen Open Agent Infrastructure Standard.
+
+---
+
+## 1. Threat Model & Trust Boundaries
+
+| Adversary / Failure Mode | Trust Boundary | Enforced Mitigation | Automated Proof |
+| --- | --- | --- | --- |
+| **HTTP smuggling, CRLF injection, SSRF, JSON key smuggling** | Layer 1 (`allen-http`) + Layer 0 (`allen-policy::policy_codec`, `allen-types::http`) + Layer 3 (`allen-runtime::web_tools`) | Rejects CRLF/NUL in headers, validates URLs, blocks private/loopback/link-local/metadata IPs (`is_public_ip`, `EgressPolicy`), rejects duplicate top-level JSON keys on raw surrogate paths, and enforces explicit timeouts | `allen-http`, `allen-types`, `allen-policy`, and `allen-runtime` tests |
+| **Split-brain worker / stale lease / partial commit** | Layer 1 (`allen-store*`) + Layer 3 (`allen-runtime`) | Monotonic `OwnerFence` + `SessionRevision` CAS inside single `BEGIN IMMEDIATE` transaction; crash recovery transitions `Claimed -> Unknown` atomically | `conformance::{run_all, run_concurrency}`, `durability_and_isolation.rs`, `allen-runtime` recovery tests |
+| **Cross-tenant data or spend leakage** | Layer 1 (`allen-store*`) + Layer 3 (`allen-runtime`) | Every table keys on `tenant_id`; cross-tenant session, lease, branch, receipt, and effect queries return `StoreError::TenantMismatch` | `conformance::run_all`, `multi_tenant_concurrent_interleaving_keeps_spend_branches_and_effects_isolated` |
+| **Privilege escalation / self-review / budget bypass** | Layer 0 (`allen-types` + `allen-policy`) + Layer 3 (`allen-runtime::tools`, `allen-harness::prompt`) | Exhaustive 7x7 `ExecutionRole` matrix, monotonic `PolicyCeiling::narrow`, checked integer `MicroUsd`, conservative unknown-model fallback, sub-floor bypass rejection, signed `Permit` verification, and `GuardApprovalHook` | `allen-types`, `allen-policy`, `allen-runtime`, and `allen-harness` tests |
+| **Skill/workspace path traversal / symlink escape / env leaks / unguarded shell writes** | Layer 3b (`allen-harness::skills`, `allen-harness::mcp`) + Layer 4 (`allen-agent`) | `SkillRelPath` + `ConfinedFsWorkspace` / `WorkspaceFs` (`rustix` `openat`/`mkdirat`/`renameat` + `O_NOFOLLOW` on Unix and `symlink_metadata` per segment elsewhere) block `..`, out-of-root absolute paths, and symlink escapes; stdio MCP processes run with `.env_clear()`; `GuardApprovalHook` pauses flagged `bash`/`write`/`edit` calls unless approved or explicitly opted out | `allen-harness::skills`, `allen-harness::mcp`, and `allen-agent` tests |
+| **Cryptographic downgrade & supply-chain bloat** | Layer 1 (`allen-http`) + Workspace (`Cargo.toml`) | Explicit `rustls 0.23` on `aws-lc-rs` with `prefer-post-quantum` (`X25519MLKEM768`) + explicit ALPN, centralized `[workspace.dependencies]`, opt-in `profiling`/`tracy` features, and `wasm32` / dependency-tree gates | `allen-http` TLS tests, `scripts/check-boundaries.sh` |
+| **Secret leakage in logs, errors, or trajectories** | Layer 0 (`allen-types::secret`) + Layer 2 (`allen-credentials`) + Layer 3 (`allen-runtime::atif`) | `SecretString` redacts `Debug`/`Display` as `"[REDACTED]"` and omits `Serialize`; `LayeredCredentialProvider` avoids shell interpolation; ATIF export scrubs known token formats | `allen-types`, `allen-credentials`, and `allen-runtime` tests |
+| **Client schema drift / invalid TS identifiers** | Layer 1 (`allen-protocol`) + Layer 3 (`allen-runtime::events`) | `FactKind::ALL` closed-set parity check, `#[serde(deny_unknown_fields)]`, `#[schemars(rename = "...")]` on generic envelopes, and golden wire tests | `crates/allen-protocol/tests/fact_kinds.rs`, `crates/allen-runtime/tests/wire_format_golden.rs` |
+
+---
+
+## 2. Automated Layer Boundary Enforcement
+
+[`scripts/check-boundaries.sh`](../../scripts/check-boundaries.sh) enforces:
+
+1. `#![forbid(unsafe_code)]` and `#![warn(missing_docs)]` at the crate root of all 11 crates.
+2. Compilation of optional feature profiles (`allen-store-sqlite --features durable`, `allen-protocol --all-features`, `allen-model --no-default-features`, `allen-runtime --all-features`, `allen-harness --all-features`, `allen-agent --no-default-features`, `allen-agent`, `allen-agent --all-features`, etc.).
+3. `wasm32-unknown-unknown` target purity checks on `allen-types`, `allen-policy`, `allen-protocol` (default and `--all-features`), and `allen-model --no-default-features`.
+4. Strict dependency graph isolation via `cargo tree -e normal`:
+   - `allen-types`: zero `tokio`, `sqlx`, `rustls`, or any other workspace crate
+   - `allen-policy`: zero `tokio`, `sqlx`, `rustls`, or Layer 1–3 crates (`allen-types` only)
+   - `allen-protocol` (default and `--all-features`): zero `tokio`, `sqlx`, `sqlx-sqlite`, `libsqlite3-sys`, `rusqlite`, `hyper`, `rustls`, `allen-policy`, `allen-http`, `allen-store*`, `allen-model`, `allen-credentials`, `allen-runtime`, or `allen-harness`
+   - `allen-http`: zero `sqlx`, `allen-policy`, `allen-protocol`, `allen-store*`, `allen-model`, `allen-credentials`, `allen-runtime`, or `allen-harness`
+   - `allen-store`: zero `sqlx`, `allen-policy`, `allen-protocol`, `allen-http`, `allen-store-sqlite`, `allen-model`, `allen-credentials`, `allen-runtime`, or `allen-harness`
+   - `allen-store-sqlite` (default): zero `allen-policy`, `allen-protocol`, `allen-http`, `allen-model`, `allen-credentials`, `allen-runtime`, or `allen-harness`; `--all-features` keeps zero `allen-http`, `allen-model`, `allen-credentials`, `allen-runtime`, or `allen-harness`
+   - `allen-model --no-default-features`: zero `tokio`, `sqlx`, `rustls`, `allen-http`, `allen-policy`, `allen-protocol`, `allen-store*`, `allen-credentials`, `allen-runtime`, or `allen-harness`
+   - `allen-credentials`: zero `sqlx`, `allen-policy`, `allen-protocol`, `allen-store*`, `allen-runtime`, or `allen-harness`
+   - `allen-runtime --all-features`: zero `sqlx`, `sqlx-sqlite`, `libsqlite3-sys`, `allen-protocol`, `allen-credentials`, or `allen-harness`
+   - `allen-harness --all-features`: zero `sqlx`, `sqlx-sqlite`, or `libsqlite3-sys`
+   - `allen-agent` (default and `--no-default-features`): zero `allen-store-sqlite`, `sqlx`, `sqlx-sqlite`, `libsqlite3-sys`, `rusqlite`, `clap`, `tracing-subscriber`, or `tracing-tracy`
+
+---
+
+## 3. Standard Compliance Verification Commands
+
+Run all conformance, boundary, documentation, and security gates from the repository root:
+
+```sh
+# 1. Layer isolation, #![forbid(unsafe_code)], wasm32, and feature profiles
+bash scripts/check-boundaries.sh
+
+# 2. Formatting and zero-warning Clippy across all 11 workspace crates and features
+cargo fmt --all --check
+cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+
+# 3. Unit, golden wire-format, schema, conformance, durability & restart suites
+cargo test --locked --workspace --all-features
+cargo test --locked --workspace --doc --all-features
+cargo test --locked -p allen-store-sqlite
+cargo test --locked -p allen-agent --no-default-features
+
+# 4. Executable Rustdoc examples & zero-warning API docs across all 11 crates
+RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps --all-features
+
+# 5. Secret-leak verification
+gitleaks detect --source . --config .gitleaks.toml --redact
+bash scripts/gitleaks-canary.sh
+```
+
+---
+
+## 4. Publishing Checklist
+
+Each publishable `allen-*` crate includes:
+
+- Dual `MIT OR Apache-2.0` licensing (`license.workspace = true`), `publish = true`, `edition = "2024"`, `rust-version = "1.94"`, `repository.workspace = true`, `readme = "README.md"`, `keywords`, `categories`, and `description`.
+- Semver caret (`^`) dependencies (including `version = "1.3.0"` alongside `path = "../..."` for internal workspace crates, with no `=` exact pins).
+- Crate-level `README.md`, zero-warning rustdoc (`RUSTDOCFLAGS="-D warnings"`), and passing `cargo test --doc` examples.
+- Zero `unsafe` code (`#![forbid(unsafe_code)]`) and zero `clippy` warnings (`-D warnings`).
+
+---
+
+## SDK & Runtime Primitive Recipes (`v1.4` Repository Branch)
+
+### 1. Fluent Layer 4 SDK (`allen-agent`) with `GuardApprovalHook` and `MicroUsd` Caps
+
+`Agent::builder()` attaches `GuardApprovalHook` by default so shell commands and sensitive path writes pause cleanly with `StopReason::AwaitingApproval(PendingApproval)`. `MicroUsd` enforces exact integer spend ceilings (`$1 = 1_000_000`).
+
+```rust
+use allen_agent::prelude::*;
+
+async fn run_guarded_session() -> Result<(), AgentError> {
+    let agent = Agent::builder()
+        .in_dir(".")
+        .with_coding_tools()
+        .with_model_from_env()
+        .with_residency(ResidencyPolicy::us())
+        .with_max_spend(MicroUsd::from_usd(1.0)?)
+        .with_max_turns(16)
+        .on_event(|event| {
+            if let AgentEvent::TextDelta { delta } = event {
+                eprint!("{delta}");
+            }
+        })
+        .build()?;
+
+    let mut session = agent.start().await?;
+    let mut output = session.send("Summarize workspace dependencies in Cargo.toml.").await?;
+
+    while let StopReason::AwaitingApproval(pending) = output.stop_reason {
+        // Inspect pending.approval_id, pending.tool_name, pending.targets, pending.summary.
+        output = session.deny(&pending.approval_id, "dry-run policy").await?;
+    }
+
+    println!("cost={} text={}", session.total_cost(), output.text);
+    session.close().await?;
+    Ok(())
+}
+```
+
+### 2. Origin-Pinned Write-Only `CredentialGrant` & Secret Scrubbing (`allen-http`, `allen-credentials`)
+
+`CredentialGrant` requires secrets of at least `MIN_GRANT_SECRET_LEN` (`4` bytes), `1..=64` validated `https://` `OriginPattern`s (`scheme + host + port`, normalizing default port `443`), and a `GrantAllowPolicy` caller allowlist. `granted_http_request` builds on `safe_http_request` with `max_redirects = 0` and scrubs raw, percent-encoded (`%XX` including `%20` + `%7E`), Base64 (standard/URL-safe, padded/unpadded), JSON-escaped `\/`, and `Basic` occurrences of the secret from response headers, body, and `final_url`.
+
+```rust
+use allen_credentials::grants::load_grant_store_from_json;
+use allen_http::{
+    EgressPolicy, HttpMethod, SafeHttpConfig,
+    grants::{
+        CredentialGrant, CredentialGrantStore, GrantAllowPolicy, GrantKind, GrantName,
+        GrantedHttpRequest, InMemoryGrantStore, OriginPattern, granted_http_request,
+    },
+};
+use allen_types::{http::{HeaderPair, HttpUrl}, secret::SecretString};
+
+async fn call_granted_endpoint() -> Result<(), Box<dyn std::error::Error>> {
+    let name = GrantName::try_new("github-api")?;
+    let grant = CredentialGrant::try_new(
+        name.clone(),
+        GrantKind::bearer(),
+        vec![OriginPattern::try_new("https://api.github.com")?],
+        GrantAllowPolicy::single("release-bot")?,
+        SecretString::try_new("demo-credential-placeholder")?,
+    )?;
+
+    let store = InMemoryGrantStore::new().with_grant(grant);
+    // Secret-free policy inspection only:
+    let policies = store.list_policies().await?;
+    assert_eq!(policies.len(), 1);
+
+    let req = GrantedHttpRequest::new(
+        HttpMethod::Get,
+        HttpUrl::try_new("https://api.github.com/repos/National-Compute/allen")?,
+    )
+    .with_header(HeaderPair::try_new("accept", "application/vnd.github+json")?);
+
+    let cfg = SafeHttpConfig {
+        egress: EgressPolicy::PublicOnly,
+        ..SafeHttpConfig::default()
+    };
+    let response = granted_http_request(&store, "release-bot", &name, req, cfg).await?;
+    println!("status={} bytes={}", response.status, response.body.len());
+
+    // Or load grants from an owner-only regular JSON bundle (with $VAR expansion):
+    let loaded = load_grant_store_from_json(r#"{"grants":{}}"#)?;
+    assert!(loaded.is_empty());
+    Ok(())
+}
+```
+
+### 3. Out-of-Band Typed `decide()` (`allen-runtime`, `allen-agent`)
+
+`decide()` queries a `ModelProvider` directly without reading or writing `AgentStore` conversation entries—even on an idle `AgentSession`—while enforcing the agent's non-downgradeable `ProviderPolicy` residency floor, schema validation across `Bool`, `Enum`, `Number`, and `JsonSchema` (with top-level `additionalProperties: false`), unified `SharedSpendLedger` integer `MicroUsd` `BudgetLimits`, and `UsageMetricsSink` emission.
+
+```rust
+use std::sync::Arc;
+use allen_agent::prelude::*;
+use allen_model::provider::{
+    CompletionResponse, ModelProvider, ScriptedProvider, StopReason as ModelStopReason,
+};
+use allen_types::{money::TokenUsage, session::ContentBlock};
+
+async fn classify_out_of_band() -> Result<(), AgentError> {
+    let provider = Arc::new(ScriptedProvider::new());
+    provider.push_response(CompletionResponse {
+        content: vec![ContentBlock::text(
+            r#"{"approve":true,"route":"fast","score":0.95,"meta":{"owner":"platform"}}"#,
+        )],
+        stop_reason: ModelStopReason::Stop,
+        usage: TokenUsage { input_tokens: 32, output_tokens: 18, ..TokenUsage::default() },
+        reported_cost: Some(MicroUsd::from_micros_clamped(250)),
+        answering_provider: Some("anthropic".to_owned()),
+        model_id: "claude-sonnet-4-5".to_owned(),
+    });
+
+    let agent = Agent::builder()
+        .in_dir(".")
+        .with_model("anthropic/claude-sonnet-4-5")
+        .with_provider(provider as Arc<dyn ModelProvider>)
+        .with_residency(ResidencyPolicy::us())
+        .with_max_spend(MicroUsd::from_micros_clamped(1_000_000))
+        .build()?;
+
+    let decision = agent
+        .decide(
+            "Evaluate deployment readiness for patch release.",
+            [
+                ("approve", DecisionQuestion::Bool),
+                ("route", DecisionQuestion::Enum(vec!["fast".into(), "staged".into()])),
+                ("score", DecisionQuestion::Number),
+                (
+                    "meta",
+                    DecisionQuestion::JsonSchema(serde_json::json!({
+                        "type": "object",
+                        "required": ["owner"],
+                        "additionalProperties": false,
+                        "properties": { "owner": { "type": "string", "minLength": 1 } }
+                    })),
+                ),
+            ],
+        )
+        .await?;
+
+    assert_eq!(decision.get_bool("approve"), Some(true));
+    assert_eq!(decision.get_str("route"), Some("fast"));
+    Ok(())
+}
+```
