@@ -30,7 +30,7 @@ dependencies = [
 
 [[package]]
 name = "allen-http"
-version = "1.3.0"
+version = "1.4.0"
 dependencies = [
  "allen-types",
  "base64",
@@ -54,7 +54,7 @@ dependencies = [
 
 [[package]]
 name = "allen-model"
-version = "1.3.0"
+version = "1.4.0"
 dependencies = [
  "allen-http",
  "allen-types",
@@ -71,7 +71,7 @@ dependencies = [
 
 [[package]]
 name = "allen-policy"
-version = "1.3.0"
+version = "1.4.0"
 dependencies = [
  "allen-types",
  "serde",
@@ -83,7 +83,7 @@ dependencies = [
 
 [[package]]
 name = "allen-runtime"
-version = "1.3.0"
+version = "1.4.0"
 dependencies = [
  "allen-http",
  "allen-model",
@@ -103,7 +103,7 @@ dependencies = [
 
 [[package]]
 name = "allen-store"
-version = "1.3.0"
+version = "1.4.0"
 dependencies = [
  "allen-types",
  "futures-util",
@@ -115,7 +115,7 @@ dependencies = [
 
 [[package]]
 name = "allen-store-sqlite"
-version = "1.3.0"
+version = "1.4.0"
 dependencies = [
  "allen-store",
  "allen-types",
@@ -131,7 +131,7 @@ dependencies = [
 
 [[package]]
 name = "allen-types"
-version = "1.3.0"
+version = "1.4.0"
 dependencies = [
  "rust-fsm",
  "serde",

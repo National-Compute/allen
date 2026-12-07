@@ -22,7 +22,7 @@ Pick Layer 4 (`allen-agent`) as the primary entry point and layer in lower crate
 
 ### `Cargo.toml` for a Service Binary
 
-> **Crate versions:** Published `1.3.0` crates on `crates.io` cover `Agent`, `SessionRuntime`, `GuardApprovalHook`, and integer `MicroUsd` budgets. The `v1.4` features used below—`allen_http::grants::CredentialGrant`, `allen_credentials::grants::load_grant_store_from_file`, and out-of-band `decide()` / `SharedSpendLedger`—live in this repository until `1.4.0` is published on `crates.io`, so point at the repository `git` URL (or local workspace `path` crates).
+> **Crate versions:** Published `1.4.0` crates across all 11 workspace packages on crates.io cover `Agent`, `SessionRuntime`, `GuardApprovalHook`, integer `MicroUsd` budgets, `allen_http::grants::CredentialGrant`, `allen_credentials::grants::load_grant_store_from_file`, and out-of-band `decide()` / `SharedSpendLedger`.
 
 ```toml
 [package]
@@ -32,18 +32,18 @@ edition = "2024"
 rust-version = "1.94"
 
 [dependencies]
-allen-agent = { git = "https://github.com/National-Compute/allen", features = ["sqlite"] }
-allen-credentials = { git = "https://github.com/National-Compute/allen" }
-allen-http = { git = "https://github.com/National-Compute/allen" }
-allen-policy = { git = "https://github.com/National-Compute/allen" }
-allen-runtime = { git = "https://github.com/National-Compute/allen" }
-allen-types = { git = "https://github.com/National-Compute/allen" }
+allen-agent = { version = "1.4", features = ["sqlite"] }
+allen-credentials = "1.4"
+allen-http = "1.4"
+allen-policy = "1.4"
+allen-runtime = "1.4"
+allen-types = "1.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1.48", features = ["rt-multi-thread", "macros", "sync"] }
 
 [dev-dependencies]
-allen-model = { git = "https://github.com/National-Compute/allen" }
+allen-model = "1.4"
 ```
 
 Pin a `rev` or use local `path = "../allen/crates/..."` entries in production builds, and drop `features = ["sqlite"]` from `allen-agent` if you want the pure in-memory `InMemoryStore` default with zero SQLite linkage.
