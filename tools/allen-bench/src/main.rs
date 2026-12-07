@@ -58,6 +58,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::{Notify, mpsc, watch};
 
+#[cfg(not(any(target_env = "msvc", target_arch = "wasm32")))]
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 const DEFAULT_ITERATIONS: usize = 2_000;
 const DEFAULT_WARMUP: usize = 200;
 const RSS_TRIALS: usize = 3;
