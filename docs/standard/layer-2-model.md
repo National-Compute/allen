@@ -6,7 +6,7 @@ Layer 2 builds model streaming and secret-safe credential resolution on top of [
 
 - **Wire dialects (`WireProtocol`):** Incremental streaming implementations for Anthropic Messages, OpenAI Responses, OpenAI Chat Completions, OpenAI Codex Responses, and Google `generateContent`.
 - **Residency & zero-data-retention policy:** Enforces explicit `ProviderPolicy`, US residency guarantees, prompt-cache warmup policies (`CachePolicy`), and fail-closed unknown-provider rejection.
-- **Catalog & test doubles (`catalog`, `ScriptedProvider`):** Offline built-in model fallbacks plus `/models` discovery under the default `http` feature; compiling with `--no-default-features` strips async HTTP and compiles cleanly to `wasm32-unknown-unknown`.
+- **Catalog & test doubles (`catalog`, `ScriptedProvider`):** Offline built-in model fallbacks (curated Pareto frontier and Pareto open-weight defaults for OpenRouter), OpenRouter Pareto query filtering (`filter_openrouter_catalog_for_query`, `OPENROUTER_PARETO_DEFAULT_MODEL_IDS`), and `/models` discovery under the default `http` feature; compiling with `--no-default-features` strips async HTTP and compiles cleanly to `wasm32-unknown-unknown`.
 
 ## `allen-credentials`
 

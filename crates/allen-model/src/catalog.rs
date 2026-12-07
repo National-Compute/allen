@@ -438,6 +438,149 @@ fn make_record(
     }
 }
 
+/// Returns normalized lowercase `<org>/<model>` ID with any leading `openrouter/` prefix removed.
+#[must_use]
+pub fn normalize_openrouter_model_id(raw: &str) -> String {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    trimmed
+        .strip_prefix("openrouter/")
+        .unwrap_or(&trimmed)
+        .to_owned()
+}
+
+/// Pareto category for curated default OpenRouter catalog entries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OpenRouterParetoTier {
+    /// Proprietary frontier model on the intelligence/cost Pareto curve.
+    Frontier,
+    /// Open-weight model on the intelligence/cost Pareto curve.
+    OpenWeight,
+}
+
+/// Proprietary Pareto-frontier OpenRouter model identifiers shown by default.
+pub const OPENROUTER_PARETO_FRONTIER_MODEL_IDS: &[&str] = &[
+    "anthropic/claude-opus-5.5",
+    "anthropic/claude-sonnet-5.5",
+    "anthropic/claude-haiku-5.5",
+    "openai/gpt-6.2-astra",
+    "openai/gpt-6.2-sol",
+    "google/gemini-4-neon",
+    "google/gemini-4-hydrogen",
+    "x-ai/grok-4.7",
+];
+
+/// Open-weight Pareto-frontier OpenRouter model identifiers shown by default.
+pub const OPENROUTER_PARETO_OPEN_WEIGHT_MODEL_IDS: &[&str] = &[
+    "deepseek/deepseek-v4.1-flash-1017",
+    "deepseek/deepseek-v4-pro-0813",
+    "z-ai/glm-5.4",
+    "z-ai/glm-5.3-flash",
+    "qwen/qwen4-max",
+    "moonshotai/kimi-k3.1-pro",
+];
+
+/// Combined default OpenRouter Pareto frontier and Pareto open-weight model identifiers.
+pub const OPENROUTER_PARETO_DEFAULT_MODEL_IDS: &[&str] = &[
+    "anthropic/claude-opus-5.5",
+    "anthropic/claude-sonnet-5.5",
+    "anthropic/claude-haiku-5.5",
+    "openai/gpt-6.2-astra",
+    "openai/gpt-6.2-sol",
+    "google/gemini-4-neon",
+    "google/gemini-4-hydrogen",
+    "x-ai/grok-4.7",
+    "deepseek/deepseek-v4.1-flash-1017",
+    "deepseek/deepseek-v4-pro-0813",
+    "z-ai/glm-5.4",
+    "z-ai/glm-5.3-flash",
+    "qwen/qwen4-max",
+    "moonshotai/kimi-k3.1-pro",
+];
+
+/// Returns the [`OpenRouterParetoTier`] when `model_id` belongs to the curated OpenRouter default set.
+#[must_use]
+pub fn openrouter_pareto_tier(model_id: &str) -> Option<OpenRouterParetoTier> {
+    let normalized = normalize_openrouter_model_id(model_id);
+    if OPENROUTER_PARETO_FRONTIER_MODEL_IDS.contains(&normalized.as_str()) {
+        return Some(OpenRouterParetoTier::Frontier);
+    }
+    if OPENROUTER_PARETO_OPEN_WEIGHT_MODEL_IDS.contains(&normalized.as_str()) {
+        return Some(OpenRouterParetoTier::OpenWeight);
+    }
+    None
+}
+
+/// Returns `true` when `model_id` is in the default OpenRouter Pareto frontier or open-weight set.
+#[must_use]
+pub fn is_openrouter_pareto_default(model_id: &str) -> bool {
+    openrouter_pareto_tier(model_id).is_some()
+}
+
+fn is_openrouter_record(record: &CatalogModelRecord) -> bool {
+    NativeProviderId::from_alias(&record.provider) == Some(NativeProviderId::OpenRouter)
+        || record
+            .id
+            .trim()
+            .to_ascii_lowercase()
+            .starts_with("openrouter/")
+}
+
+/// Filters catalog records for dropdown display using OpenRouter Pareto defaults when `query` is blank.
+///
+/// When `query` is empty or whitespace-only and `models` includes at least one curated Pareto
+/// OpenRouter entry, OpenRouter entries are narrowed to [`OPENROUTER_PARETO_DEFAULT_MODEL_IDS`]
+/// plus `active_model_id` (if set). When `query` is non-empty, all OpenRouter entries are searched
+/// case-insensitively across identifier, display name, provider, and `"openrouter/<id>"` so any
+/// organization or model name prefix unlocks the full catalog. Non-OpenRouter entries pass through
+/// on an empty query and match by substring when querying.
+#[must_use]
+pub fn filter_openrouter_catalog_for_query<'a>(
+    models: &'a [CatalogModelRecord],
+    query: &str,
+    active_model_id: Option<&str>,
+) -> Vec<&'a CatalogModelRecord> {
+    let needle = query.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        let has_pareto_openrouter = models
+            .iter()
+            .any(|m| is_openrouter_record(m) && is_openrouter_pareto_default(&m.id));
+        if !has_pareto_openrouter {
+            return models.iter().collect();
+        }
+        let active_norm = active_model_id
+            .map(normalize_openrouter_model_id)
+            .filter(|id| !id.is_empty());
+        return models
+            .iter()
+            .filter(|m| {
+                if !is_openrouter_record(m) {
+                    return true;
+                }
+                is_openrouter_pareto_default(&m.id)
+                    || active_norm.as_deref() == Some(normalize_openrouter_model_id(&m.id).as_str())
+            })
+            .collect();
+    }
+
+    models
+        .iter()
+        .filter(|m| {
+            let id_lower = m.id.to_ascii_lowercase();
+            let name_lower = m.name.to_ascii_lowercase();
+            let provider_lower = m.provider.to_ascii_lowercase();
+            let spec_lower = m.spec().to_ascii_lowercase();
+            id_lower.contains(&needle)
+                || name_lower.contains(&needle)
+                || provider_lower.contains(&needle)
+                || spec_lower.contains(&needle)
+                || (is_openrouter_record(m)
+                    && format!("openrouter/{}", normalize_openrouter_model_id(&m.id))
+                        .contains(&needle))
+        })
+        .collect()
+}
+
 /// Returns built-in offline fallback models for `provider`.
 #[must_use]
 pub fn builtin_fallback_models(provider: NativeProviderId) -> Vec<CatalogModelRecord> {
@@ -446,48 +589,213 @@ pub fn builtin_fallback_models(provider: NativeProviderId) -> Vec<CatalogModelRe
         NativeProviderId::OpenRouter => vec![
             make_record(
                 spec,
-                "anthropic/claude-sonnet-4-5",
-                "Anthropic: Claude Sonnet 4.5",
+                "anthropic/claude-opus-5.5",
+                "Anthropic: Claude Opus 5.5",
+                true,
+                true,
+                CatalogModelCost {
+                    input: 4.0,
+                    output: 20.0,
+                    cache_read: 0.2,
+                    cache_write: 5.0,
+                },
+                1_000_000,
+                128_000,
+            ),
+            make_record(
+                spec,
+                "anthropic/claude-sonnet-5.5",
+                "Anthropic: Claude Sonnet 5.5",
+                true,
+                true,
+                CatalogModelCost {
+                    input: 2.0,
+                    output: 10.0,
+                    cache_read: 0.1,
+                    cache_write: 2.5,
+                },
+                1_000_000,
+                128_000,
+            ),
+            make_record(
+                spec,
+                "anthropic/claude-haiku-5.5",
+                "Anthropic: Claude Haiku 5.5",
+                true,
+                true,
+                CatalogModelCost {
+                    input: 0.1,
+                    output: 0.5,
+                    cache_read: 0.01,
+                    cache_write: 0.125,
+                },
+                1_000_000,
+                128_000,
+            ),
+            make_record(
+                spec,
+                "openai/gpt-6.2-astra",
+                "OpenAI: GPT-6.2 Astra",
+                true,
+                true,
+                CatalogModelCost {
+                    input: 8.0,
+                    output: 40.0,
+                    cache_read: 0.4,
+                    cache_write: 10.0,
+                },
+                1_050_000,
+                128_000,
+            ),
+            make_record(
+                spec,
+                "openai/gpt-6.2-sol",
+                "OpenAI: GPT-6.2 Sol",
+                true,
+                true,
+                CatalogModelCost {
+                    input: 2.0,
+                    output: 10.0,
+                    cache_read: 0.1,
+                    cache_write: 2.5,
+                },
+                1_050_000,
+                128_000,
+            ),
+            make_record(
+                spec,
+                "google/gemini-4-neon",
+                "Google: Gemini 4 Neon",
                 true,
                 true,
                 CatalogModelCost {
                     input: 3.0,
                     output: 15.0,
-                    cache_read: 0.3,
-                    cache_write: 3.75,
+                    cache_read: 0.15,
+                    cache_write: 0.083333,
                 },
-                200_000,
-                64_000,
+                1_048_576,
+                943_718,
             ),
             make_record(
                 spec,
-                "google/gemini-2.5-pro",
-                "Google: Gemini 2.5 Pro",
+                "google/gemini-4-hydrogen",
+                "Google: Gemini 4 Hydrogen",
                 true,
                 true,
                 CatalogModelCost {
-                    input: 1.25,
-                    output: 10.0,
-                    cache_read: 0.3125,
-                    cache_write: 0.0,
+                    input: 1.5,
+                    output: 7.5,
+                    cache_read: 0.075,
+                    cache_write: 0.083333,
                 },
                 1_048_576,
-                65_536,
+                943_718,
             ),
             make_record(
                 spec,
-                "openai/gpt-4.1",
-                "OpenAI: GPT-4.1",
-                false,
+                "x-ai/grok-4.7",
+                "SpaceXSI: Grok 4.7",
+                true,
                 true,
                 CatalogModelCost {
                     input: 2.0,
-                    output: 8.0,
+                    output: 6.0,
                     cache_read: 0.5,
                     cache_write: 0.0,
                 },
-                1_047_576,
-                32_768,
+                500_000,
+                450_000,
+            ),
+            make_record(
+                spec,
+                "deepseek/deepseek-v4.1-flash-1017",
+                "DeepSeek: DeepSeek V4.1 Flash 1017",
+                true,
+                true,
+                CatalogModelCost {
+                    input: 0.02,
+                    output: 0.2,
+                    cache_read: 0.001,
+                    cache_write: 0.0,
+                },
+                1_048_576,
+                384_000,
+            ),
+            make_record(
+                spec,
+                "deepseek/deepseek-v4-pro-0813",
+                "DeepSeek: DeepSeek V4 Pro 0813",
+                true,
+                false,
+                CatalogModelCost {
+                    input: 0.1259,
+                    output: 4.4,
+                    cache_read: 0.13,
+                    cache_write: 0.0,
+                },
+                1_048_576,
+                393_216,
+            ),
+            make_record(
+                spec,
+                "z-ai/glm-5.4",
+                "Z.ai: GLM 5.4",
+                true,
+                true,
+                CatalogModelCost {
+                    input: 1.4,
+                    output: 4.4,
+                    cache_read: 0.26,
+                    cache_write: 0.0,
+                },
+                1_048_576,
+                943_718,
+            ),
+            make_record(
+                spec,
+                "z-ai/glm-5.3-flash",
+                "Z.ai: GLM 5.3 Flash",
+                true,
+                true,
+                CatalogModelCost {
+                    input: 0.0356,
+                    output: 0.0784,
+                    cache_read: 0.03,
+                    cache_write: 0.0,
+                },
+                1_048_576,
+                131_072,
+            ),
+            make_record(
+                spec,
+                "qwen/qwen4-max",
+                "Qwen: Qwen4 Max",
+                true,
+                true,
+                CatalogModelCost {
+                    input: 1.425,
+                    output: 4.275,
+                    cache_read: 0.07125,
+                    cache_write: 1.78125,
+                },
+                1_000_000,
+                131_072,
+            ),
+            make_record(
+                spec,
+                "moonshotai/kimi-k3.1-pro",
+                "MoonshotAI: Kimi K3.1 Pro",
+                true,
+                true,
+                CatalogModelCost {
+                    input: 0.253,
+                    output: 8.1,
+                    cache_read: 0.18,
+                    cache_write: 0.0,
+                },
+                1_048_576,
+                943_718,
             ),
         ],
         NativeProviderId::Anthropic => vec![
@@ -1237,16 +1545,16 @@ mod tests {
         let or_body = json!({
             "data": [
                 {
-                    "id": "anthropic/claude-sonnet-4.5",
-                    "name": "Claude Sonnet 4.5",
+                    "id": "anthropic/claude-sonnet-5.5",
+                    "name": "Anthropic: Claude Sonnet 5.5",
                     "pricing": { "prompt": "0", "completion": "0" }
                 },
                 {
-                    "id": "openai/gpt-4.1",
-                    "name": "GPT-4.1 Live",
-                    "context_length": 1047576,
-                    "top_provider": { "max_completion_tokens": 32768 },
-                    "pricing": { "prompt": "0.0000025", "completion": "0.000009" }
+                    "id": "openai/gpt-6.2-sol",
+                    "name": "GPT-6.2 Sol Live",
+                    "context_length": 1050000,
+                    "top_provider": { "max_completion_tokens": 128000 },
+                    "pricing": { "prompt": "0.0000025", "completion": "0.000011" }
                 }
             ]
         })
@@ -1256,15 +1564,143 @@ mod tests {
                 .unwrap();
         let or_claude = or_models
             .iter()
-            .find(|m| m.id == "anthropic/claude-sonnet-4.5")
+            .find(|m| m.id == "anthropic/claude-sonnet-5.5")
             .unwrap();
-        assert_eq!(or_claude.cost.input, 3.0);
-        assert_eq!(or_claude.cost.output, 15.0);
-        assert_eq!(or_claude.context_window, 200_000);
-        assert_eq!(or_claude.max_tokens, 64_000);
+        assert_eq!(or_claude.cost.input, 2.0);
+        assert_eq!(or_claude.cost.output, 10.0);
+        assert_eq!(or_claude.context_window, 1_000_000);
+        assert_eq!(or_claude.max_tokens, 128_000);
 
-        let or_gpt = or_models.iter().find(|m| m.id == "openai/gpt-4.1").unwrap();
+        let or_gpt = or_models
+            .iter()
+            .find(|m| m.id == "openai/gpt-6.2-sol")
+            .unwrap();
         assert_eq!(or_gpt.cost.input, 2.5);
-        assert_eq!(or_gpt.cost.output, 9.0);
+        assert_eq!(or_gpt.cost.output, 11.0);
+    }
+
+    #[test]
+    fn openrouter_pareto_default_filter_hides_non_pareto_until_prefix_search() {
+        assert_eq!(OPENROUTER_PARETO_FRONTIER_MODEL_IDS.len(), 8);
+        assert_eq!(OPENROUTER_PARETO_OPEN_WEIGHT_MODEL_IDS.len(), 6);
+        assert_eq!(OPENROUTER_PARETO_DEFAULT_MODEL_IDS.len(), 14);
+        assert_eq!(
+            normalize_openrouter_model_id("  OpenRouter/Anthropic/Claude-Sonnet-5.5 "),
+            "anthropic/claude-sonnet-5.5"
+        );
+        assert_eq!(
+            openrouter_pareto_tier("openrouter/openai/gpt-6.2-astra"),
+            Some(OpenRouterParetoTier::Frontier)
+        );
+        assert_eq!(
+            openrouter_pareto_tier("deepseek/deepseek-v4.1-flash-1017"),
+            Some(OpenRouterParetoTier::OpenWeight)
+        );
+        assert_eq!(openrouter_pareto_tier("openai/gpt-6.2-astra:batch"), None);
+        assert_eq!(openrouter_pareto_tier("meta-llama/llama-4-maverick"), None);
+
+        let spec = OPENROUTER_SPEC;
+        let custom_cost = CatalogModelCost::default();
+        let mut models = builtin_fallback_models(NativeProviderId::OpenRouter);
+        models.push(make_record(
+            &spec,
+            "openai/gpt-6.2-astra:batch",
+            "OpenAI: GPT-6.2 Astra (batch)",
+            true,
+            true,
+            custom_cost,
+            1_050_000,
+            128_000,
+        ));
+        models.push(make_record(
+            &spec,
+            "meta-llama/llama-4-maverick",
+            "Meta: Llama 4 Maverick",
+            false,
+            true,
+            custom_cost,
+            1_048_576,
+            16_384,
+        ));
+        models.push(make_record(
+            &spec,
+            "mistralai/mistral-large-4-0",
+            "Mistral: Mistral Large 4",
+            true,
+            true,
+            custom_cost,
+            262_144,
+            32_768,
+        ));
+        models.extend(builtin_fallback_models(NativeProviderId::Anthropic));
+
+        // Blank query shows only the 14 Pareto defaults (+ non-OpenRouter models) and hides
+        // :batch / non-Pareto OpenRouter entries.
+        let default_visible = filter_openrouter_catalog_for_query(&models, "   ", None);
+        assert!(
+            default_visible
+                .iter()
+                .any(|m| m.id == "anthropic/claude-opus-5.5")
+        );
+        assert!(default_visible.iter().any(|m| m.id == "z-ai/glm-5.4"));
+        assert!(default_visible.iter().any(|m| m.provider == "anthropic"));
+        assert!(
+            !default_visible
+                .iter()
+                .any(|m| m.id == "openai/gpt-6.2-astra:batch")
+        );
+        assert!(
+            !default_visible
+                .iter()
+                .any(|m| m.id == "meta-llama/llama-4-maverick")
+        );
+        assert!(
+            !default_visible
+                .iter()
+                .any(|m| m.id == "mistralai/mistral-large-4-0")
+        );
+
+        // An already-selected non-Pareto active model stays visible when query is blank.
+        let with_active = filter_openrouter_catalog_for_query(
+            &models,
+            "",
+            Some("openrouter/mistralai/mistral-large-4-0"),
+        );
+        assert!(
+            with_active
+                .iter()
+                .any(|m| m.id == "mistralai/mistral-large-4-0")
+        );
+        assert!(
+            !with_active
+                .iter()
+                .any(|m| m.id == "meta-llama/llama-4-maverick")
+        );
+
+        // Searching an organization prefix unlocks the full OpenRouter catalog for that org.
+        let mistral_search = filter_openrouter_catalog_for_query(&models, "mistralai/", None);
+        assert_eq!(mistral_search.len(), 1);
+        assert_eq!(mistral_search[0].id, "mistralai/mistral-large-4-0");
+
+        // Searching a model name prefix unlocks matching non-Pareto models too.
+        let llama_search = filter_openrouter_catalog_for_query(&models, "llama", None);
+        assert_eq!(llama_search.len(), 1);
+        assert_eq!(llama_search[0].id, "meta-llama/llama-4-maverick");
+
+        // Small custom fallback with zero Pareto matches is preserved instead of emptied.
+        let custom_only = vec![make_record(
+            &spec,
+            "mistralai/mistral-large-4-0",
+            "Mistral: Mistral Large 4",
+            true,
+            true,
+            custom_cost,
+            262_144,
+            32_768,
+        )];
+        assert_eq!(
+            filter_openrouter_catalog_for_query(&custom_only, "", None).len(),
+            1
+        );
     }
 }
