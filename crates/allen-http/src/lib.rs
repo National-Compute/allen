@@ -1,4 +1,4 @@
-//! HTTP/1.1 + HTTP/2 + `rustls` (`aws-lc-rs`) transport streams, connection pooling,
+//! HTTP/1.1 + HTTP/2 + `rustls` (TLS 1.3-only, `aws-lc-rs`) transport streams, connection pooling,
 //! `CONNECT` proxy support, and SSRF-hardened outbound web requests for Allen.
 //!
 //! `allen-http` owns the Layer 1 network transport boundary with `#![forbid(unsafe_code)]`,

@@ -1,6 +1,6 @@
 # `allen-http`
 
-HTTP/1.1 + HTTP/2 + `rustls` (`aws-lc-rs`, post-quantum `X25519MLKEM768`) connection-pooled transport plumbing, `CONNECT` proxy support, and SSRF-hardened outbound HTTP client for the [Allen Open Agent Infrastructure Standard](https://github.com/National-Compute/allen/blob/main/docs/standard/README.md).
+HTTP/1.1 + HTTP/2 + TLS 1.3-only `rustls` (`aws-lc-rs`, post-quantum `X25519MLKEM768`) connection-pooled transport plumbing, `CONNECT` proxy support, and SSRF-hardened outbound HTTP client for the [Allen Open Agent Infrastructure Standard](https://github.com/National-Compute/allen/blob/main/docs/standard/README.md).
 
 - **Boundary:** `#![forbid(unsafe_code)]`, `#![warn(missing_docs)]`, depends only on [`allen-types`](https://crates.io/crates/allen-types) plus Tokio/`hyper`/`rustls`/`httparse`/`url`/`base64`, zero LLM dialect or persistence dependencies.
 - **Specification:** [Layer 1 — Persistence, Transport & Protocol](https://github.com/National-Compute/allen/blob/main/docs/standard/layer-1-store.md)

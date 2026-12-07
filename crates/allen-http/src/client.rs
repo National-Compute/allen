@@ -1,5 +1,5 @@
-//! HTTP/1.1 + HTTP/2 + `rustls` transport stream client, connection pool,
-//! `CONNECT` proxy tunnel support, and process-wide `aws-lc-rs` TLS setup.
+//! HTTP/1.1 + HTTP/2 + `rustls` (TLS 1.3-only, `aws-lc-rs`) transport stream client,
+//! connection pool, `CONNECT` proxy tunnel support, and process-wide `aws-lc-rs` TLS setup.
 
 use crate::pool::{
     H1ReturnHandle, RequestTimings, TlsMeta, TransportError, TransportMode, TransportRequest,
@@ -23,8 +23,8 @@ use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-/// Installs `aws-lc-rs` (with post-quantum `X25519MLKEM768` preference) as the process-level
-/// `rustls` `CryptoProvider` (idempotent).
+/// Installs `aws-lc-rs` (with post-quantum `X25519MLKEM768` preference over TLS 1.3) as the
+/// process-level `rustls` `CryptoProvider` (idempotent).
 ///
 /// Prevents panics when workspace feature unification enables multiple crypto providers on
 /// `rustls 0.23`.
@@ -41,7 +41,7 @@ fn init_tls_config(alpn_protocols: Vec<Vec<u8>>) -> Result<Arc<rustls::ClientCon
     }
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut config = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
+        .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|e| format!("configure tls protocol versions: {e}"))?
         .with_root_certificates(roots)
         .with_no_client_auth();
@@ -1067,6 +1067,7 @@ mod tests {
             provider.kx_groups[0].name(),
             rustls::NamedGroup::X25519MLKEM768
         );
+        assert_eq!(rustls::DEFAULT_VERSIONS, [&rustls::version::TLS13]);
 
         let h2_cfg = build_tls_client_config(true).expect("TLS H2 client config must build");
         assert!(Arc::strong_count(&h2_cfg) >= 1);
@@ -1078,6 +1079,78 @@ mod tests {
         let h1_cfg = build_tls_client_config(false).expect("TLS H1 client config must build");
         assert!(Arc::strong_count(&h1_cfg) >= 1);
         assert_eq!(h1_cfg.alpn_protocols, vec![b"http/1.1".to_vec()]);
+    }
+
+    #[tokio::test]
+    async fn tls_client_config_enforces_tls13_only_and_rejects_tls12_server() {
+        let h2_cfg = build_tls_client_config(true).expect("TLS H2 client config must build");
+        let server_name = rustls_pki_types::ServerName::try_from("example.com".to_owned()).unwrap();
+        let mut conn = rustls::ClientConnection::new(Arc::clone(&h2_cfg), server_name).unwrap();
+        let mut client_hello = Vec::new();
+        conn.write_tls(&mut client_hello).unwrap();
+        assert!(
+            !client_hello.is_empty(),
+            "ClientHello must be emitted immediately"
+        );
+        // X25519MLKEM768 named group codepoint (0x11ec) must be present in the ClientHello.
+        assert!(
+            client_hello.windows(2).any(|w| w == [0x11, 0xec]),
+            "ClientHello must offer X25519MLKEM768 key exchange"
+        );
+        // Supported versions extension (0x002b) must advertise only TLS 1.3 (0x0304):
+        // ext_type(0x002b) + ext_len(0x0003) + list_len(0x02) + TLS 1.3(0x0304).
+        assert!(
+            client_hello
+                .windows(7)
+                .any(|w| w == [0x00, 0x2b, 0x00, 0x03, 0x02, 0x03, 0x04]),
+            "ClientHello supported_versions extension must contain only TLS 1.3 (0x0304)"
+        );
+
+        // Connect against a mock server returning a TLS 1.2 ServerHello (legacy 0x0303,
+        // TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 = 0xc02f, no TLS 1.3 supported_versions).
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            // Handshake body: ServerHello (type=0x02, len=38), version=0x0303 (TLS 1.2),
+            // 32 random bytes, session_id_len=0, cipher=0xc02f, compression=0x00.
+            let mut body = Vec::with_capacity(42);
+            body.extend_from_slice(&[0x02, 0x00, 0x00, 0x26]);
+            body.extend_from_slice(&[0x03, 0x03]);
+            body.extend_from_slice(&[0x42; 32]);
+            body.push(0x00);
+            body.extend_from_slice(&[0xc0, 0x2f]);
+            body.push(0x00);
+            let mut record = Vec::with_capacity(5 + body.len());
+            record.push(0x16);
+            record.extend_from_slice(&[0x03, 0x03]);
+            record.extend_from_slice(&(body.len() as u16).to_be_bytes());
+            record.extend_from_slice(&body);
+            let _ = sock.write_all(&record).await;
+            let _ = sock.flush().await;
+            let mut drain = [0u8; 256];
+            let _ = sock.read(&mut drain).await;
+        });
+
+        let url = HttpUrl::try_new(format!("https://{addr}/tls12-only")).unwrap();
+        let err = open_http_stream_with_mode(
+            &url,
+            "GET",
+            &[],
+            &[],
+            HttpTimeouts::default(),
+            None,
+            TransportMode::ColdHttp1,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, HttpStreamError::PreSend(ref msg) if msg.starts_with("TLS handshake failed:")),
+            "expected TLS handshake rejection against TLS 1.2 server, got: {err:?}"
+        );
+        let _ = srv.await;
     }
 
     #[test]

@@ -98,16 +98,29 @@ done
 REPO_ROOT="$(git rev-parse --show-toplevel)"
 cd "${REPO_ROOT}"
 
-VERSION="$(python3 -I - <<'PY'
+VERSION="$(python3 -I - "${SINGLE_CRATE}" <<'PY'
+import sys
 import tomllib
 
+single_crate = sys.argv[1].strip() if len(sys.argv) > 1 else ""
 with open("Cargo.toml", "rb") as f:
     data = tomllib.load(f)
 
-version = data.get("workspace", {}).get("package", {}).get("version")
-if not version:
+ws_version = data.get("workspace", {}).get("package", {}).get("version")
+if not ws_version:
     raise SystemExit("error: workspace.package.version is missing in Cargo.toml")
-print(version)
+
+if single_crate:
+    crate_toml = f"crates/{single_crate}/Cargo.toml"
+    with open(crate_toml, "rb") as f:
+        crate_data = tomllib.load(f)
+    pkg_version = crate_data.get("package", {}).get("version")
+    if isinstance(pkg_version, str):
+        print(pkg_version)
+    else:
+        print(ws_version)
+else:
+    print(ws_version)
 PY
 )"
 
