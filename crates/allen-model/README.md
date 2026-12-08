@@ -8,6 +8,7 @@ Headless LLM wire protocols, multi-protocol incremental SSE transports, residenc
 - **Features:**
   - `http` (default): Enables `MultiProtocolHttpProvider`, `OpenAiCompatHttpProvider`, `ScriptedProvider`, `ModelProvider`, `CredentialProvider`, and `catalog::fetch_provider_models` over `allen-http`.
   - `--no-default-features`: Exposes the zero-I/O provider contracts, `WireProtocol`, and offline catalog parsers (`wasm32-unknown-unknown`-ready).
+- [`catalog`](https://docs.rs/allen-model) (`builtin_fallback_models`, `filter_openrouter_catalog_for_query`, `OPENROUTER_PARETO_DEFAULT_MODEL_IDS`) and `--no-default-features` (`wasm32-unknown-unknown`-ready).
 - **License:** `MIT OR Apache-2.0` ([Apache-2.0](https://github.com/National-Compute/allen/blob/main/LICENSE-APACHE), [MIT](https://github.com/National-Compute/allen/blob/main/LICENSE-MIT))
 
 ## Verification

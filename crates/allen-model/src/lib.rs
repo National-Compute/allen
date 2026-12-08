@@ -75,6 +75,12 @@ pub mod provider;
 #[cfg_attr(docsrs, doc(cfg(feature = "http")))]
 pub mod transports;
 
+pub use catalog::{
+    OPENROUTER_PARETO_DEFAULT_MODEL_IDS, OPENROUTER_PARETO_FRONTIER_MODEL_IDS,
+    OPENROUTER_PARETO_OPEN_WEIGHT_MODEL_IDS, OpenRouterParetoTier,
+    filter_openrouter_catalog_for_query, is_openrouter_pareto_default,
+    normalize_openrouter_model_id, openrouter_pareto_tier,
+};
 pub use provider::{
     DurationError, HeaderError, HeaderPair, HttpUrl, InvalidUrlError, PositiveDuration,
     ProviderRegistry, SecretError, SecretString, Temperature, TemperatureError,
