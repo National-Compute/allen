@@ -1,9 +1,10 @@
 //! Fluent high-level [`Agent`], [`AgentBuilder`], and [`AgentSession`] wrappers built on
 //! [`allen_runtime::SessionRuntime`] and [`allen_harness`].
 
+use crate::json_output::JsonOutputCheck;
 use crate::prompt::{PiPromptConfig, build_pi_system_prompt, load_workspace_project_context};
 #[cfg(feature = "coding-tools")]
-use crate::tools::{coding_tools, read_only_tools};
+use crate::tools::{coding_tools_with_line_numbers, read_only_tools_with_line_numbers};
 use allen_credentials::{LayeredCredentialProvider, ProviderKey, default_env_vars};
 use allen_harness::git_read::GitReadTool;
 use allen_harness::mcp::load_profile_mcp_tools;
@@ -18,10 +19,10 @@ use allen_model::catalog::{
     NativeProviderId, all_builtin_fallback_models, builtin_fallback_models,
 };
 use allen_model::provider::{
-    CredentialProvider, HttpUrl, ModelProvider, ProviderPolicy, ResidencyPolicy, SecretString,
-    WireProtocol,
+    CredentialProvider, HttpUrl, ModelProvider, ProviderPolicy, ResidencyPolicy, RetryPolicy,
+    SecretString, Temperature, WireProtocol,
 };
-use allen_model::transports::MultiProtocolHttpProvider;
+use allen_model::transports::{MultiProtocolHttpProvider, RetryingModelProvider};
 use allen_policy::policy::{
     ActionDescriptor, Allowlist, EffectClass, ExecutionRole, PolicyCeiling, PolicyError,
     PolicyGate, StaticPolicyGate,
@@ -30,8 +31,8 @@ use allen_policy::spend::BudgetLimits;
 use allen_runtime::tools::{StaticToolRegistry, Tool, ToolRegistryError};
 use allen_runtime::{
     AfterModelCallContext, CompactionConfig, DecisionError, DecisionOptions, DecisionQuestion,
-    DecisionRequest, DecisionResult, EffectApprovalHook, EventSink, PromptPrefix, RunOutcome,
-    RuntimeEvent, RuntimeHook, RuntimeOptions, SessionRuntime, SharedSpendLedger,
+    DecisionRequest, DecisionResult, EffectApprovalHook, EventSink, FinalAnswerCheck, PromptPrefix,
+    RunOutcome, RuntimeEvent, RuntimeHook, RuntimeOptions, SessionRuntime, SharedSpendLedger,
     ToolResultContext, TurnStopReason, UsageMetricsSink, decide as runtime_decide,
 };
 use allen_store::{AgentStore, InMemoryStore, LeaseStore, OwnerId, SessionStore, StoreError};
@@ -390,6 +391,8 @@ impl<S: AgentStore> StoreSource<S> {
 pub struct AgentBuilder<S: AgentStore = InMemoryStore> {
     dir: Option<PathBuf>,
     coding_preset: CodingToolPreset,
+    #[cfg(feature = "coding-tools")]
+    line_numbered_reads: bool,
     extra_tools: Vec<Arc<dyn Tool>>,
     custom_system_prompt: Option<String>,
     prompt_addons: Vec<String>,
@@ -407,7 +410,16 @@ pub struct AgentBuilder<S: AgentStore = InMemoryStore> {
     max_turns: u32,
     limits: BudgetLimits,
     thinking_level: ThinkingLevel,
+    temperature: Option<Temperature>,
+    max_output_tokens: Option<NonZeroU32>,
     residency: ResidencyPolicy,
+    provider_policy: Option<ProviderPolicy>,
+    pricing: Option<Arc<dyn PricingCatalog>>,
+    retry_policy: Option<RetryPolicy>,
+    final_check: Option<Arc<dyn FinalAnswerCheck>>,
+    shared_spend_ledger: Option<Arc<SharedSpendLedger>>,
+    soft_stop_ratio: Option<f32>,
+    final_turn_prompt: Option<String>,
     skills_dirs: Vec<PathBuf>,
     todo_tool: bool,
     ask_tool: bool,
@@ -436,6 +448,8 @@ impl AgentBuilder<InMemoryStore> {
         Self {
             dir: None,
             coding_preset: CodingToolPreset::None,
+            #[cfg(feature = "coding-tools")]
+            line_numbered_reads: false,
             extra_tools: Vec::new(),
             custom_system_prompt: None,
             prompt_addons: Vec::new(),
@@ -453,7 +467,16 @@ impl AgentBuilder<InMemoryStore> {
             max_turns: 32,
             limits: BudgetLimits::default(),
             thinking_level: ThinkingLevel::Off,
+            temperature: None,
+            max_output_tokens: None,
             residency: ResidencyPolicy::default(),
+            provider_policy: None,
+            pricing: None,
+            retry_policy: None,
+            final_check: None,
+            shared_spend_ledger: None,
+            soft_stop_ratio: None,
+            final_turn_prompt: None,
             skills_dirs: Vec::new(),
             todo_tool: false,
             ask_tool: false,
@@ -479,9 +502,9 @@ impl<S: AgentStore + 'static> AgentBuilder<S> {
         self
     }
 
-    /// Enables the four Pi-style coding tools (`read`, `write`, `edit`, `bash`) confined to the
-    /// workspace directory, and defaults project context (`AGENTS.md` / `CLAUDE.md`) loading to
-    /// `true` unless overridden with [`Self::with_project_context`].
+    /// Enables the workspace coding toolset (`read`, `write`, `edit`, `bash`, `ls`, `find`,
+    /// `grep`) confined to the workspace directory, and defaults project context (`AGENTS.md` /
+    /// `CLAUDE.md`) loading to `true` unless overridden with [`Self::with_project_context`].
     #[cfg(feature = "coding-tools")]
     #[cfg_attr(docsrs, doc(cfg(feature = "coding-tools")))]
     #[must_use]
@@ -490,12 +513,22 @@ impl<S: AgentStore + 'static> AgentBuilder<S> {
         self
     }
 
-    /// Enables read-only workspace access (`read` tool only).
+    /// Enables read-only workspace inspection tools (`read`, `ls`, `find`, `grep`).
     #[cfg(feature = "coding-tools")]
     #[cfg_attr(docsrs, doc(cfg(feature = "coding-tools")))]
     #[must_use]
     pub fn with_read_only_tools(mut self) -> Self {
         self.coding_preset = CodingToolPreset::ReadOnly;
+        self
+    }
+
+    /// Enables or disables 1-based line-number prefixes on the built-in [`crate::tools::ReadTool`]
+    /// constructed by [`Self::with_coding_tools`] or [`Self::with_read_only_tools`].
+    #[cfg(feature = "coding-tools")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "coding-tools")))]
+    #[must_use]
+    pub const fn with_line_numbered_reads(mut self, enabled: bool) -> Self {
+        self.line_numbered_reads = enabled;
         self
     }
 
@@ -595,6 +628,8 @@ impl<S: AgentStore + 'static> AgentBuilder<S> {
         AgentBuilder {
             dir: self.dir,
             coding_preset: self.coding_preset,
+            #[cfg(feature = "coding-tools")]
+            line_numbered_reads: self.line_numbered_reads,
             extra_tools: self.extra_tools,
             custom_system_prompt: self.custom_system_prompt,
             prompt_addons: self.prompt_addons,
@@ -612,7 +647,16 @@ impl<S: AgentStore + 'static> AgentBuilder<S> {
             max_turns: self.max_turns,
             limits: self.limits,
             thinking_level: self.thinking_level,
+            temperature: self.temperature,
+            max_output_tokens: self.max_output_tokens,
             residency: self.residency,
+            provider_policy: self.provider_policy,
+            pricing: self.pricing,
+            retry_policy: self.retry_policy,
+            final_check: self.final_check,
+            shared_spend_ledger: self.shared_spend_ledger,
+            soft_stop_ratio: self.soft_stop_ratio,
+            final_turn_prompt: self.final_turn_prompt,
             skills_dirs: self.skills_dirs,
             todo_tool: self.todo_tool,
             ask_tool: self.ask_tool,
@@ -647,6 +691,8 @@ impl<S: AgentStore + 'static> AgentBuilder<S> {
         AgentBuilder {
             dir: self.dir,
             coding_preset: self.coding_preset,
+            #[cfg(feature = "coding-tools")]
+            line_numbered_reads: self.line_numbered_reads,
             extra_tools: self.extra_tools,
             custom_system_prompt: self.custom_system_prompt,
             prompt_addons: self.prompt_addons,
@@ -667,7 +713,16 @@ impl<S: AgentStore + 'static> AgentBuilder<S> {
             max_turns: self.max_turns,
             limits: self.limits,
             thinking_level: self.thinking_level,
+            temperature: self.temperature,
+            max_output_tokens: self.max_output_tokens,
             residency: self.residency,
+            provider_policy: self.provider_policy,
+            pricing: self.pricing,
+            retry_policy: self.retry_policy,
+            final_check: self.final_check,
+            shared_spend_ledger: self.shared_spend_ledger,
+            soft_stop_ratio: self.soft_stop_ratio,
+            final_turn_prompt: self.final_turn_prompt,
             skills_dirs: self.skills_dirs,
             todo_tool: self.todo_tool,
             ask_tool: self.ask_tool,
@@ -719,10 +774,91 @@ impl<S: AgentStore + 'static> AgentBuilder<S> {
         self
     }
 
+    /// Sets the sampling [`Temperature`] forwarded on every model request.
+    #[must_use]
+    pub const fn with_temperature(mut self, temperature: Temperature) -> Self {
+        self.temperature = Some(temperature);
+        self
+    }
+
+    /// Sets the maximum output token limit forwarded on every model request.
+    #[must_use]
+    pub const fn with_max_output_tokens(mut self, max_output_tokens: NonZeroU32) -> Self {
+        self.max_output_tokens = Some(max_output_tokens);
+        self
+    }
+
     /// Configures the model [`ResidencyPolicy`].
     #[must_use]
     pub fn with_residency(mut self, residency: ResidencyPolicy) -> Self {
         self.residency = residency;
+        self
+    }
+
+    /// Configures the full [`ProviderPolicy`] (zero-data-retention, service tier, provider
+    /// routing order, cache policy, and residency).
+    ///
+    /// A stricter [`ResidencyPolicy`] supplied via [`Self::with_residency`] is never downgraded
+    /// by this method; conflicting enforced residency regions or widening allowlists fail closed
+    /// in [`Self::build`].
+    #[must_use]
+    pub fn with_provider_policy(mut self, policy: ProviderPolicy) -> Self {
+        self.provider_policy = Some(policy);
+        self
+    }
+
+    /// Overrides the [`PricingCatalog`] used to settle token usage into integer [`MicroUsd`].
+    #[must_use]
+    pub fn with_pricing(mut self, pricing: Arc<dyn PricingCatalog>) -> Self {
+        self.pricing = Some(pricing);
+        self
+    }
+
+    /// Configures transient provider retry behavior uniformly across session turns and
+    /// out-of-band [`Agent::decide`] / [`AgentSession::decide`] calls.
+    #[must_use]
+    pub const fn with_retry_policy(mut self, policy: RetryPolicy) -> Self {
+        self.retry_policy = Some(policy);
+        self
+    }
+
+    /// Installs a [`FinalAnswerCheck`] validating final assistant answers before a turn finishes.
+    #[must_use]
+    pub fn with_final_check(mut self, check: Arc<dyn FinalAnswerCheck>) -> Self {
+        self.final_check = Some(check);
+        self
+    }
+
+    /// Convenience wrapper around [`Self::with_final_check`] installing a [`JsonOutputCheck`].
+    #[must_use]
+    pub fn with_json_output_check(mut self, check: JsonOutputCheck) -> Self {
+        self.final_check = Some(Arc::new(check));
+        self
+    }
+
+    /// Attaches a shared [`SharedSpendLedger`] across sessions and out-of-band `decide()` calls
+    /// so multiple agents can share one atomic spend budget.
+    #[must_use]
+    pub fn with_shared_spend_ledger(mut self, ledger: Arc<SharedSpendLedger>) -> Self {
+        self.shared_spend_ledger = Some(ledger);
+        self
+    }
+
+    /// Configures a wall-clock soft-stop ratio (clamped to `0.50..=0.95`) that triggers a
+    /// tool-less final synthesis turn when `limits.max_wall_clock` is set.
+    ///
+    /// Non-finite values (`NaN`, `±inf`) disable the timer.
+    #[must_use]
+    pub fn with_soft_stop_ratio(mut self, ratio: f32) -> Self {
+        self.soft_stop_ratio = ratio.is_finite().then(|| ratio.clamp(0.50, 0.95));
+        self
+    }
+
+    /// Sets the prompt injected when a soft budget or wall-clock soft-stop triggers a final
+    /// tool-less synthesis turn.
+    #[must_use]
+    pub fn with_final_turn_prompt(mut self, prompt: impl Into<String>) -> Self {
+        self.final_turn_prompt = Some(prompt.into());
         self
     }
 
@@ -849,7 +985,7 @@ impl<S: AgentStore + 'static> AgentBuilder<S> {
         let max_turns = NonZeroU32::new(self.max_turns)
             .ok_or_else(|| AgentError::InvalidConfiguration("max_turns must be >= 1".to_owned()))?;
 
-        let (model_id, protocol, provider) = resolve_provider_and_model(
+        let (model_id, protocol, raw_provider) = resolve_provider_and_model(
             self.model_spec.as_deref(),
             self.model_from_env,
             self.base_url.as_deref(),
@@ -859,13 +995,23 @@ impl<S: AgentStore + 'static> AgentBuilder<S> {
             self.provider,
             self.profile_dir.as_deref(),
         )?;
+        let provider: Arc<dyn ModelProvider> = match self.retry_policy {
+            Some(policy) => Arc::new(RetryingModelProvider::from_arc(raw_provider, policy)),
+            None => raw_provider,
+        };
+
+        let merged_provider_policy = merge_provider_policy(self.provider_policy, &self.residency)?;
 
         let mut base_tools: Vec<Arc<dyn Tool>> = match self.coding_preset {
             CodingToolPreset::None => Vec::new(),
             #[cfg(feature = "coding-tools")]
-            CodingToolPreset::Full => coding_tools(&working_dir)?,
+            CodingToolPreset::Full => {
+                coding_tools_with_line_numbers(&working_dir, self.line_numbered_reads)?
+            }
             #[cfg(feature = "coding-tools")]
-            CodingToolPreset::ReadOnly => read_only_tools(&working_dir)?,
+            CodingToolPreset::ReadOnly => {
+                read_only_tools_with_line_numbers(&working_dir, self.line_numbered_reads)?
+            }
         };
 
         let mut skills_section = None;
@@ -925,7 +1071,9 @@ impl<S: AgentStore + 'static> AgentBuilder<S> {
             None
         };
 
-        let pricing = build_pricing_catalog(self.profile_dir.as_deref());
+        let pricing = self
+            .pricing
+            .unwrap_or_else(|| build_pricing_catalog(self.profile_dir.as_deref()));
         let tenant_id = match self.tenant_id {
             Some(t) => t,
             None => TenantId::try_new("local")?,
@@ -960,8 +1108,15 @@ impl<S: AgentStore + 'static> AgentBuilder<S> {
             max_turns,
             limits: self.limits,
             thinking_level: self.thinking_level,
-            residency: self.residency,
+            temperature: self.temperature,
+            max_output_tokens: self.max_output_tokens,
+            provider_policy: merged_provider_policy,
             pricing,
+            has_explicit_retry_policy: self.retry_policy.is_some(),
+            final_check: self.final_check,
+            shared_spend_ledger: self.shared_spend_ledger,
+            soft_stop_ratio: self.soft_stop_ratio,
+            final_turn_prompt: self.final_turn_prompt,
             mcp_profile: self.mcp_profile,
             allow_unguarded_effects: self.allow_unguarded_effects,
             approval_handler: self.approval_handler,
@@ -994,8 +1149,15 @@ pub struct Agent<S: AgentStore = InMemoryStore> {
     max_turns: NonZeroU32,
     limits: BudgetLimits,
     thinking_level: ThinkingLevel,
-    residency: ResidencyPolicy,
+    temperature: Option<Temperature>,
+    max_output_tokens: Option<NonZeroU32>,
+    provider_policy: ProviderPolicy,
     pricing: Arc<dyn PricingCatalog>,
+    has_explicit_retry_policy: bool,
+    final_check: Option<Arc<dyn FinalAnswerCheck>>,
+    shared_spend_ledger: Option<Arc<SharedSpendLedger>>,
+    soft_stop_ratio: Option<f32>,
+    final_turn_prompt: Option<String>,
     mcp_profile: Option<(PathBuf, Option<String>)>,
     allow_unguarded_effects: bool,
     approval_handler: Option<ApprovalHandlerFn>,
@@ -1077,10 +1239,14 @@ impl<S: AgentStore + 'static> Agent<S> {
             .with_limits(self.limits)
             .with_pricing(Arc::clone(&self.pricing))
             .with_telemetry_tenant_scope(self.tenant_id.as_str());
+        if let Some(ref ledger) = self.shared_spend_ledger {
+            opts = opts.with_spend_ledger(Arc::clone(ledger));
+        }
         if let Some(ref sink) = self.usage_metrics_sink {
             opts = opts.with_usage_metrics_sink(Arc::clone(sink));
         }
-        execute_out_of_band_decide(self.provider.as_ref(), request, &self.residency, opts).await
+        execute_out_of_band_decide(self.provider.as_ref(), request, &self.provider_policy, opts)
+            .await
     }
 
     /// Returns the current todo checklist snapshot when [`AgentBuilder::with_todo_tool`] was
@@ -1167,22 +1333,41 @@ impl<S: AgentStore + 'static> Agent<S> {
             tracker: Arc::clone(&tracker),
         });
 
-        let provider_policy = ProviderPolicy {
-            residency: self.residency.clone(),
-            ..ProviderPolicy::default()
-        };
-
-        let spend_ledger = Arc::new(SharedSpendLedger::new());
+        let spend_ledger = self
+            .shared_spend_ledger
+            .as_ref()
+            .map_or_else(|| Arc::new(SharedSpendLedger::new()), Arc::clone);
 
         let mut options = RuntimeOptions::new(self.model_id.clone(), self.protocol)
             .with_thinking(self.thinking_level)
-            .with_provider_policy(provider_policy)
+            .with_provider_policy(self.provider_policy.clone())
             .with_limits(self.limits)
             .with_external_spend(Arc::clone(&spend_ledger))
             .with_pricing(Arc::clone(&self.pricing))
             .with_max_turns(self.max_turns)
             .with_approval_hook(approval_hook)
             .with_runtime_hook(tracker_hook);
+
+        if let Some(temp) = self.temperature {
+            options = options.with_temperature(temp);
+        }
+        if let Some(max_tok) = self.max_output_tokens {
+            options = options.with_max_output_tokens(max_tok);
+        }
+        if self.has_explicit_retry_policy {
+            options = options.with_max_provider_retries(0);
+        }
+        if let Some(ref prompt) = self.final_turn_prompt {
+            options = options.with_final_turn_prompt(prompt.clone());
+        }
+        let soft_stop_tx = if self.soft_stop_ratio.is_some() && self.limits.max_wall_clock.is_some()
+        {
+            let (tx, rx) = watch::channel(false);
+            options = options.with_external_soft_stop(rx);
+            Some(tx)
+        } else {
+            None
+        };
 
         if let Some(ref sink) = self.usage_metrics_sink {
             options = options.with_usage_metrics_sink(Arc::clone(sink));
@@ -1194,10 +1379,13 @@ impl<S: AgentStore + 'static> Agent<S> {
             options = options.with_runtime_hook(Arc::clone(hook));
         }
 
-        let runtime =
+        let mut runtime_builder =
             SessionRuntime::builder(store, Arc::clone(&self.provider), gate, tool_registry)
-                .with_events(event_sink)
-                .build();
+                .with_events(event_sink);
+        if let Some(ref check) = self.final_check {
+            runtime_builder = runtime_builder.with_final_check(Arc::clone(check));
+        }
+        let runtime = runtime_builder.build();
 
         let (cmd_tx, cmd_rx) = mpsc::channel(64);
         let (cancel_tx, cancel_rx) = watch::channel(false);
@@ -1219,12 +1407,15 @@ impl<S: AgentStore + 'static> Agent<S> {
             event_callback: self.event_callback.clone(),
             pending_approval: None,
             task: Some(task),
+            soft_stop_tx,
+            soft_stop_ratio: self.soft_stop_ratio,
+            soft_stop_timer: None,
             closed: false,
             spend_ledger,
             provider: Arc::clone(&self.provider),
             model_id: self.model_id.clone(),
             protocol: self.protocol,
-            residency: self.residency.clone(),
+            provider_policy: self.provider_policy.clone(),
             pricing: Arc::clone(&self.pricing),
             limits: self.limits,
             tenant_id: self.tenant_id.clone(),
@@ -1282,12 +1473,15 @@ pub struct AgentSession<S: AgentStore = InMemoryStore> {
     event_callback: Option<EventCallbackFn>,
     pending_approval: Option<PendingApprovalState>,
     task: Option<JoinHandle<Result<Option<RunOutcome>, StoreError>>>,
+    soft_stop_tx: Option<watch::Sender<bool>>,
+    soft_stop_ratio: Option<f32>,
+    soft_stop_timer: Option<JoinHandle<()>>,
     closed: bool,
     spend_ledger: Arc<SharedSpendLedger>,
     provider: Arc<dyn ModelProvider>,
     model_id: String,
     protocol: WireProtocol,
-    residency: ResidencyPolicy,
+    provider_policy: ProviderPolicy,
     pricing: Arc<dyn PricingCatalog>,
     limits: BudgetLimits,
     tenant_id: TenantId,
@@ -1304,6 +1498,9 @@ struct PendingApprovalState {
 
 impl<S: AgentStore> Drop for AgentSession<S> {
     fn drop(&mut self) {
+        if let Some(timer) = self.soft_stop_timer.take() {
+            timer.abort();
+        }
         let _ = self.cancel_tx.send(true);
     }
 }
@@ -1320,6 +1517,16 @@ impl<S: AgentStore + 'static> AgentSession<S> {
     #[must_use]
     pub fn total_cost(&self) -> MicroUsd {
         self.spend_ledger.totals().0
+    }
+
+    /// Returns plaintext extended-thinking blocks captured during the most recent submission.
+    #[must_use]
+    pub fn last_thinking(&self) -> Vec<String> {
+        self.tracker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .thinking_blocks
+            .clone()
     }
 
     /// Evaluates an out-of-band typed decision request directly against this session's
@@ -1369,7 +1576,8 @@ impl<S: AgentStore + 'static> AgentSession<S> {
             opts = opts.with_usage_metrics_sink(Arc::clone(sink));
         }
 
-        execute_out_of_band_decide(self.provider.as_ref(), request, &self.residency, opts).await
+        execute_out_of_band_decide(self.provider.as_ref(), request, &self.provider_policy, opts)
+            .await
     }
 
     /// Returns the currently paused approval request, if any.
@@ -1409,6 +1617,7 @@ impl<S: AgentStore + 'static> AgentSession<S> {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .reset_for_submission();
+        self.arm_soft_stop_timer();
 
         let submit_cmd_id = CommandId::try_new(format!("submit:{}", next_unique_suffix()))?;
         self.cmd_tx
@@ -1424,7 +1633,38 @@ impl<S: AgentStore + 'static> AgentSession<S> {
             .await
             .map_err(|_| AgentError::SessionClosed)?;
 
-        self.drive_turn(&submit_cmd_id).await
+        let result = self.drive_turn(&submit_cmd_id).await;
+        if !matches!(
+            result.as_ref().map(|o| &o.stop_reason),
+            Ok(StopReason::AwaitingApproval(_))
+        ) {
+            self.disarm_soft_stop_timer();
+        }
+        result
+    }
+
+    fn arm_soft_stop_timer(&mut self) {
+        self.disarm_soft_stop_timer();
+        let (Some(tx), Some(ratio), Some(limit)) = (
+            self.soft_stop_tx.as_ref(),
+            self.soft_stop_ratio,
+            self.limits.max_wall_clock,
+        ) else {
+            return;
+        };
+        let _ = tx.send(false);
+        let delay = limit.mul_f32(ratio);
+        let tx = tx.clone();
+        self.soft_stop_timer = Some(tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            let _ = tx.send(true);
+        }));
+    }
+
+    fn disarm_soft_stop_timer(&mut self) {
+        if let Some(timer) = self.soft_stop_timer.take() {
+            timer.abort();
+        }
     }
 
     /// Approves a paused action identified by `approval_id` and resumes the active turn.
@@ -1487,7 +1727,14 @@ impl<S: AgentStore + 'static> AgentSession<S> {
             .await
             .map_err(|_| AgentError::SessionClosed)?;
 
-        self.drive_turn(&pending.submit_cmd_id).await
+        let result = self.drive_turn(&pending.submit_cmd_id).await;
+        if !matches!(
+            result.as_ref().map(|o| &o.stop_reason),
+            Ok(StopReason::AwaitingApproval(_))
+        ) {
+            self.disarm_soft_stop_timer();
+        }
+        result
     }
 
     /// Closes the session cleanly, finalizing the store run and awaiting background task shutdown.
@@ -1504,6 +1751,7 @@ impl<S: AgentStore + 'static> AgentSession<S> {
             return Ok(());
         }
         self.closed = true;
+        self.disarm_soft_stop_timer();
         if self.pending_approval.is_some() {
             let _ = self.cancel_tx.send(true);
             self.pending_approval = None;
@@ -1756,6 +2004,7 @@ struct PendingActionMeta {
 #[derive(Default)]
 struct TurnTracker {
     last_text: String,
+    thinking_blocks: Vec<String>,
     turns: u32,
     tool_calls: Vec<ToolCallRecord>,
     tool_args_by_call_id: HashMap<String, serde_json::Value>,
@@ -1769,6 +2018,7 @@ struct TurnTracker {
 impl TurnTracker {
     fn reset_for_submission(&mut self) {
         self.last_text.clear();
+        self.thinking_blocks.clear();
         self.turns = 0;
         self.tool_calls.clear();
         self.tool_args_by_call_id.clear();
@@ -1825,15 +2075,24 @@ impl RuntimeHook for AgentTelemetryHook {
         t.last_text = ctx.response.text();
         t.pending_tool_inputs.clear();
         for block in &ctx.response.content {
-            if let ContentBlock::ToolCall {
-                id,
-                name,
-                arguments,
-            } = block
-            {
-                t.tool_args_by_call_id.insert(id.clone(), arguments.clone());
-                t.pending_tool_inputs
-                    .push((name.clone(), arguments.clone()));
+            match block {
+                ContentBlock::Thinking {
+                    thinking,
+                    redacted: false,
+                    ..
+                } if !thinking.is_empty() => {
+                    t.thinking_blocks.push(thinking.clone());
+                }
+                ContentBlock::ToolCall {
+                    id,
+                    name,
+                    arguments,
+                } => {
+                    t.tool_args_by_call_id.insert(id.clone(), arguments.clone());
+                    t.pending_tool_inputs
+                        .push((name.clone(), arguments.clone()));
+                }
+                _ => {}
             }
         }
     }
@@ -2334,14 +2593,46 @@ fn enforce_residency_floor(
     Ok(Some(policy))
 }
 
+fn merge_provider_policy(
+    explicit: Option<ProviderPolicy>,
+    residency_floor: &ResidencyPolicy,
+) -> Result<ProviderPolicy, AgentError> {
+    let enforced = enforce_residency_floor(explicit, residency_floor).map_err(|err| match err {
+        AgentError::Decision(DecisionError::ResidencyRefused(res)) => {
+            AgentError::InvalidConfiguration(res.safe_message)
+        }
+        other => other,
+    })?;
+    Ok(enforced.unwrap_or_else(|| ProviderPolicy {
+        residency: residency_floor.clone(),
+        ..ProviderPolicy::default()
+    }))
+}
+
 async fn execute_out_of_band_decide(
     provider: &dyn ModelProvider,
     mut request: DecisionRequest,
-    default_residency: &ResidencyPolicy,
+    default_policy: &ProviderPolicy,
     options: DecisionOptions,
 ) -> Result<DecisionResult, AgentError> {
-    request.provider_policy =
-        enforce_residency_floor(request.provider_policy.take(), default_residency)?;
+    let merged = match request.provider_policy.take() {
+        Some(req_policy) => {
+            let mut pol = enforce_residency_floor(Some(req_policy), &default_policy.residency)?
+                .unwrap_or_default();
+            if default_policy.zero_data_retention {
+                pol.zero_data_retention = true;
+            }
+            Some(pol)
+        }
+        None => {
+            if default_policy == &ProviderPolicy::default() {
+                None
+            } else {
+                Some(default_policy.clone())
+            }
+        }
+    };
+    request.provider_policy = merged;
     Ok(runtime_decide(provider, request, options).await?)
 }
 
@@ -2913,7 +3204,7 @@ mod tests {
                 cache_read_tokens: 0,
                 cache_write_tokens: 0,
             },
-            reported_cost: Some(MicroUsd::try_from_micros(300).unwrap()),
+            reported_cost: Some(MicroUsd::try_from_micros(400).unwrap()),
             answering_provider: Some("anthropic".to_owned()),
             model_id: "claude-sonnet-4-5".to_owned(),
         });
@@ -3304,5 +3595,216 @@ mod tests {
         if let Ok(sess) = Arc::try_unwrap(session) {
             sess.close().await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn builder_forwards_policy_sampling_thinking_json_check_and_shared_ledger() {
+        let ws = tempfile::tempdir().unwrap();
+
+        // 1. with_provider_policy never downgrades stricter with_residency floor and rejects widening.
+        let widening = Agent::builder()
+            .in_dir(ws.path())
+            .with_model("anthropic/claude-sonnet-4-5")
+            .with_provider(Arc::new(ScriptedProvider::new()))
+            .with_residency(ResidencyPolicy::enforced(
+                allen_types::residency::RestrictedRegion::Us,
+                Some(vec!["anthropic".to_owned()]),
+            ))
+            .with_provider_policy(ProviderPolicy {
+                residency: ResidencyPolicy::enforced(
+                    allen_types::residency::RestrictedRegion::Us,
+                    Some(vec!["openai".to_owned()]),
+                ),
+                ..ProviderPolicy::default()
+            })
+            .build();
+        assert!(matches!(widening, Err(AgentError::InvalidConfiguration(_))));
+
+        let provider = Arc::new(ScriptedProvider::new());
+        // First response fails JsonOutputCheck; second response recovers with valid JSON + thinking.
+        provider.push_response(CompletionResponse {
+            content: vec![
+                ContentBlock::Thinking {
+                    thinking: "checking repository files".to_owned(),
+                    signature: None,
+                    redacted: false,
+                },
+                ContentBlock::text("not valid json yet"),
+            ],
+            stop_reason: ModelStopReason::Stop,
+            usage: TokenUsage {
+                input_tokens: 100,
+                output_tokens: 20,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+            },
+            reported_cost: Some(MicroUsd::try_from_micros(300).unwrap()),
+            answering_provider: Some("anthropic".to_owned()),
+            model_id: "claude-sonnet-4-5".to_owned(),
+        });
+        provider.push_response(CompletionResponse {
+            content: vec![
+                ContentBlock::Thinking {
+                    thinking: "formatting structured JSON".to_owned(),
+                    signature: None,
+                    redacted: false,
+                },
+                ContentBlock::text("```json\n{\"status\":\"ok\",\"findings\":[]}\n```"),
+            ],
+            stop_reason: ModelStopReason::Stop,
+            usage: TokenUsage {
+                input_tokens: 120,
+                output_tokens: 30,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+            },
+            reported_cost: Some(MicroUsd::try_from_micros(300).unwrap()),
+            answering_provider: Some("anthropic".to_owned()),
+            model_id: "claude-sonnet-4-5".to_owned(),
+        });
+
+        let shared_ledger = Arc::new(SharedSpendLedger::new());
+        let agent_a = Agent::builder()
+            .in_dir(ws.path())
+            .with_model("anthropic/claude-sonnet-4-5")
+            .with_provider(Arc::clone(&provider) as Arc<dyn ModelProvider>)
+            .with_residency(ResidencyPolicy::us())
+            .with_provider_policy(ProviderPolicy {
+                zero_data_retention: true,
+                residency: ResidencyPolicy::Global,
+                ..ProviderPolicy::default()
+            })
+            .with_temperature(Temperature::try_new(0.2).unwrap())
+            .with_max_output_tokens(NonZeroU32::new(512).unwrap())
+            .with_max_spend(MicroUsd::try_from_micros(1_000).unwrap())
+            .with_shared_spend_ledger(Arc::clone(&shared_ledger))
+            .with_json_output_check(
+                JsonOutputCheck::new()
+                    .with_required_keys(["status", "findings"])
+                    .with_max_retries(2),
+            )
+            .build()
+            .unwrap();
+
+        let mut sess = agent_a.start().await.unwrap();
+        let out = sess.send("audit this repo").await.unwrap();
+        assert_eq!(out.stop_reason, StopReason::Completed);
+        assert_eq!(out.turns, 2);
+        assert!(out.text.contains("\"status\":\"ok\""));
+        assert_eq!(
+            sess.last_thinking(),
+            vec![
+                "checking repository files".to_owned(),
+                "formatting structured JSON".to_owned()
+            ]
+        );
+        let reqs = provider.recorded_requests();
+        assert_eq!(reqs.len(), 2);
+        assert!(reqs[0].policy.zero_data_retention);
+        assert_eq!(reqs[0].policy.residency, ResidencyPolicy::us());
+        assert!(!reqs[0].policy.allow_fallbacks);
+        assert_eq!(
+            reqs[0].temperature,
+            Some(Temperature::try_new(0.2).unwrap())
+        );
+        assert_eq!(
+            reqs[0].max_output_tokens,
+            Some(NonZeroU32::new(512).unwrap())
+        );
+        assert_eq!(
+            shared_ledger.totals().0,
+            MicroUsd::try_from_micros(600).unwrap()
+        );
+        sess.close().await.unwrap();
+
+        // 2. Second Agent sharing the same SharedSpendLedger observes the 600 micros spent by agent_a.
+        let p2 = Arc::new(ScriptedProvider::new());
+        p2.push_response(CompletionResponse {
+            content: vec![ContentBlock::text("spent 450")],
+            stop_reason: ModelStopReason::Stop,
+            usage: TokenUsage::default(),
+            reported_cost: Some(MicroUsd::try_from_micros(450).unwrap()),
+            answering_provider: Some("anthropic".to_owned()),
+            model_id: "claude-sonnet-4-5".to_owned(),
+        });
+        let agent_b = Agent::builder()
+            .in_dir(ws.path())
+            .with_model("anthropic/claude-sonnet-4-5")
+            .with_provider(Arc::clone(&p2) as Arc<dyn ModelProvider>)
+            .with_max_spend(MicroUsd::try_from_micros(1_000).unwrap())
+            .with_shared_spend_ledger(Arc::clone(&shared_ledger))
+            .build()
+            .unwrap();
+        let out_b = agent_b.run("second run").await.unwrap();
+        assert_eq!(p2.recorded_requests().len(), 1);
+        assert_eq!(out_b.text, "spent 450");
+        assert_eq!(
+            shared_ledger.totals().0,
+            MicroUsd::try_from_micros(1_050).unwrap()
+        );
+        // Third run across the shared ledger is blocked pre-call by HardBudgetLimit.
+        let reqs_before = p2.recorded_requests().len();
+        let blocked = agent_b.run("third run should block").await.unwrap();
+        assert_eq!(blocked.stop_reason, StopReason::HardBudgetLimit);
+        assert_eq!(p2.recorded_requests().len(), reqs_before);
+    }
+
+    #[tokio::test]
+    async fn with_retry_policy_controls_transient_retries_uniformly() {
+        use allen_model::provider::{ProviderError, ProviderErrorKind, StreamEvent};
+
+        let ws = tempfile::tempdir().unwrap();
+
+        // Disabled retry policy fails after 1 call on transient 429.
+        let p_disabled = Arc::new(ScriptedProvider::new());
+        p_disabled.push_events(vec![StreamEvent::Error(ProviderError {
+            kind: ProviderErrorKind::TransientRateLimit,
+            http_status: Some(429),
+            retry_after: Some(Duration::from_millis(1)),
+            safe_message: "rate limited".to_owned(),
+        })]);
+        let agent_disabled = Agent::builder()
+            .in_dir(ws.path())
+            .with_model("anthropic/claude-sonnet-4-5")
+            .with_provider(Arc::clone(&p_disabled) as Arc<dyn ModelProvider>)
+            .with_retry_policy(RetryPolicy::disabled())
+            .build()
+            .unwrap();
+        let out = agent_disabled.run("hi").await.unwrap();
+        assert!(matches!(
+            out.stop_reason,
+            StopReason::ProviderFatalError { .. }
+        ));
+        assert_eq!(p_disabled.recorded_requests().len(), 1);
+
+        // RetryPolicy(1) recovers on second attempt for both run() and decide().
+        let p_retry = Arc::new(ScriptedProvider::new());
+        p_retry.push_events(vec![StreamEvent::Error(ProviderError {
+            kind: ProviderErrorKind::TransientRateLimit,
+            http_status: Some(429),
+            retry_after: Some(Duration::from_millis(1)),
+            safe_message: "rate limited".to_owned(),
+        })]);
+        p_retry.push_response(CompletionResponse {
+            content: vec![ContentBlock::text(r#"{"ok":true}"#)],
+            stop_reason: ModelStopReason::Stop,
+            usage: TokenUsage::default(),
+            reported_cost: None,
+            answering_provider: Some("anthropic".to_owned()),
+            model_id: "claude-sonnet-4-5".to_owned(),
+        });
+        let agent_retry = Agent::builder()
+            .in_dir(ws.path())
+            .with_model("anthropic/claude-sonnet-4-5")
+            .with_provider(Arc::clone(&p_retry) as Arc<dyn ModelProvider>)
+            .with_retry_policy(RetryPolicy::new(1).with_base_backoff(Duration::from_millis(1)))
+            .build()
+            .unwrap();
+        let decided = agent_retry
+            .decide("check", [("ok", DecisionQuestion::Bool)])
+            .await
+            .unwrap();
+        assert_eq!(decided.get_bool("ok"), Some(true));
+        assert_eq!(p_retry.recorded_requests().len(), 2);
     }
 }

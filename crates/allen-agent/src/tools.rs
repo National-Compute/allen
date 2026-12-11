@@ -1,23 +1,32 @@
-//! Minimal Pi-style workspace coding tools (`read`, `write`, `edit`, `bash`).
+//! Minimal Pi-style workspace tools (`read`, `write`, `edit`, `bash`, `ls`, `find`, `grep`).
 //!
-//! [`coding_tools`] exposes the four standard tools confined to a workspace root:
+//! [`coding_tools`] exposes the full coding toolset confined to a workspace root:
 //!
-//! - [`ReadTool`] (`read`): UTF-8 file reading with 1-indexed `offset`/`limit` pagination.
+//! - [`ReadTool`] (`read`): UTF-8 file reading with 1-indexed `offset`/`limit` pagination and
+//!   optional line-number prefixes.
 //! - [`WriteTool`] (`write`): atomic UTF-8 file creation and replacement inside the root.
 //! - [`EditTool`] (`edit`): exact unique substring replacement with line-numbered confirmation.
 //! - [`allen_harness::process::BashTool`] (`bash`): workspace-confined, process-group-isolated
 //!   shell execution via [`LocalProcessManager`].
+//! - [`LsTool`] (`ls`): confined directory listing.
+//! - [`FindTool`] (`find`): confined `.gitignore`-aware glob file search.
+//! - [`GrepTool`] (`grep`): confined `.gitignore`-aware regex/literal content search.
 //!
-//! [`read_only_tools`] constructs [`ReadTool`] alone for read-only inspection sessions.
+//! [`read_only_tools`] constructs [`ReadTool`], [`LsTool`], [`FindTool`], and [`GrepTool`] for
+//! read-only inspection sessions.
 
-use crate::fs::{WorkspaceFs, WorkspaceFsError};
+use crate::fs::{
+    WalkOptions, WorkspaceDirEntryKind, WorkspaceFs, WorkspaceFsError, path_glob_match,
+};
 use allen_harness::process::{BashTool, BashToolConfig, LocalProcessManager, ProcessManagerConfig};
 use allen_policy::policy::{ActionDescriptor, EffectClass, Permit, PolicyGate, ToolIdentity};
 use allen_runtime::tools::{ExecutionMode, Tool, ToolDescribeError, ToolOutput};
 use allen_types::text::truncate_utf8_prefix;
 use allen_types::tool::ToolDeclaration;
 use futures_util::future::BoxFuture;
+use regex_lite::RegexBuilder;
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::Arc;
@@ -29,9 +38,21 @@ pub const READ_TOOL_NAME: &str = "read";
 pub const WRITE_TOOL_NAME: &str = "write";
 /// Canonical tool name for [`EditTool`].
 pub const EDIT_TOOL_NAME: &str = "edit";
+/// Canonical tool name for [`LsTool`].
+pub const LS_TOOL_NAME: &str = "ls";
+/// Canonical tool name for [`FindTool`].
+pub const FIND_TOOL_NAME: &str = "find";
+/// Canonical tool name for [`GrepTool`].
+pub const GREP_TOOL_NAME: &str = "grep";
 
 const DEFAULT_READ_LINE_LIMIT: usize = 2000;
 const MAX_READ_OUTPUT_BYTES: usize = 50 * 1024;
+const DEFAULT_LS_LIMIT: usize = 500;
+const DEFAULT_FIND_LIMIT: usize = 500;
+const DEFAULT_GREP_LIMIT: usize = 100;
+const MAX_GREP_CONTEXT_LINES: usize = 10;
+const MAX_GREP_LINE_CHARS: usize = 500;
+const MAX_SEARCH_WALK_FILES: usize = 10_000;
 
 fn make_identity(decl: &ToolDeclaration, impl_id: &str) -> ToolIdentity {
     ToolIdentity {
@@ -82,12 +103,65 @@ fn optional_positive_usize(
     }
 }
 
+fn optional_str_arg<'a>(
+    args: &'a Value,
+    key: &'static str,
+) -> Result<Option<&'a str>, ToolDescribeError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_str()
+            .map(Some)
+            .ok_or_else(|| ToolDescribeError::InvalidArgument {
+                name: key,
+                reason: "expected string".to_owned(),
+            }),
+    }
+}
+
+fn optional_bool_arg(args: &Value, key: &'static str) -> Result<Option<bool>, ToolDescribeError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_bool()
+            .map(Some)
+            .ok_or_else(|| ToolDescribeError::InvalidArgument {
+                name: key,
+                reason: "expected boolean".to_owned(),
+            }),
+    }
+}
+
+fn optional_nonneg_usize(
+    args: &Value,
+    key: &'static str,
+) -> Result<Option<usize>, ToolDescribeError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let n = v
+                .as_u64()
+                .ok_or_else(|| ToolDescribeError::InvalidArgument {
+                    name: key,
+                    reason: "expected non-negative integer".to_owned(),
+                })?;
+            usize::try_from(n)
+                .map(Some)
+                .map_err(|_| ToolDescribeError::InvalidArgument {
+                    name: key,
+                    reason: "integer out of range".to_owned(),
+                })
+        }
+    }
+}
+
 /// Workspace-confined UTF-8 file reading tool (`read`) with 1-indexed `offset` and `limit`
-/// pagination.
+/// pagination and optional 1-based line-number prefixes.
 pub struct ReadTool {
     fs: WorkspaceFs,
     decl: ToolDeclaration,
     ident: ToolIdentity,
+    line_numbers: bool,
 }
 
 impl ReadTool {
@@ -130,7 +204,20 @@ impl ReadTool {
             strict: Some(false),
         };
         let ident = make_identity(&decl, "allen-agent::tools::read");
-        Self { fs, decl, ident }
+        Self {
+            fs,
+            decl,
+            ident,
+            line_numbers: false,
+        }
+    }
+
+    /// Enables or disables 1-based line number prefixes (`"{line:>width} │ {content}"`) on
+    /// returned lines (disabled by default).
+    #[must_use]
+    pub const fn with_line_numbers(mut self, enabled: bool) -> Self {
+        self.line_numbers = enabled;
+        self
     }
 }
 
@@ -189,6 +276,7 @@ impl Tool for ReadTool {
             return Box::pin(async move { ToolOutput::err(format!("policy denied: {e}")) });
         }
         let fs = self.fs.clone();
+        let line_numbers = self.line_numbers;
         Box::pin(tracing::Instrument::instrument(
             async move {
                 if *cancel.borrow() {
@@ -221,6 +309,7 @@ impl Tool for ReadTool {
                     read.truncated,
                     offset,
                     limit,
+                    line_numbers,
                 )
             },
             tracing::info_span!("allen_agent.read_tool"),
@@ -234,6 +323,7 @@ fn format_read_output(
     bytes_capped: bool,
     offset: usize,
     limit: usize,
+    line_numbers: bool,
 ) -> ToolOutput {
     if text.is_empty() {
         if offset > 1 {
@@ -254,17 +344,26 @@ fn format_read_output(
 
     let start_idx = offset - 1;
     let max_end = start_idx.saturating_add(limit).min(total_lines);
+    let line_width = max_end.to_string().len();
     let mut out = String::new();
     let mut shown_end = start_idx;
     let mut byte_truncated = false;
 
     for (idx, line) in lines[start_idx..max_end].iter().enumerate() {
+        let line_no = start_idx + idx + 1;
+        let rendered_owned;
+        let rendered: &str = if line_numbers {
+            rendered_owned = format!("{line_no:>line_width$} │ {line}");
+            &rendered_owned
+        } else {
+            line
+        };
         let sep_len = usize::from(!out.is_empty());
-        if out.len() + sep_len + line.len() > MAX_READ_OUTPUT_BYTES {
+        if out.len() + sep_len + rendered.len() > MAX_READ_OUTPUT_BYTES {
             if out.is_empty() {
-                let (prefix, _) = truncate_utf8_prefix(line, MAX_READ_OUTPUT_BYTES);
+                let (prefix, _) = truncate_utf8_prefix(rendered, MAX_READ_OUTPUT_BYTES);
                 out.push_str(prefix);
-                shown_end = start_idx + idx + 1;
+                shown_end = line_no;
             }
             byte_truncated = true;
             break;
@@ -272,8 +371,8 @@ fn format_read_output(
         if !out.is_empty() {
             out.push('\n');
         }
-        out.push_str(line);
-        shown_end = start_idx + idx + 1;
+        out.push_str(rendered);
+        shown_end = line_no;
     }
 
     let has_more_lines = shown_end < total_lines;
@@ -599,8 +698,721 @@ impl Tool for EditTool {
     }
 }
 
-/// Builds the four Pi-style workspace coding tools (`read`, `write`, `edit`, `bash`) confined
-/// to `root`.
+/// Workspace-confined directory listing tool (`ls`).
+pub struct LsTool {
+    fs: WorkspaceFs,
+    decl: ToolDeclaration,
+    ident: ToolIdentity,
+}
+
+impl LsTool {
+    /// Opens `root` through [`WorkspaceFs::open`] and constructs an [`LsTool`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WorkspaceFsError`] if `root` does not exist or is not a directory.
+    pub fn open(root: impl AsRef<Path>) -> Result<Self, WorkspaceFsError> {
+        Ok(Self::with_fs(WorkspaceFs::open(root)?))
+    }
+
+    /// Constructs an [`LsTool`] backed by an already-opened [`WorkspaceFs`].
+    #[must_use]
+    pub fn with_fs(fs: WorkspaceFs) -> Self {
+        let decl = ToolDeclaration {
+            name: LS_TOOL_NAME.to_owned(),
+            description: "List files and subdirectories inside a workspace directory (defaults to workspace root). Directories are suffixed with `/`; symlinks and `.git` are omitted.".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Optional directory path relative to workspace root (defaults to `.`)."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Optional maximum number of entries to return (default 500)."
+                    },
+                    "include_hidden": {
+                        "type": "boolean",
+                        "description": "Optional flag to include dotfiles (default false)."
+                    }
+                },
+                "additionalProperties": false
+            }),
+            strict: Some(false),
+        };
+        let ident = make_identity(&decl, "allen-agent::tools::ls");
+        Self { fs, decl, ident }
+    }
+}
+
+impl Tool for LsTool {
+    fn declaration(&self) -> &ToolDeclaration {
+        &self.decl
+    }
+
+    fn identity(&self) -> &ToolIdentity {
+        &self.ident
+    }
+
+    fn effect_class(&self) -> EffectClass {
+        EffectClass::ReadFs
+    }
+
+    fn mode(&self) -> ExecutionMode {
+        ExecutionMode::Parallel
+    }
+
+    fn describe(&self, arguments: &Value) -> Result<ActionDescriptor, ToolDescribeError> {
+        let raw_path = optional_str_arg(arguments, "path")?.unwrap_or(".");
+        let rel =
+            self.fs
+                .resolve_dir_path(raw_path)
+                .map_err(|e| ToolDescribeError::InvalidArgument {
+                    name: "path",
+                    reason: e.to_string(),
+                })?;
+        let _ = optional_positive_usize(arguments, "limit")?;
+        let _ = optional_bool_arg(arguments, "include_hidden")?;
+        let target = self
+            .fs
+            .dir_display_path(rel.as_ref())
+            .to_string_lossy()
+            .into_owned();
+        Ok(ActionDescriptor::new(
+            self.ident.clone(),
+            EffectClass::ReadFs,
+            vec![target],
+            arguments,
+        ))
+    }
+
+    fn execute(
+        &self,
+        arguments: Value,
+        permit: Permit,
+        gate: Arc<dyn PolicyGate>,
+        cancel: watch::Receiver<bool>,
+    ) -> BoxFuture<'static, ToolOutput> {
+        let action = match self.describe(&arguments) {
+            Ok(a) => a,
+            Err(e) => return Box::pin(async move { ToolOutput::err(e.to_string()) }),
+        };
+        if let Err(e) = gate.verify_permit(&permit, &action) {
+            return Box::pin(async move { ToolOutput::err(format!("policy denied: {e}")) });
+        }
+        let fs = self.fs.clone();
+        Box::pin(tracing::Instrument::instrument(
+            async move {
+                if *cancel.borrow() {
+                    return ToolOutput::err("cancelled");
+                }
+                let raw_path = optional_str_arg(&arguments, "path")
+                    .ok()
+                    .flatten()
+                    .unwrap_or(".")
+                    .to_owned();
+                let limit = optional_positive_usize(&arguments, "limit")
+                    .ok()
+                    .flatten()
+                    .unwrap_or(DEFAULT_LS_LIMIT);
+                let include_hidden = optional_bool_arg(&arguments, "include_hidden")
+                    .ok()
+                    .flatten()
+                    .unwrap_or(false);
+
+                let res = tokio::task::spawn_blocking(move || {
+                    fs.list_dir(&raw_path, include_hidden, limit)
+                })
+                .await;
+                let listing = match res {
+                    Ok(Ok(l)) => l,
+                    Ok(Err(e)) => return ToolOutput::err(e.to_string()),
+                    Err(e) => return ToolOutput::err(format!("ls task failed: {e}")),
+                };
+
+                if *cancel.borrow() {
+                    return ToolOutput::err("cancelled");
+                }
+
+                if listing.entries.is_empty() {
+                    return ToolOutput::ok("(empty directory)", false);
+                }
+
+                let mut out = String::new();
+                let mut byte_truncated = false;
+                let mut shown = 0usize;
+                for entry in &listing.entries {
+                    let suffix = if entry.kind == WorkspaceDirEntryKind::Dir {
+                        "/"
+                    } else {
+                        ""
+                    };
+                    let add_len = usize::from(!out.is_empty()) + entry.name.len() + suffix.len();
+                    if out.len() + add_len > MAX_READ_OUTPUT_BYTES {
+                        byte_truncated = true;
+                        break;
+                    }
+                    if !out.is_empty() {
+                        out.push('\n');
+                    }
+                    out.push_str(&entry.name);
+                    out.push_str(suffix);
+                    shown += 1;
+                }
+                let truncated = listing.truncated || byte_truncated;
+                if truncated {
+                    let _ = write!(out, "\n\n[Showing {shown} entries; output truncated.]");
+                }
+                ToolOutput::ok(out, truncated)
+            },
+            tracing::info_span!("allen_agent.ls_tool"),
+        ))
+    }
+}
+
+/// Workspace-confined `.gitignore`-aware glob file finder (`find`).
+pub struct FindTool {
+    fs: WorkspaceFs,
+    decl: ToolDeclaration,
+    ident: ToolIdentity,
+}
+
+impl FindTool {
+    /// Opens `root` through [`WorkspaceFs::open`] and constructs a [`FindTool`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WorkspaceFsError`] if `root` does not exist or is not a directory.
+    pub fn open(root: impl AsRef<Path>) -> Result<Self, WorkspaceFsError> {
+        Ok(Self::with_fs(WorkspaceFs::open(root)?))
+    }
+
+    /// Constructs a [`FindTool`] backed by an already-opened [`WorkspaceFs`].
+    #[must_use]
+    pub fn with_fs(fs: WorkspaceFs) -> Self {
+        let decl = ToolDeclaration {
+            name: FIND_TOOL_NAME.to_owned(),
+            description: "Find files inside the workspace matching a glob pattern (for example `*.rs`, `src/**/*.ts`, `Cargo.toml`). Respects `.gitignore` and skips `.git` and symlinks.".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "pattern": {
+                        "type": "string",
+                        "description": "Glob pattern matching file paths or basenames (`*`, `?`, `**`, `[a-z]`)."
+                    },
+                    "path": {
+                        "type": "string",
+                        "description": "Optional subdirectory to search within (defaults to `.`)."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Optional maximum number of matching paths to return (default 500)."
+                    },
+                    "include_hidden": {
+                        "type": "boolean",
+                        "description": "Optional flag to include dotfiles (default false)."
+                    }
+                },
+                "required": ["pattern"],
+                "additionalProperties": false
+            }),
+            strict: Some(false),
+        };
+        let ident = make_identity(&decl, "allen-agent::tools::find");
+        Self { fs, decl, ident }
+    }
+}
+
+impl Tool for FindTool {
+    fn declaration(&self) -> &ToolDeclaration {
+        &self.decl
+    }
+
+    fn identity(&self) -> &ToolIdentity {
+        &self.ident
+    }
+
+    fn effect_class(&self) -> EffectClass {
+        EffectClass::ReadFs
+    }
+
+    fn mode(&self) -> ExecutionMode {
+        ExecutionMode::Parallel
+    }
+
+    fn describe(&self, arguments: &Value) -> Result<ActionDescriptor, ToolDescribeError> {
+        let pattern = require_str_arg(arguments, "pattern")?;
+        if pattern.trim().is_empty() {
+            return Err(ToolDescribeError::InvalidArgument {
+                name: "pattern",
+                reason: "pattern must not be empty".to_owned(),
+            });
+        }
+        let raw_path = optional_str_arg(arguments, "path")?.unwrap_or(".");
+        let rel =
+            self.fs
+                .resolve_dir_path(raw_path)
+                .map_err(|e| ToolDescribeError::InvalidArgument {
+                    name: "path",
+                    reason: e.to_string(),
+                })?;
+        let _ = optional_positive_usize(arguments, "limit")?;
+        let _ = optional_bool_arg(arguments, "include_hidden")?;
+        let target = self
+            .fs
+            .dir_display_path(rel.as_ref())
+            .to_string_lossy()
+            .into_owned();
+        Ok(ActionDescriptor::new(
+            self.ident.clone(),
+            EffectClass::ReadFs,
+            vec![target],
+            arguments,
+        ))
+    }
+
+    fn execute(
+        &self,
+        arguments: Value,
+        permit: Permit,
+        gate: Arc<dyn PolicyGate>,
+        cancel: watch::Receiver<bool>,
+    ) -> BoxFuture<'static, ToolOutput> {
+        let action = match self.describe(&arguments) {
+            Ok(a) => a,
+            Err(e) => return Box::pin(async move { ToolOutput::err(e.to_string()) }),
+        };
+        if let Err(e) = gate.verify_permit(&permit, &action) {
+            return Box::pin(async move { ToolOutput::err(format!("policy denied: {e}")) });
+        }
+        let fs = self.fs.clone();
+        Box::pin(tracing::Instrument::instrument(
+            async move {
+                if *cancel.borrow() {
+                    return ToolOutput::err("cancelled");
+                }
+                let pattern = arguments["pattern"].as_str().unwrap_or("").to_owned();
+                let raw_path = optional_str_arg(&arguments, "path")
+                    .ok()
+                    .flatten()
+                    .unwrap_or(".")
+                    .to_owned();
+                let limit = optional_positive_usize(&arguments, "limit")
+                    .ok()
+                    .flatten()
+                    .unwrap_or(DEFAULT_FIND_LIMIT);
+                let include_hidden = optional_bool_arg(&arguments, "include_hidden")
+                    .ok()
+                    .flatten()
+                    .unwrap_or(false);
+
+                let res = tokio::task::spawn_blocking(move || {
+                    let walk = fs.walk_files(
+                        &raw_path,
+                        WalkOptions {
+                            include_hidden,
+                            respect_gitignore: true,
+                            max_files: MAX_SEARCH_WALK_FILES,
+                            max_depth: None,
+                        },
+                    )?;
+                    let mut matches: Vec<String> = Vec::new();
+                    let mut hit_limit = false;
+                    for file in walk.files {
+                        if path_glob_match(&pattern, &file) {
+                            if matches.len() >= limit {
+                                hit_limit = true;
+                                break;
+                            }
+                            matches.push(file);
+                        }
+                    }
+                    Ok::<_, WorkspaceFsError>((matches, hit_limit || walk.truncated))
+                })
+                .await;
+
+                let (matches, walk_or_limit_truncated) = match res {
+                    Ok(Ok(v)) => v,
+                    Ok(Err(e)) => return ToolOutput::err(e.to_string()),
+                    Err(e) => return ToolOutput::err(format!("find task failed: {e}")),
+                };
+
+                if *cancel.borrow() {
+                    return ToolOutput::err("cancelled");
+                }
+
+                if matches.is_empty() {
+                    return ToolOutput::ok("No files matched.", false);
+                }
+
+                let mut out = String::new();
+                let mut byte_truncated = false;
+                let mut shown = 0usize;
+                for path in &matches {
+                    let add_len = usize::from(!out.is_empty()) + path.len();
+                    if out.len() + add_len > MAX_READ_OUTPUT_BYTES {
+                        byte_truncated = true;
+                        break;
+                    }
+                    if !out.is_empty() {
+                        out.push('\n');
+                    }
+                    out.push_str(path);
+                    shown += 1;
+                }
+                let truncated = walk_or_limit_truncated || byte_truncated;
+                if truncated {
+                    let _ = write!(
+                        out,
+                        "\n\n[Showing {shown} matching files; output truncated.]"
+                    );
+                }
+                ToolOutput::ok(out, truncated)
+            },
+            tracing::info_span!("allen_agent.find_tool"),
+        ))
+    }
+}
+
+/// Workspace-confined `.gitignore`-aware regex and literal text search tool (`grep`).
+pub struct GrepTool {
+    fs: WorkspaceFs,
+    decl: ToolDeclaration,
+    ident: ToolIdentity,
+}
+
+impl GrepTool {
+    /// Opens `root` through [`WorkspaceFs::open`] and constructs a [`GrepTool`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WorkspaceFsError`] if `root` does not exist or is not a directory.
+    pub fn open(root: impl AsRef<Path>) -> Result<Self, WorkspaceFsError> {
+        Ok(Self::with_fs(WorkspaceFs::open(root)?))
+    }
+
+    /// Constructs a [`GrepTool`] backed by an already-opened [`WorkspaceFs`].
+    #[must_use]
+    pub fn with_fs(fs: WorkspaceFs) -> Self {
+        let decl = ToolDeclaration {
+            name: GREP_TOOL_NAME.to_owned(),
+            description: "Search UTF-8 file contents inside the workspace using a regular expression or literal substring. Respects `.gitignore`, skips binary files and symlinks, and caps output at 50 KiB.".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "pattern": {
+                        "type": "string",
+                        "description": "Regular expression (or literal text when `literal=true`) to search for."
+                    },
+                    "path": {
+                        "type": "string",
+                        "description": "Optional directory or single file path inside the workspace (defaults to `.`)."
+                    },
+                    "glob": {
+                        "type": "string",
+                        "description": "Optional glob filter limiting searched files (for example `*.rs` or `src/**/*.ts`)."
+                    },
+                    "literal": {
+                        "type": "boolean",
+                        "description": "Treat `pattern` as a literal substring instead of a regex (default false)."
+                    },
+                    "case_insensitive": {
+                        "type": "boolean",
+                        "description": "Perform ASCII/Unicode case-insensitive matching (default false)."
+                    },
+                    "context_lines": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 10,
+                        "description": "Optional number of context lines before and after each match (default 0, max 10)."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Optional maximum number of matching lines to return (default 100)."
+                    }
+                },
+                "required": ["pattern"],
+                "additionalProperties": false
+            }),
+            strict: Some(false),
+        };
+        let ident = make_identity(&decl, "allen-agent::tools::grep");
+        Self { fs, decl, ident }
+    }
+}
+
+impl Tool for GrepTool {
+    fn declaration(&self) -> &ToolDeclaration {
+        &self.decl
+    }
+
+    fn identity(&self) -> &ToolIdentity {
+        &self.ident
+    }
+
+    fn effect_class(&self) -> EffectClass {
+        EffectClass::ReadFs
+    }
+
+    fn mode(&self) -> ExecutionMode {
+        ExecutionMode::Parallel
+    }
+
+    fn describe(&self, arguments: &Value) -> Result<ActionDescriptor, ToolDescribeError> {
+        let pattern = require_str_arg(arguments, "pattern")?;
+        if pattern.is_empty() {
+            return Err(ToolDescribeError::InvalidArgument {
+                name: "pattern",
+                reason: "pattern must not be empty".to_owned(),
+            });
+        }
+        let raw_path = optional_str_arg(arguments, "path")?.unwrap_or(".");
+        let rel =
+            self.fs
+                .resolve_dir_path(raw_path)
+                .map_err(|e| ToolDescribeError::InvalidArgument {
+                    name: "path",
+                    reason: e.to_string(),
+                })?;
+        let _ = optional_str_arg(arguments, "glob")?;
+        let _ = optional_bool_arg(arguments, "literal")?;
+        let _ = optional_bool_arg(arguments, "case_insensitive")?;
+        let _ = optional_nonneg_usize(arguments, "context_lines")?;
+        let _ = optional_positive_usize(arguments, "limit")?;
+        let target = self
+            .fs
+            .dir_display_path(rel.as_ref())
+            .to_string_lossy()
+            .into_owned();
+        Ok(ActionDescriptor::new(
+            self.ident.clone(),
+            EffectClass::ReadFs,
+            vec![target],
+            arguments,
+        ))
+    }
+
+    fn execute(
+        &self,
+        arguments: Value,
+        permit: Permit,
+        gate: Arc<dyn PolicyGate>,
+        cancel: watch::Receiver<bool>,
+    ) -> BoxFuture<'static, ToolOutput> {
+        let action = match self.describe(&arguments) {
+            Ok(a) => a,
+            Err(e) => return Box::pin(async move { ToolOutput::err(e.to_string()) }),
+        };
+        if let Err(e) = gate.verify_permit(&permit, &action) {
+            return Box::pin(async move { ToolOutput::err(format!("policy denied: {e}")) });
+        }
+        let fs = self.fs.clone();
+        Box::pin(tracing::Instrument::instrument(
+            async move {
+                if *cancel.borrow() {
+                    return ToolOutput::err("cancelled");
+                }
+                let raw_pattern = arguments["pattern"].as_str().unwrap_or("").to_owned();
+                let raw_path = optional_str_arg(&arguments, "path")
+                    .ok()
+                    .flatten()
+                    .unwrap_or(".")
+                    .to_owned();
+                let glob_filter = optional_str_arg(&arguments, "glob")
+                    .ok()
+                    .flatten()
+                    .map(str::to_owned);
+                let literal = optional_bool_arg(&arguments, "literal")
+                    .ok()
+                    .flatten()
+                    .unwrap_or(false);
+                let case_insensitive = optional_bool_arg(&arguments, "case_insensitive")
+                    .ok()
+                    .flatten()
+                    .unwrap_or(false);
+                let context_lines = optional_nonneg_usize(&arguments, "context_lines")
+                    .ok()
+                    .flatten()
+                    .unwrap_or(0)
+                    .min(MAX_GREP_CONTEXT_LINES);
+                let limit = optional_positive_usize(&arguments, "limit")
+                    .ok()
+                    .flatten()
+                    .unwrap_or(DEFAULT_GREP_LIMIT);
+
+                let regex_src = if literal {
+                    regex_lite::escape(&raw_pattern)
+                } else {
+                    raw_pattern
+                };
+                let regex = match RegexBuilder::new(&regex_src)
+                    .case_insensitive(case_insensitive)
+                    .size_limit(1 << 20)
+                    .build()
+                {
+                    Ok(re) => re,
+                    Err(err) => {
+                        return ToolOutput::err(format!(
+                            "invalid regex pattern: {err} (pass `literal: true` to search for exact text)"
+                        ));
+                    }
+                };
+
+                let cancel_inner = cancel.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    run_grep(
+                        &fs,
+                        &raw_path,
+                        glob_filter.as_deref(),
+                        &regex,
+                        context_lines,
+                        limit,
+                        &cancel_inner,
+                    )
+                })
+                .await;
+
+                match res {
+                    Ok(Ok(output)) => output,
+                    Ok(Err(e)) => ToolOutput::err(e.to_string()),
+                    Err(e) => ToolOutput::err(format!("grep task failed: {e}")),
+                }
+            },
+            tracing::info_span!("allen_agent.grep_tool"),
+        ))
+    }
+}
+
+fn run_grep(
+    fs: &WorkspaceFs,
+    raw_path: &str,
+    glob_filter: Option<&str>,
+    regex: &regex_lite::Regex,
+    context_lines: usize,
+    limit: usize,
+    cancel: &watch::Receiver<bool>,
+) -> Result<ToolOutput, WorkspaceFsError> {
+    let (candidate_files, walk_truncated) = match fs.walk_files(
+        raw_path,
+        WalkOptions {
+            include_hidden: false,
+            respect_gitignore: true,
+            max_files: MAX_SEARCH_WALK_FILES,
+            max_depth: None,
+        },
+    ) {
+        Ok(walk) => (walk.files, walk.truncated),
+        Err(WorkspaceFsError::NotADirectory) => {
+            // Allow grepping a single regular file directly.
+            let rel = fs.resolve_file_path(raw_path)?;
+            (vec![rel.as_path().display().to_string()], false)
+        }
+        Err(err) => return Err(err),
+    };
+
+    let mut out = String::new();
+    let mut match_count = 0usize;
+    let mut hit_limit = false;
+    let mut byte_truncated = false;
+
+    for file in candidate_files {
+        if *cancel.borrow() {
+            return Ok(ToolOutput::err("cancelled"));
+        }
+        if let Some(glob) = glob_filter
+            && !path_glob_match(glob, &file)
+        {
+            continue;
+        }
+        let read = match fs.read_text(&file) {
+            Ok(r) => r,
+            // Skip binary/non-UTF-8/unreadable/symlink files silently during multi-file search.
+            Err(_) => continue,
+        };
+        let lines: Vec<&str> = read.text.lines().collect();
+        if lines.is_empty() {
+            continue;
+        }
+
+        let mut matching_indices: Vec<usize> = Vec::new();
+        for (idx, line) in lines.iter().enumerate() {
+            if regex.is_match(line) {
+                if match_count >= limit {
+                    hit_limit = true;
+                    break;
+                }
+                match_count += 1;
+                matching_indices.push(idx);
+            }
+        }
+        if matching_indices.is_empty() {
+            if hit_limit {
+                break;
+            }
+            continue;
+        }
+
+        let mut emit_lines: BTreeSet<usize> = BTreeSet::new();
+        let match_set: BTreeSet<usize> = matching_indices.iter().copied().collect();
+        for idx in matching_indices {
+            let lo = idx.saturating_sub(context_lines);
+            let hi = (idx + context_lines).min(lines.len() - 1);
+            for li in lo..=hi {
+                emit_lines.insert(li);
+            }
+        }
+
+        for li in emit_lines {
+            let sep = if match_set.contains(&li) { ':' } else { '-' };
+            let snippet = truncate_chars(lines[li], MAX_GREP_LINE_CHARS);
+            let rendered = format!("{file}:{}{sep}{snippet}", li + 1);
+            let add_len = usize::from(!out.is_empty()) + rendered.len();
+            if out.len() + add_len > MAX_READ_OUTPUT_BYTES {
+                byte_truncated = true;
+                break;
+            }
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(&rendered);
+        }
+
+        if hit_limit || byte_truncated {
+            break;
+        }
+    }
+
+    if out.is_empty() {
+        return Ok(ToolOutput::ok("No matches found.", false));
+    }
+    let truncated = walk_truncated || hit_limit || byte_truncated;
+    if truncated {
+        let _ = write!(
+            out,
+            "\n\n[Showing {match_count} match(es); output truncated.]"
+        );
+    }
+    Ok(ToolOutput::ok(out, truncated))
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let mut iter = s.chars();
+    let taken: String = iter.by_ref().take(max_chars).collect();
+    if iter.next().is_some() {
+        format!("{taken}…")
+    } else {
+        taken
+    }
+}
+
+/// Builds the full workspace coding toolset (`read`, `write`, `edit`, `bash`, `ls`, `find`,
+/// `grep`) confined to `root`.
+///
+/// The first four entries are always `[read, write, edit, bash]`.
 ///
 /// # Errors
 ///
@@ -614,9 +1426,22 @@ impl Tool for EditTool {
 /// let dir = tempfile::tempdir().unwrap();
 /// let tools = coding_tools(dir.path()).unwrap();
 /// let names: Vec<&str> = tools.iter().map(|t| t.declaration().name.as_str()).collect();
-/// assert_eq!(names, vec!["read", "write", "edit", "bash"]);
+/// assert_eq!(names, vec!["read", "write", "edit", "bash", "ls", "find", "grep"]);
 /// ```
 pub fn coding_tools(root: impl AsRef<Path>) -> Result<Vec<Arc<dyn Tool>>, WorkspaceFsError> {
+    coding_tools_with_line_numbers(root, false)
+}
+
+/// Builds the full workspace coding toolset (`read`, `write`, `edit`, `bash`, `ls`, `find`,
+/// `grep`) confined to `root`, optionally enabling 1-based line numbers on [`ReadTool`].
+///
+/// # Errors
+///
+/// Returns [`WorkspaceFsError`] if `root` does not exist or is not a directory.
+pub fn coding_tools_with_line_numbers(
+    root: impl AsRef<Path>,
+    line_numbers: bool,
+) -> Result<Vec<Arc<dyn Tool>>, WorkspaceFsError> {
     let fs = WorkspaceFs::open(root)?;
     let pm = Arc::new(LocalProcessManager::open(
         fs.root(),
@@ -624,14 +1449,18 @@ pub fn coding_tools(root: impl AsRef<Path>) -> Result<Vec<Arc<dyn Tool>>, Worksp
     )?);
     let bash = BashTool::new_with_manager(pm, BashToolConfig::production());
     Ok(vec![
-        Arc::new(ReadTool::with_fs(fs.clone())),
+        Arc::new(ReadTool::with_fs(fs.clone()).with_line_numbers(line_numbers)),
         Arc::new(WriteTool::with_fs(fs.clone())),
-        Arc::new(EditTool::with_fs(fs)),
+        Arc::new(EditTool::with_fs(fs.clone())),
         Arc::new(bash),
+        Arc::new(LsTool::with_fs(fs.clone())),
+        Arc::new(FindTool::with_fs(fs.clone())),
+        Arc::new(GrepTool::with_fs(fs)),
     ])
 }
 
-/// Builds the read-only workspace toolset (`read` only) confined to `root`.
+/// Builds the read-only workspace inspection toolset (`read`, `ls`, `find`, `grep`) confined to
+/// `root`.
 ///
 /// # Errors
 ///
@@ -644,12 +1473,30 @@ pub fn coding_tools(root: impl AsRef<Path>) -> Result<Vec<Arc<dyn Tool>>, Worksp
 ///
 /// let dir = tempfile::tempdir().unwrap();
 /// let tools = read_only_tools(dir.path()).unwrap();
-/// assert_eq!(tools.len(), 1);
-/// assert_eq!(tools[0].declaration().name, "read");
+/// let names: Vec<&str> = tools.iter().map(|t| t.declaration().name.as_str()).collect();
+/// assert_eq!(names, vec!["read", "ls", "find", "grep"]);
 /// ```
 pub fn read_only_tools(root: impl AsRef<Path>) -> Result<Vec<Arc<dyn Tool>>, WorkspaceFsError> {
+    read_only_tools_with_line_numbers(root, false)
+}
+
+/// Builds the read-only workspace inspection toolset (`read`, `ls`, `find`, `grep`) confined to
+/// `root`, optionally enabling 1-based line numbers on [`ReadTool`].
+///
+/// # Errors
+///
+/// Returns [`WorkspaceFsError`] if `root` does not exist or is not a directory.
+pub fn read_only_tools_with_line_numbers(
+    root: impl AsRef<Path>,
+    line_numbers: bool,
+) -> Result<Vec<Arc<dyn Tool>>, WorkspaceFsError> {
     let fs = WorkspaceFs::open(root)?;
-    Ok(vec![Arc::new(ReadTool::with_fs(fs))])
+    Ok(vec![
+        Arc::new(ReadTool::with_fs(fs.clone()).with_line_numbers(line_numbers)),
+        Arc::new(LsTool::with_fs(fs.clone())),
+        Arc::new(FindTool::with_fs(fs.clone())),
+        Arc::new(GrepTool::with_fs(fs)),
+    ])
 }
 
 #[cfg(test)]
@@ -744,5 +1591,114 @@ mod tests {
         let b_permit = gate.authorize(&bash.describe(&b_args).unwrap()).unwrap();
         let b_out = bash.execute(b_args, b_permit, gate, cancel).await;
         assert!(!b_out.is_error(), "bash failed: {}", b_out.text());
+    }
+
+    #[tokio::test]
+    async fn read_only_tools_cover_line_numbers_ls_find_grep_and_invalid_regex() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src/auth")).unwrap();
+        std::fs::write(dir.path().join(".gitignore"), "ignored/\n").unwrap();
+        std::fs::create_dir_all(dir.path().join("ignored")).unwrap();
+        std::fs::write(dir.path().join("ignored/secret.rs"), "fn token() {}\n").unwrap();
+        std::fs::write(
+            dir.path().join("src/auth/mod.rs"),
+            "pub fn verify(token: &str) -> bool {\n    !token.is_empty()\n}\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("src/bin.dat"), b"token\0binary").unwrap();
+
+        let tools = read_only_tools_with_line_numbers(dir.path(), true).unwrap();
+        assert_eq!(tools.len(), 4);
+        let read = &tools[0];
+        let ls = &tools[1];
+        let find = &tools[2];
+        let grep = &tools[3];
+        let gate = worker_gate(dir.path());
+        let (_tx, cancel) = watch::channel(false);
+
+        // Line-numbered read.
+        let r_args = json!({ "path": "src/auth/mod.rs" });
+        let r_permit = gate.authorize(&read.describe(&r_args).unwrap()).unwrap();
+        let r_out = read
+            .execute(r_args, r_permit, Arc::clone(&gate), cancel.clone())
+            .await;
+        assert!(!r_out.is_error());
+        assert!(r_out.text().contains("1 │ pub fn verify"));
+        assert!(r_out.text().contains("2 │     !token.is_empty()"));
+
+        // ls lists directories with trailing '/'.
+        let ls_args = json!({ "path": "src" });
+        let ls_permit = gate.authorize(&ls.describe(&ls_args).unwrap()).unwrap();
+        let ls_out = ls
+            .execute(ls_args, ls_permit, Arc::clone(&gate), cancel.clone())
+            .await;
+        assert!(!ls_out.is_error());
+        assert!(ls_out.text().contains("auth/"));
+        assert!(ls_out.text().contains("bin.dat"));
+
+        // find respects .gitignore and globs.
+        let f_args = json!({ "pattern": "*.rs" });
+        let f_permit = gate.authorize(&find.describe(&f_args).unwrap()).unwrap();
+        let f_out = find
+            .execute(f_args, f_permit, Arc::clone(&gate), cancel.clone())
+            .await;
+        assert!(!f_out.is_error());
+        assert_eq!(f_out.text().trim(), "src/auth/mod.rs");
+
+        // grep searches regex with context, skips binary and gitignored files.
+        let g_args = json!({
+            "pattern": "token\\.is_empty",
+            "context_lines": 1,
+            "glob": "*.rs"
+        });
+        let g_permit = gate.authorize(&grep.describe(&g_args).unwrap()).unwrap();
+        let g_out = grep
+            .execute(g_args, g_permit, Arc::clone(&gate), cancel.clone())
+            .await;
+        assert!(!g_out.is_error());
+        assert!(
+            g_out
+                .text()
+                .contains("src/auth/mod.rs:2:    !token.is_empty()")
+        );
+        assert!(g_out.text().contains("src/auth/mod.rs:1-pub fn verify"));
+        assert!(!g_out.text().contains("ignored/secret.rs"));
+        assert!(!g_out.text().contains("bin.dat"));
+
+        // grep on bad regex returns helpful hint instead of panicking.
+        let bad_args = json!({ "pattern": "[unclosed" });
+        let bad_permit = gate.authorize(&grep.describe(&bad_args).unwrap()).unwrap();
+        let bad_out = grep
+            .execute(bad_args, bad_permit, Arc::clone(&gate), cancel.clone())
+            .await;
+        assert!(bad_out.is_error());
+        assert!(bad_out.text().contains("literal: true"));
+
+        // grep with literal=true handles regex metacharacters cleanly.
+        let lit_args = json!({ "pattern": "!token.is_empty()", "literal": true });
+        let lit_permit = gate.authorize(&grep.describe(&lit_args).unwrap()).unwrap();
+        let lit_out = grep
+            .execute(lit_args, lit_permit, Arc::clone(&gate), cancel)
+            .await;
+        assert!(!lit_out.is_error());
+        assert!(lit_out.text().contains("src/auth/mod.rs:2:"));
+    }
+
+    #[test]
+    fn ls_find_grep_describe_rejects_traversal_and_escape() {
+        let dir = tempfile::tempdir().unwrap();
+        let tools = read_only_tools(dir.path()).unwrap();
+        for tool in &tools[1..4] {
+            let args = if tool.declaration().name == "ls" {
+                json!({ "path": "../outside" })
+            } else {
+                json!({ "pattern": "foo", "path": "../outside" })
+            };
+            assert!(
+                tool.describe(&args).is_err(),
+                "{} must reject parent traversal",
+                tool.declaration().name
+            );
+        }
     }
 }

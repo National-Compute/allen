@@ -109,6 +109,7 @@ impl<S: AgentStore + 'static> SessionRuntime<S> {
         let committed_tokens = committed_tokens_for_run(&branch, lease.run_id());
         let branch_tainted = is_untrusted_tainted_from_branch(&branch);
         let mut state = SessionState {
+            session_id: lease.session_id().clone(),
             lifecycle: initial_lifecycle,
             revision,
             epochs,
@@ -122,7 +123,11 @@ impl<S: AgentStore + 'static> SessionRuntime<S> {
             tainted_by_untrusted_input: options.initially_tainted || branch_tainted,
         };
         if let Some(ref ledger) = options.external_spend {
-            ledger.sync_session_committed(state.committed_cost, state.committed_tokens);
+            ledger.sync_session_committed_for(
+                state.session_id.as_str(),
+                state.committed_cost,
+                state.committed_tokens,
+            );
         }
 
         // Replay durable model, thinking, and tool allowlist state so restarted or recycled

@@ -151,6 +151,23 @@ pub fn build_pi_system_prompt(cfg: &PiPromptConfig<'_>) -> String {
             if active.contains("read") {
                 tool_lines.push("- `read`: Inspect UTF-8 file contents (use `offset` and `limit` for large files).".to_owned());
             }
+            if active.contains("ls") {
+                tool_lines.push(
+                    "- `ls`: List files and subdirectories in a workspace directory.".to_owned(),
+                );
+            }
+            if active.contains("find") {
+                tool_lines.push(
+                    "- `find`: Locate workspace files matching a glob pattern (respects `.gitignore`)."
+                        .to_owned(),
+                );
+            }
+            if active.contains("grep") {
+                tool_lines.push(
+                    "- `grep`: Search workspace file contents with a regular expression or literal text."
+                        .to_owned(),
+                );
+            }
             if active.contains("edit") {
                 tool_lines.push(
                     "- `edit`: Replace an exact, unique `old_text` substring in an existing file."
@@ -243,9 +260,15 @@ pub fn build_pi_system_prompt(cfg: &PiPromptConfig<'_>) -> String {
             (false, false) => {}
         }
         if active.contains("bash") {
-            guidelines.push(
-                "- Use `bash` for builds, tests, `rg`/`fd`, and git operations, then verify the actual outputs.",
-            );
+            if active.contains("grep") || active.contains("find") {
+                guidelines.push(
+                    "- Prefer `find` and `grep` for searching files, and use `bash` for builds, tests, and git operations, then verify the actual outputs.",
+                );
+            } else {
+                guidelines.push(
+                    "- Use `bash` for builds, tests, `rg`/`fd`, and git operations, then verify the actual outputs.",
+                );
+            }
         }
         guidelines.push("- Report only exact file paths, symbol names, commands, and observed tool results without guessing.");
         sections.push(format!("## Guidelines\n{}", guidelines.join("\n")));

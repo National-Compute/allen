@@ -200,6 +200,7 @@ impl<S: AgentStore + 'static> SessionRuntime<S> {
         let branch_tainted = super::helpers::is_untrusted_tainted_from_branch(&branch);
 
         let mut state = SessionState {
+            session_id: lease.session_id().clone(),
             lifecycle: SessionLifecycleState::Ready(TurnState::Running),
             revision,
             epochs,
@@ -214,7 +215,11 @@ impl<S: AgentStore + 'static> SessionRuntime<S> {
         };
 
         if let Some(ref ledger) = options.external_spend {
-            ledger.sync_session_committed(state.committed_cost, state.committed_tokens);
+            ledger.sync_session_committed_for(
+                state.session_id.as_str(),
+                state.committed_cost,
+                state.committed_tokens,
+            );
         }
 
         if let Some(model_id) = latest_model_from_branch(&state.branch) {

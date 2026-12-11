@@ -1,9 +1,9 @@
 //! High-level, Pi-ergonomic Rust agent SDK built on `allen-runtime` and `allen-harness`.
 //!
 //! `allen-agent` owns Layer 4 of the workspace. It pairs `allen_runtime::SessionRuntime` with
-//! `allen_harness::prompt::GuardApprovalHook`, `allen_harness::process::BashTool`, and a
-//! compact workspace-confined filesystem toolset (`read`, `write`, `edit`, `bash`) behind
-//! [`Agent::builder`].
+//! `allen_harness::prompt::GuardApprovalHook`, `allen_harness::process::BashTool`, structured
+//! output validation ([`JsonOutputCheck`]), and a workspace-confined filesystem toolset
+//! (`read`, `write`, `edit`, `bash`, `ls`, `find`, `grep`) behind [`Agent::builder`].
 //!
 //! # Quick Start
 //!
@@ -64,8 +64,8 @@
 //! # Feature Flags
 //!
 //! - **`coding-tools`** *(enabled by default)*: enables confined workspace tools (`fs` and `tools`:
-//!   `read`, `write`, `edit`, `bash`). Default sessions use `allen_store::InMemoryStore` with zero
-//!   SQLite dependencies.
+//!   `read`, `write`, `edit`, `bash`, `ls`, `find`, `grep`). Default sessions use
+//!   `allen_store::InMemoryStore` with zero SQLite dependencies.
 //! - **`sqlite`**: enables `.with_sqlite(path)` on `AgentBuilder` backed by `allen_store_sqlite::SqliteAgentStore`.
 //! - **`profiling`**: enables `allen_harness/profiling` subscriber initialization.
 //! - **`tracy`**: enables `allen_harness/tracy` spans alongside `profiling`.
@@ -92,6 +92,7 @@ pub mod agent;
 #[cfg(feature = "coding-tools")]
 #[cfg_attr(docsrs, doc(cfg(feature = "coding-tools")))]
 pub mod fs;
+pub mod json_output;
 pub mod prelude;
 pub mod prompt;
 #[cfg(feature = "coding-tools")]
@@ -102,16 +103,25 @@ pub use agent::{
     Agent, AgentBuilder, AgentError, AgentEvent, AgentOutput, AgentSession, ApprovalAction,
     GitRepos, PendingApproval, StopReason, ToolCallRecord,
 };
+pub use allen_model::provider::{ProviderPolicy, RetryPolicy, Temperature};
 pub use allen_runtime::{
-    DecisionAnswer, DecisionError, DecisionOptions, DecisionQuestion, DecisionRequest,
-    DecisionResult, SharedSpendLedger, UsageMetricsSink,
+    AnswerCheckVerdict, DecisionAnswer, DecisionError, DecisionOptions, DecisionQuestion,
+    DecisionRequest, DecisionResult, FinalAnswerCheck, SharedSpendLedger, SpendReservation,
+    SpendReservationError, UsageMetricsSink,
 };
 #[cfg(feature = "coding-tools")]
 #[cfg_attr(docsrs, doc(cfg(feature = "coding-tools")))]
-pub use fs::{EditOutcome, WorkspaceFs, WorkspaceFsError, WorkspaceRead};
+pub use fs::{
+    EditOutcome, WalkOptions, WorkspaceDirEntry, WorkspaceDirEntryKind, WorkspaceDirListing,
+    WorkspaceFs, WorkspaceFsError, WorkspaceRead, WorkspaceWalk,
+};
+pub use json_output::{JsonOutputCheck, extract_json_object};
 pub use prompt::{
     PiPromptConfig, ProjectContextFile, build_pi_system_prompt, load_workspace_project_context,
 };
 #[cfg(feature = "coding-tools")]
 #[cfg_attr(docsrs, doc(cfg(feature = "coding-tools")))]
-pub use tools::{EditTool, ReadTool, WriteTool, coding_tools, read_only_tools};
+pub use tools::{
+    EditTool, FindTool, GrepTool, LsTool, ReadTool, WriteTool, coding_tools,
+    coding_tools_with_line_numbers, read_only_tools, read_only_tools_with_line_numbers,
+};
