@@ -3339,6 +3339,7 @@ async fn overflow_compaction_emits_user_continuation_and_never_splits_dialog_too
         ),
     ];
     let mut state = SessionState {
+        session_id: SessionId::try_new("test-compact-1").unwrap(),
         lifecycle: SessionLifecycleState::Ready(TurnState::Idle),
         revision: SessionRevision::from_u64(1),
         epochs: ScopeEpochs::default(),
@@ -3455,6 +3456,7 @@ async fn overflow_compaction_emits_user_continuation_and_never_splits_dialog_too
         ),
     ];
     let mut mt_state = SessionState {
+        session_id: SessionId::try_new("test-compact-2").unwrap(),
         lifecycle: SessionLifecycleState::Ready(TurnState::Idle),
         revision: SessionRevision::from_u64(1),
         epochs: ScopeEpochs::default(),

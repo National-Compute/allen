@@ -22,7 +22,7 @@ Pick Layer 4 (`allen-agent`) as the primary entry point and layer in lower crate
 
 ### `Cargo.toml` for a Service Binary
 
-> **Crate versions:** Published `1.5.0` crates across all 11 workspace packages on crates.io cover `Agent`, `SessionRuntime`, `GuardApprovalHook`, integer `MicroUsd` budgets, `allen_http::grants::CredentialGrant`, `allen_credentials::grants::load_grant_store_from_file`, out-of-band `decide()` with `SharedSpendLedger::try_reserve` / `SpendReservation`, and `RetryingModelProvider` / `RetryPolicy` with OpenAI Direct ZDR wire parity.
+> **Crate versions:** Published `1.6.0` crates across all 11 workspace packages on crates.io cover `Agent` (with confined `read`/`write`/`edit`/`bash`/`ls`/`find`/`grep`, `JsonOutputCheck`, full `ProviderPolicy`/retry/pricing/sampling controls, and multi-session `SharedSpendLedger`), `SessionRuntime`, `GuardApprovalHook`, integer `MicroUsd` budgets, `allen_http::grants::CredentialGrant`, `allen_credentials::grants::load_grant_store_from_file`, out-of-band `decide()` with `SharedSpendLedger::try_reserve` / `SpendReservation`, and `RetryingModelProvider` / `RetryPolicy` with OpenAI Direct ZDR wire parity.
 
 ```toml
 [package]
@@ -32,12 +32,12 @@ edition = "2024"
 rust-version = "1.94"
 
 [dependencies]
-allen-agent = { version = "1.5", features = ["sqlite"] }
-allen-credentials = "1.5"
-allen-http = "1.5"
-allen-policy = "1.5"
-allen-runtime = "1.5"
-allen-types = "1.5"
+allen-agent = { version = "1.6", features = ["sqlite"] }
+allen-credentials = "1.6"
+allen-http = "1.6"
+allen-policy = "1.6"
+allen-runtime = "1.6"
+allen-types = "1.6"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1.48", features = ["rt-multi-thread", "macros", "sync"] }

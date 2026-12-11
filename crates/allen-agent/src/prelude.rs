@@ -10,20 +10,31 @@ pub use crate::agent::{
 };
 #[cfg(feature = "coding-tools")]
 #[cfg_attr(docsrs, doc(cfg(feature = "coding-tools")))]
-pub use crate::fs::{EditOutcome, WorkspaceFs, WorkspaceFsError, WorkspaceRead};
+pub use crate::fs::{
+    EditOutcome, WalkOptions, WorkspaceDirEntry, WorkspaceDirEntryKind, WorkspaceDirListing,
+    WorkspaceFs, WorkspaceFsError, WorkspaceRead, WorkspaceWalk,
+};
+pub use crate::json_output::{JsonOutputCheck, extract_json_object};
 pub use crate::prompt::{
     PiPromptConfig, ProjectContextFile, build_pi_system_prompt, load_workspace_project_context,
 };
 #[cfg(feature = "coding-tools")]
 #[cfg_attr(docsrs, doc(cfg(feature = "coding-tools")))]
-pub use crate::tools::{EditTool, ReadTool, WriteTool, coding_tools, read_only_tools};
+pub use crate::tools::{
+    EditTool, FindTool, GrepTool, LsTool, ReadTool, WriteTool, coding_tools,
+    coding_tools_with_line_numbers, read_only_tools, read_only_tools_with_line_numbers,
+};
 
-pub use allen_model::provider::{ModelProvider, ResidencyPolicy, SecretString, WireProtocol};
+pub use allen_model::provider::{
+    ModelProvider, ProviderPolicy, ResidencyPolicy, RetryPolicy, SecretString, Temperature,
+    WireProtocol,
+};
 pub use allen_policy::spend::BudgetLimits;
 pub use allen_runtime::tools::Tool;
 pub use allen_runtime::{
-    DecisionAnswer, DecisionError, DecisionOptions, DecisionQuestion, DecisionRequest,
-    DecisionResult, SharedSpendLedger, UsageMetricsSink,
+    AnswerCheckVerdict, DecisionAnswer, DecisionError, DecisionOptions, DecisionQuestion,
+    DecisionRequest, DecisionResult, FinalAnswerCheck, SharedSpendLedger, SpendReservation,
+    SpendReservationError, UsageMetricsSink,
 };
 pub use allen_store::InMemoryStore;
 #[cfg(feature = "sqlite")]

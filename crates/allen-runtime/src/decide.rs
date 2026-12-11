@@ -49,11 +49,46 @@ pub struct SharedSpendLedger {
 struct LedgerState {
     session_cost: MicroUsd,
     session_tokens: u64,
+    sessions: BTreeMap<String, (MicroUsd, u64)>,
     out_of_band_cost: MicroUsd,
     out_of_band_tokens: u64,
     inflight_reserved_cost: MicroUsd,
     cost_overflowed: bool,
     tokens_overflowed: bool,
+}
+
+impl LedgerState {
+    fn checked_total_cost(&self) -> Option<MicroUsd> {
+        if self.cost_overflowed {
+            return None;
+        }
+        let mut total = self.session_cost.checked_add(self.out_of_band_cost)?;
+        for &(cost, _) in self.sessions.values() {
+            total = total.checked_add(cost)?;
+        }
+        Some(total)
+    }
+
+    fn checked_total_tokens(&self) -> Option<u64> {
+        if self.tokens_overflowed {
+            return None;
+        }
+        let mut total = self.session_tokens.checked_add(self.out_of_band_tokens)?;
+        for &(_, tokens) in self.sessions.values() {
+            total = total.checked_add(tokens)?;
+        }
+        Some(total)
+    }
+
+    fn saturating_totals(&self) -> (MicroUsd, u64) {
+        let mut total_cost = self.session_cost.saturating_add(self.out_of_band_cost);
+        let mut total_tokens = self.session_tokens.saturating_add(self.out_of_band_tokens);
+        for &(cost, tokens) in self.sessions.values() {
+            total_cost = total_cost.saturating_add(cost);
+            total_tokens = total_tokens.saturating_add(tokens);
+        }
+        (total_cost, total_tokens)
+    }
 }
 
 /// Typed failure returned by [`SharedSpendLedger::try_reserve`].
@@ -155,11 +190,24 @@ impl SharedSpendLedger {
         Self::default()
     }
 
-    /// Updates the latest authoritative committed in-band session cost and token totals.
+    /// Updates the latest authoritative committed in-band session cost and token totals for an
+    /// anonymous single session.
+    ///
+    /// Multi-session callers sharing one [`SharedSpendLedger`] should use
+    /// [`Self::sync_session_committed_for`] so each session maintains its own slot without
+    /// overwriting sibling sessions.
     pub fn sync_session_committed(&self, cost: MicroUsd, tokens: u64) {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.session_cost = cost;
         guard.session_tokens = tokens;
+    }
+
+    /// Updates the latest authoritative committed in-band cost and token totals for a specific
+    /// `session_id`, allowing multiple concurrent or sequential sessions to share one
+    /// [`SharedSpendLedger`] safely without overwriting each other's spend.
+    pub fn sync_session_committed_for(&self, session_id: &str, cost: MicroUsd, tokens: u64) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.sessions.insert(session_id.to_owned(), (cost, tokens));
     }
 
     /// Adds settled out-of-band spend and tokens (used by [`decide()`] even when post-response
@@ -197,12 +245,7 @@ impl SharedSpendLedger {
     #[must_use]
     pub fn totals(&self) -> (MicroUsd, u64) {
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        (
-            guard.session_cost.saturating_add(guard.out_of_band_cost),
-            guard
-                .session_tokens
-                .saturating_add(guard.out_of_band_tokens),
-        )
+        guard.saturating_totals()
     }
 
     /// Returns checked `(total_cost, total_tokens)`, yielding `None` on arithmetic overflow so
@@ -210,17 +253,7 @@ impl SharedSpendLedger {
     #[must_use]
     pub fn checked_totals(&self) -> (Option<MicroUsd>, Option<u64>) {
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let cost = if guard.cost_overflowed {
-            None
-        } else {
-            guard.session_cost.checked_add(guard.out_of_band_cost)
-        };
-        let tokens = if guard.tokens_overflowed {
-            None
-        } else {
-            guard.session_tokens.checked_add(guard.out_of_band_tokens)
-        };
-        (cost, tokens)
+        (guard.checked_total_cost(), guard.checked_total_tokens())
     }
 
     /// Atomically reserves `estimated_cost` against `hard_cap` for a concurrent in-flight call.
@@ -240,12 +273,8 @@ impl SharedSpendLedger {
         hard_cap: MicroUsd,
     ) -> Result<SpendReservation, SpendReservationError> {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.cost_overflowed {
-            return Err(SpendReservationError::ArithmeticOverflow);
-        }
         let committed = guard
-            .session_cost
-            .checked_add(guard.out_of_band_cost)
+            .checked_total_cost()
             .ok_or(SpendReservationError::ArithmeticOverflow)?;
         let inflight = guard.inflight_reserved_cost;
         let projected = committed
@@ -282,12 +311,8 @@ impl SharedSpendLedger {
     #[must_use]
     pub fn remaining_budget(&self, hard_cap: MicroUsd) -> MicroUsd {
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.cost_overflowed {
-            return MicroUsd::ZERO;
-        }
         let Some(used) = guard
-            .session_cost
-            .checked_add(guard.out_of_band_cost)
+            .checked_total_cost()
             .and_then(|c| c.checked_add(guard.inflight_reserved_cost))
         else {
             return MicroUsd::ZERO;

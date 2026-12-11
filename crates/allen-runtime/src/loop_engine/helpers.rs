@@ -339,6 +339,7 @@ pub(super) fn is_untrusted_tainted_from_branch(entries: &[SessionEntry]) -> bool
 }
 
 pub(crate) struct SessionState {
+    pub(crate) session_id: allen_types::ids::SessionId,
     pub(crate) lifecycle: SessionLifecycleState,
     pub(crate) revision: SessionRevision,
     pub(crate) epochs: ScopeEpochs,
@@ -385,7 +386,11 @@ impl SessionState {
                 limits,
             );
         };
-        ledger.sync_session_committed(self.committed_cost, self.committed_tokens);
+        ledger.sync_session_committed_for(
+            self.session_id.as_str(),
+            self.committed_cost,
+            self.committed_tokens,
+        );
         let (checked_cost, checked_tokens) = ledger.checked_totals();
         let inflight = ledger.inflight_reserved();
         let (Some(total_cost), Some(total_tokens)) = (checked_cost, checked_tokens) else {

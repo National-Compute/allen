@@ -71,12 +71,12 @@ use tokio::sync::mpsc;
 /// assert_eq!(resp.text(), "ok");
 /// # });
 /// ```
-pub struct RetryingModelProvider<P> {
+pub struct RetryingModelProvider<P: ?Sized> {
     inner: Arc<P>,
     policy: RetryPolicy,
 }
 
-impl<P> Clone for RetryingModelProvider<P> {
+impl<P: ?Sized> Clone for RetryingModelProvider<P> {
     fn clone(&self) -> Self {
         Self {
             inner: Arc::clone(&self.inner),
@@ -95,16 +95,19 @@ impl<P> RetryingModelProvider<P> {
         }
     }
 
-    /// Wraps an already-shared [`Arc<P>`] with the supplied [`RetryPolicy`].
-    #[must_use]
-    pub fn from_arc(inner: Arc<P>, policy: RetryPolicy) -> Self {
-        Self { inner, policy }
-    }
-
     /// Wraps `inner` with [`RetryPolicy::default`].
     #[must_use]
     pub fn with_default_policy(inner: P) -> Self {
         Self::new(inner, RetryPolicy::default())
+    }
+}
+
+impl<P: ?Sized> RetryingModelProvider<P> {
+    /// Wraps an already-shared [`Arc<P>`] (including `Arc<dyn ModelProvider>`) with the
+    /// supplied [`RetryPolicy`].
+    #[must_use]
+    pub fn from_arc(inner: Arc<P>, policy: RetryPolicy) -> Self {
+        Self { inner, policy }
     }
 
     /// Returns a reference to the wrapped provider.
@@ -120,7 +123,7 @@ impl<P> RetryingModelProvider<P> {
     }
 }
 
-impl<P: ModelProvider + 'static> ModelProvider for RetryingModelProvider<P> {
+impl<P: ModelProvider + ?Sized + 'static> ModelProvider for RetryingModelProvider<P> {
     fn stream(&self, request: CompletionRequest) -> BoxStream<'static, StreamEvent> {
         let inner = Arc::clone(&self.inner);
         let policy = self.policy;
@@ -134,7 +137,7 @@ impl<P: ModelProvider + 'static> ModelProvider for RetryingModelProvider<P> {
     }
 }
 
-async fn drive_retrying_stream<P: ModelProvider>(
+async fn drive_retrying_stream<P: ModelProvider + ?Sized>(
     inner: Arc<P>,
     policy: RetryPolicy,
     request: CompletionRequest,

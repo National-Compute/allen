@@ -13,7 +13,7 @@ dependencies = [
 
 [[package]]
 name = "allen-agent"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "allen-credentials",
  "allen-harness",
@@ -26,6 +26,7 @@ dependencies = [
  "allen-types",
  "clap",
  "futures-util",
+ "regex-lite",
  "rustix",
  "serde",
  "serde_json",
@@ -37,7 +38,7 @@ dependencies = [
 
 [[package]]
 name = "allen-credentials"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "allen-http",
  "allen-model",
@@ -54,7 +55,7 @@ dependencies = [
 
 [[package]]
 name = "allen-harness"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "allen-credentials",
  "allen-http",
@@ -78,7 +79,7 @@ dependencies = [
 
 [[package]]
 name = "allen-http"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "allen-types",
  "base64",
@@ -103,7 +104,7 @@ dependencies = [
 
 [[package]]
 name = "allen-model"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "allen-http",
  "allen-types",
@@ -120,7 +121,7 @@ dependencies = [
 
 [[package]]
 name = "allen-policy"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "allen-types",
  "schemars",
@@ -133,7 +134,7 @@ dependencies = [
 
 [[package]]
 name = "allen-protocol"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "allen-types",
  "schemars",
@@ -144,7 +145,7 @@ dependencies = [
 
 [[package]]
 name = "allen-runtime"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "allen-http",
  "allen-model",
@@ -166,7 +167,7 @@ dependencies = [
 
 [[package]]
 name = "allen-store"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "allen-types",
  "futures-util",
@@ -179,7 +180,7 @@ dependencies = [
 
 [[package]]
 name = "allen-store-sqlite"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "allen-protocol",
  "allen-store",
@@ -197,7 +198,7 @@ dependencies = [
 
 [[package]]
 name = "allen-types"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "rust-fsm",
  "schemars",
@@ -1216,6 +1217,12 @@ dependencies = [
  "memchr",
  "regex-syntax",
 ]
+
+[[package]]
+name = "regex-lite"
+version = "0.1.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cab834c73d247e67f4fae452806d17d3c7501756d98c8808d7c9c7aa7d18f973"
 
 [[package]]
 name = "regex-syntax"
