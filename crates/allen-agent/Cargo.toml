@@ -13,15 +13,15 @@ keywords = ["ai", "agent", "sdk", "harness", "coding"]
 categories = ["asynchronous", "development-tools"]
 
 [dependencies]
-allen-credentials = { version = "1.4.0", path = "../allen-credentials" }
-allen-harness = { version = "1.4.0", path = "../allen-harness" }
-allen-http = { version = "1.4.0", path = "../allen-http" }
-allen-model = { version = "1.4.0", path = "../allen-model" }
-allen-policy = { version = "1.4.0", path = "../allen-policy" }
-allen-runtime = { version = "1.4.0", path = "../allen-runtime" }
-allen-store = { version = "1.4.0", path = "../allen-store" }
-allen-store-sqlite = { version = "1.4.0", path = "../allen-store-sqlite", optional = true }
-allen-types = { version = "1.4.0", path = "../allen-types" }
+allen-credentials = { version = "1.5.0", path = "../allen-credentials" }
+allen-harness = { version = "1.5.0", path = "../allen-harness" }
+allen-http = { version = "1.5.0", path = "../allen-http" }
+allen-model = { version = "1.5.0", path = "../allen-model" }
+allen-policy = { version = "1.5.0", path = "../allen-policy" }
+allen-runtime = { version = "1.5.0", path = "../allen-runtime" }
+allen-store = { version = "1.5.0", path = "../allen-store" }
+allen-store-sqlite = { version = "1.5.0", path = "../allen-store-sqlite", optional = true }
+allen-types = { version = "1.5.0", path = "../allen-types" }
 futures-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true

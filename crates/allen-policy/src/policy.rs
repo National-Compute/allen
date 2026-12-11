@@ -952,7 +952,7 @@ pub trait PolicyGate: Send + Sync {
 /// let gate = StaticPolicyGate::new(ceiling, 1);
 /// let tool = ToolIdentity {
 ///     name: "read".to_owned(),
-///     implementation_id: "allen-sandbox::read".to_owned(),
+///     implementation_id: "workspace::read".to_owned(),
 ///     schema_sha256: "deadbeef".to_owned(),
 /// };
 /// let action = ActionDescriptor::new(
@@ -1963,7 +1963,7 @@ mod tests {
 
         let tool = ToolIdentity {
             name: "read".into(),
-            implementation_id: "allen-sandbox::read".into(),
+            implementation_id: "workspace::read".into(),
             schema_sha256: "deadbeef".into(),
         };
         let action = ActionDescriptor::new(

@@ -324,7 +324,7 @@ impl HttpResponseStream {
 
 /// Transport failure classified by whether any request bytes reached upstream.
 ///
-/// Callers that reserve spend budgets before sending a request (such as `allen-gateway`)
+/// Callers that reserve spend budgets before sending a request
 /// use [`Self::is_post_send`] to distinguish zero-cost pre-connect failures from post-send
 /// failures where upstream may have already billed the request.
 #[non_exhaustive]

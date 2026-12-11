@@ -18,6 +18,9 @@ mod anthropic;
 mod google;
 mod openai_completions;
 mod openai_responses;
+mod retry;
+
+pub use retry::{RetryingModelProvider, collect_completion};
 
 use crate::provider::{
     ActiveCacheRetention, CachePolicy, CacheWarmingMode, CompletionRequest, CredentialProvider,
@@ -25,6 +28,8 @@ use crate::provider::{
     ProviderRegistry, StreamEvent, WireProtocol,
 };
 use allen_http::{HttpResponseStream, open_http_stream_with_timeouts};
+use allen_types::session::ThinkingLevel;
+use allen_types::text::truncate_utf8_prefix;
 use anthropic::{build_anthropic_messages_body, parse_anthropic_sse, stream_anthropic_live};
 use futures_util::stream::{self, BoxStream};
 use google::{build_google_genai_body, parse_google_genai_json};
@@ -34,9 +39,11 @@ use openai_completions::{
     build_openai_completions_body_for_provider, parse_openai_completions_json,
     stream_openai_completions_live,
 };
+#[cfg(test)]
+use openai_responses::build_openai_responses_body;
 use openai_responses::{
-    build_openai_codex_responses_body, build_openai_responses_body, extract_jwt_chatgpt_account_id,
-    parse_openai_responses_sse, stream_openai_responses_live,
+    build_openai_codex_responses_body, build_openai_responses_body_for_provider,
+    extract_jwt_chatgpt_account_id, parse_openai_responses_sse, stream_openai_responses_live,
 };
 use rust_fsm::{StateMachine, StateMachineImpl};
 use std::sync::{Arc, Mutex};
@@ -256,8 +263,161 @@ pub(crate) fn validate_stream_completion(
 
 // ---------------------------------------------------------------- HTTP error classification
 
+/// Strips a redundant `"openai/"` namespace prefix when talking directly to the OpenAI API.
+pub(super) fn normalize_direct_openai_model_id<'a>(
+    provider_name: &str,
+    model_id: &'a str,
+) -> &'a str {
+    if !provider_name.eq_ignore_ascii_case("openai") {
+        return model_id;
+    }
+    if model_id.len() > "openai/".len()
+        && model_id[.."openai/".len()].eq_ignore_ascii_case("openai/")
+    {
+        &model_id["openai/".len()..]
+    } else {
+        model_id
+    }
+}
+
+/// Returns `true` when an OpenAI model rejects non-default (`!= 1.0`) sampling temperature.
+///
+/// Reasoning-only models (`o1`, `o3`, `o4`, `gpt-6.2-sol`) always reject custom temperature,
+/// while `gpt-5` and `gpt-6` families reject custom temperature whenever reasoning effort is
+/// enabled (`thinking != ThinkingLevel::Off`).
+pub(super) fn openai_model_disallows_custom_temperature(
+    model_id: &str,
+    thinking: ThinkingLevel,
+) -> bool {
+    let lower = model_id.trim().to_ascii_lowercase();
+    let normalized = lower
+        .strip_prefix("openai/")
+        .or_else(|| lower.strip_prefix("openai-codex/"))
+        .or_else(|| lower.strip_prefix("codex/"))
+        .unwrap_or(lower.as_str());
+    if normalized.starts_with("gpt-6.2-sol")
+        || normalized.starts_with("o1")
+        || normalized.starts_with("o3")
+        || normalized.starts_with("o4")
+    {
+        return true;
+    }
+    (normalized.starts_with("gpt-6") || normalized.starts_with("gpt-5"))
+        && thinking != ThinkingLevel::Off
+}
+
+const MAX_SAFE_HTTP_ERROR_BYTES: usize = 240;
+
+fn looks_like_secret_token(token: &str) -> bool {
+    let trimmed = token.trim_matches(|c: char| {
+        matches!(
+            c,
+            '"' | '\'' | ',' | ';' | '.' | ':' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>'
+        )
+    });
+    if trimmed.len() < 10 {
+        return false;
+    }
+    const PREFIXES: &[&str] = &[
+        "sk-", "or-", "gsk_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "xoxb-", "xoxp-", "xoxa-",
+        "xoxr-", "AIza", "AKIA", "ASIA",
+    ];
+    PREFIXES.iter().any(|p| trimmed.starts_with(p))
+}
+
+fn sanitize_http_error_fragment(raw: &str) -> String {
+    let collapsed: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let mut out = Vec::new();
+    let mut redact_next = false;
+    for word in collapsed.split_whitespace() {
+        if redact_next {
+            out.push("[REDACTED]");
+            redact_next = false;
+            continue;
+        }
+        if word.eq_ignore_ascii_case("bearer") {
+            out.push("Bearer");
+            redact_next = true;
+            continue;
+        }
+        if let Some((k, v)) = word.split_once('=')
+            && looks_like_secret_token(v)
+        {
+            // Avoid leaking secret values attached to query/header fragments.
+            let _ = k;
+            out.push("[REDACTED]");
+            continue;
+        }
+        if looks_like_secret_token(word) {
+            out.push("[REDACTED]");
+        } else {
+            out.push(word);
+        }
+    }
+    let joined = out.join(" ");
+    let (prefix, truncated) = truncate_utf8_prefix(&joined, MAX_SAFE_HTTP_ERROR_BYTES);
+    if truncated {
+        format!("{prefix}...")
+    } else {
+        prefix.to_owned()
+    }
+}
+
+fn extract_safe_http_error_detail(body: &[u8]) -> Option<String> {
+    let val = serde_json::from_slice::<serde_json::Value>(body).ok()?;
+    let (err_type, err_code, err_param, err_msg) =
+        if let Some(obj) = val.get("error").and_then(serde_json::Value::as_object) {
+            let ty = obj.get("type").and_then(serde_json::Value::as_str);
+            let code = obj.get("code").and_then(|v| {
+                v.as_str()
+                    .map(str::to_owned)
+                    .or_else(|| v.as_u64().map(|n| n.to_string()))
+            });
+            let param = obj.get("param").and_then(serde_json::Value::as_str);
+            let msg = obj.get("message").and_then(serde_json::Value::as_str);
+            (ty, code, param, msg)
+        } else {
+            let msg = val
+                .get("error")
+                .and_then(serde_json::Value::as_str)
+                .or_else(|| val.get("message").and_then(serde_json::Value::as_str))
+                .or_else(|| val.get("detail").and_then(serde_json::Value::as_str));
+            (None, None, None, msg)
+        };
+
+    let mut meta = Vec::new();
+    if let Some(ty) = err_type.map(str::trim).filter(|s| !s.is_empty()) {
+        meta.push(sanitize_http_error_fragment(ty));
+    }
+    if let Some(code) = err_code
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && err_type != Some(*s))
+    {
+        meta.push(format!("code={}", sanitize_http_error_fragment(code)));
+    }
+    if let Some(param) = err_param.map(str::trim).filter(|s| !s.is_empty()) {
+        meta.push(format!("param={}", sanitize_http_error_fragment(param)));
+    }
+    let msg = err_msg
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(sanitize_http_error_fragment);
+
+    match (meta.is_empty(), msg) {
+        (true, None) => None,
+        (false, None) => Some(format!("({})", meta.join(", "))),
+        (true, Some(m)) => Some(format!(": {m}")),
+        (false, Some(m)) => Some(format!("({}): {m}", meta.join(", "))),
+    }
+}
+
 /// Classifies non-2xx provider HTTP responses into typed retryable vs fatal errors,
-/// parsing `Retry-After` seconds and detecting context-length overflow responses.
+/// parsing `Retry-After` seconds, detecting context-length overflow responses, and preserving
+/// secret-safe structured JSON error diagnostics (`error.{type,code,param,message}`).
 pub(crate) fn classify_http_error(
     status: u16,
     headers: &[(String, String)],
@@ -269,6 +429,13 @@ pub(crate) fn classify_http_error(
         .and_then(|(_, v)| v.trim().parse::<u64>().ok())
         .map(Duration::from_secs);
 
+    let detail = extract_safe_http_error_detail(body);
+    let with_detail = |base: String| match &detail {
+        Some(suffix) if suffix.starts_with(':') => format!("{base}{suffix}"),
+        Some(suffix) => format!("{base} {suffix}"),
+        None => base,
+    };
+
     let body_lower = String::from_utf8_lossy(body).to_ascii_lowercase();
     if (status == 403 || status == 502)
         && let Ok(err_json) = serde_json::from_slice::<serde_json::Value>(body)
@@ -278,8 +445,11 @@ pub(crate) fn classify_http_error(
         let msg = err_json
             .get("message")
             .and_then(|v| v.as_str())
-            .unwrap_or("upstream gateway refused response outside residency policy")
-            .to_owned();
+            .map(sanitize_http_error_fragment)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                "upstream gateway refused response outside residency policy".to_owned()
+            });
         return ProviderError {
             kind: ProviderErrorKind::PolicyViolationOutsideResidency {
                 provider: "<gateway>".to_owned(),
@@ -302,7 +472,7 @@ pub(crate) fn classify_http_error(
             kind: ProviderErrorKind::FatalAuthOrCredit,
             http_status: Some(status),
             retry_after: None,
-            safe_message: format!("upstream rejected request with HTTP {status}"),
+            safe_message: with_detail(format!("upstream rejected request with HTTP {status}")),
         };
     }
     if status == 429 {
@@ -310,7 +480,7 @@ pub(crate) fn classify_http_error(
             kind: ProviderErrorKind::TransientRateLimit,
             http_status: Some(status),
             retry_after: Some(retry_after.unwrap_or(Duration::from_secs(2))),
-            safe_message: "upstream rate limit (HTTP 429)".to_owned(),
+            safe_message: with_detail("upstream rate limit (HTTP 429)".to_owned()),
         };
     }
     if (status == 400 || status == 413 || status == 422)
@@ -324,7 +494,7 @@ pub(crate) fn classify_http_error(
             kind: ProviderErrorKind::ContextLengthExceeded,
             http_status: Some(status),
             retry_after: None,
-            safe_message: format!("context length exceeded (HTTP {status})"),
+            safe_message: with_detail(format!("context length exceeded (HTTP {status})")),
         };
     }
     if status >= 500 || status == 408 {
@@ -332,14 +502,14 @@ pub(crate) fn classify_http_error(
             kind: ProviderErrorKind::TransientUpstream,
             http_status: Some(status),
             retry_after,
-            safe_message: format!("transient upstream error (HTTP {status})"),
+            safe_message: with_detail(format!("transient upstream error (HTTP {status})")),
         };
     }
     ProviderError {
         kind: ProviderErrorKind::MalformedResponse,
         http_status: Some(status),
         retry_after: None,
-        safe_message: format!("upstream rejected request with HTTP {status}"),
+        safe_message: with_detail(format!("upstream rejected request with HTTP {status}")),
     }
 }
 
@@ -727,7 +897,7 @@ async fn drive_protocol_stream(
             ))
         })(),
         WireProtocol::OpenAiResponses => (|| {
-            let payload = build_openai_responses_body(request, true);
+            let payload = build_openai_responses_body_for_provider(provider_name, request, true);
             let mut hdrs = vec![
                 make_static_header("Content-Type", "application/json")?,
                 make_static_header("Accept", "text/event-stream")?,
@@ -2311,5 +2481,265 @@ mod tests {
             ContentBlock::ToolCall { id, name, arguments }
                 if id == "call_abc" && name == "read" && arguments["path"] == "a.txt"
         )));
+    }
+
+    #[test]
+    fn openai_direct_responses_and_chat_bodies_handle_zdr_prefix_temp_and_schema() {
+        use crate::provider::{ProviderPolicy, ResidencyPolicy, Temperature};
+        use std::num::NonZeroU32;
+
+        // 1. Direct OpenAI Responses with ZDR, openai/ prefix, high reasoning, disallowed custom temp, and Chat-style json_schema
+        let mut resp_req = base_request(WireProtocol::OpenAiResponses, "openai/gpt-6.1-terra");
+        resp_req.thinking_level = ThinkingLevel::High;
+        resp_req.temperature = Some(Temperature::try_new(0.2).unwrap());
+        resp_req.max_output_tokens = NonZeroU32::new(2048);
+        resp_req.policy = ProviderPolicy {
+            residency: ResidencyPolicy::us(),
+            zero_data_retention: true,
+            ..ProviderPolicy::default()
+        };
+        resp_req.response_format = Some(serde_json::json!({
+            "type": "json_schema",
+            "json_schema": {
+                "name": "verdict",
+                "strict": true,
+                "schema": { "type": "object", "properties": { "ok": { "type": "boolean" } } }
+            }
+        }));
+        let body = build_openai_responses_body_for_provider("openai", &resp_req, true);
+        assert_eq!(body["model"], "gpt-6.1-terra");
+        assert_eq!(body["store"], serde_json::json!(false));
+        assert!(body.get("temperature").is_none());
+        assert_eq!(body["reasoning"]["effort"], "high");
+        assert_eq!(body["text"]["format"]["type"], "json_schema");
+        assert_eq!(body["text"]["format"]["name"], "verdict");
+        assert_eq!(body["text"]["format"]["strict"], serde_json::json!(true));
+
+        // ThinkingLevel::Off on gpt-6.1-terra keeps custom temperature.
+        resp_req.thinking_level = ThinkingLevel::Off;
+        let off_body = build_openai_responses_body_for_provider("openai", &resp_req, true);
+        assert!((off_body["temperature"].as_f64().unwrap() - 0.2).abs() < 1e-5);
+
+        // Reasoning-only models (o3, gpt-6.2-sol) omit custom temperature even with ThinkingLevel::Off.
+        resp_req.model_id = "openai/o3-mini".to_owned();
+        let o3_body = build_openai_responses_body_for_provider("openai", &resp_req, true);
+        assert_eq!(o3_body["model"], "o3-mini");
+        assert!(o3_body.get("temperature").is_none());
+
+        // Temperature 1.0 is preserved on reasoning models.
+        resp_req.temperature = Some(Temperature::try_new(1.0).unwrap());
+        let o3_default_temp = build_openai_responses_body_for_provider("openai", &resp_req, true);
+        assert_eq!(o3_default_temp["temperature"], serde_json::json!(1.0));
+
+        // 2. Direct OpenAI Chat Completions strips OpenRouter-only keys and translates fields.
+        let mut chat_req = base_request(WireProtocol::OpenAiCompletions, "openai/gpt-5");
+        chat_req.thinking_level = ThinkingLevel::Medium;
+        chat_req.max_output_tokens = NonZeroU32::new(1024);
+        chat_req.temperature = Some(Temperature::try_new(0.1).unwrap());
+        chat_req.policy = ProviderPolicy {
+            residency: ResidencyPolicy::us(),
+            zero_data_retention: true,
+            ..ProviderPolicy::default()
+        };
+        let oai_chat = build_openai_completions_body_for_provider("openai", &chat_req, true);
+        assert_eq!(oai_chat["model"], "gpt-5");
+        assert_eq!(oai_chat["max_completion_tokens"], 1024);
+        assert!(oai_chat.get("max_tokens").is_none());
+        assert_eq!(oai_chat["reasoning_effort"], "medium");
+        assert!(oai_chat.get("reasoning").is_none());
+        assert!(oai_chat.get("provider").is_none());
+        assert!(oai_chat.get("usage").is_none());
+        assert!(oai_chat.get("temperature").is_none());
+        assert_eq!(oai_chat["store"], serde_json::json!(false));
+
+        // OpenRouter keeps provider routing, usage.include, max_tokens, and prefixed model ID.
+        let or_chat = build_openai_completions_body_for_provider("openrouter", &chat_req, true);
+        assert_eq!(or_chat["model"], "openai/gpt-5");
+        assert_eq!(or_chat["usage"]["include"], serde_json::json!(true));
+        assert_eq!(or_chat["provider"]["zdr"], serde_json::json!(true));
+        assert_eq!(or_chat["max_tokens"], 1024);
+    }
+
+    #[test]
+    fn http_error_diagnostics_preserve_structured_fields_and_redact_echoed_secrets() {
+        let e400 = classify_http_error(
+            400,
+            &[],
+            br#"{"error":{"type":"invalid_request_error","code":"unsupported_value","param":"temperature","message":"Unsupported value: 'temperature' does not support 0.2"}}"#,
+        );
+        assert_eq!(e400.kind, ProviderErrorKind::MalformedResponse);
+        assert_eq!(e400.http_status, Some(400));
+        assert!(e400.safe_message.contains("invalid_request_error"));
+        assert!(e400.safe_message.contains("code=unsupported_value"));
+        assert!(e400.safe_message.contains("param=temperature"));
+        assert!(e400.safe_message.contains("does not support 0.2"));
+
+        // Adversarial echoing proxy: secrets and control characters must never leak.
+        let synthetic_bearer = ["super", "secret", "token", "value"].join("-");
+        let synthetic_openai = format!("{}{}", "sk-proj-", "0000111122223333");
+        let synthetic_google = format!("{}{}", "AIza", "Sy0000111122223333");
+        let leaky_payload = serde_json::json!({
+            "error": {
+                "type": "authentication_error",
+                "message": format!(
+                    "Bad header Bearer {synthetic_bearer} and {synthetic_openai} and key={synthetic_google}\r\nInjected"
+                )
+            }
+        })
+        .to_string();
+        let leaky = classify_http_error(401, &[], leaky_payload.as_bytes());
+        assert_eq!(leaky.kind, ProviderErrorKind::FatalAuthOrCredit);
+        assert!(!leaky.safe_message.contains(&synthetic_bearer));
+        assert!(!leaky.safe_message.contains(&synthetic_openai));
+        assert!(!leaky.safe_message.contains(&synthetic_google));
+        assert!(!leaky.safe_message.contains('\r'));
+        assert!(!leaky.safe_message.contains('\n'));
+        assert!(leaky.safe_message.contains("[REDACTED]"));
+
+        // Oversized message is bounded cleanly without panic on multibyte UTF-8.
+        let long_msg = "x".repeat(600);
+        let payload = serde_json::json!({"error": {"message": long_msg}}).to_string();
+        let e_long = classify_http_error(400, &[], payload.as_bytes());
+        assert!(e_long.safe_message.len() < 320);
+        assert!(e_long.safe_message.ends_with("..."));
+    }
+
+    #[tokio::test]
+    async fn retrying_provider_retries_pre_payload_transient_errors_only() {
+        use crate::provider::{CompletionResponse, RetryPolicy, ScriptedProvider};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1. Retries 429 then 503 and emits exactly one StreamEvent::Start.
+        let scripted = ScriptedProvider::new();
+        scripted.push_events(vec![StreamEvent::Error(ProviderError {
+            kind: ProviderErrorKind::TransientRateLimit,
+            http_status: Some(429),
+            retry_after: Some(Duration::from_millis(1)),
+            safe_message: "429".to_owned(),
+        })]);
+        scripted.push_events(vec![StreamEvent::Error(ProviderError {
+            kind: ProviderErrorKind::TransientUpstream,
+            http_status: Some(503),
+            retry_after: None,
+            safe_message: "503".to_owned(),
+        })]);
+        scripted.push_response(CompletionResponse {
+            content: vec![ContentBlock::text("recovered")],
+            stop_reason: StopReason::Stop,
+            usage: TokenUsage::default(),
+            reported_cost: None,
+            answering_provider: Some("openai".to_owned()),
+            model_id: "gpt-5".to_owned(),
+        });
+
+        let retrying = RetryingModelProvider::new(
+            scripted,
+            RetryPolicy::new(3).with_base_backoff(Duration::from_millis(1)),
+        );
+        let events: Vec<_> = retrying
+            .stream(base_request(WireProtocol::OpenAiResponses, "gpt-5"))
+            .collect()
+            .await;
+        let starts = events
+            .iter()
+            .filter(|e| matches!(e, StreamEvent::Start))
+            .count();
+        assert_eq!(starts, 1);
+        let done = events
+            .iter()
+            .find_map(|e| match e {
+                StreamEvent::Done(r) => Some(r),
+                _ => None,
+            })
+            .expect("expected recovered Done");
+        assert_eq!(done.text(), "recovered");
+
+        // 2. Does NOT retry HTTP 404 or non-retryable errors.
+        let no_retry_404 = ScriptedProvider::new();
+        no_retry_404.push_events(vec![StreamEvent::Error(ProviderError {
+            kind: ProviderErrorKind::TransientUpstream,
+            http_status: Some(404),
+            retry_after: None,
+            safe_message: "not found".to_owned(),
+        })]);
+        no_retry_404.push_response(CompletionResponse {
+            content: vec![ContentBlock::text("must not reach")],
+            stop_reason: StopReason::Stop,
+            usage: TokenUsage::default(),
+            reported_cost: None,
+            answering_provider: None,
+            model_id: "gpt-5".to_owned(),
+        });
+        let p404 = RetryingModelProvider::new(
+            no_retry_404,
+            RetryPolicy::new(3).with_base_backoff(Duration::from_millis(1)),
+        );
+        let err = collect_completion(&p404, base_request(WireProtocol::OpenAiResponses, "gpt-5"))
+            .await
+            .expect_err("HTTP 404 must not be retried");
+        assert_eq!(err.http_status, Some(404));
+
+        // 3. Adversarial: mid-stream failure AFTER a TextDelta must NOT retry (no duplicate text).
+        struct MidStreamFailProvider {
+            calls: AtomicUsize,
+        }
+        impl ModelProvider for MidStreamFailProvider {
+            fn stream(&self, _req: CompletionRequest) -> BoxStream<'static, StreamEvent> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(stream::iter(vec![
+                    StreamEvent::Start,
+                    StreamEvent::TextDelta("partial".to_owned()),
+                    StreamEvent::Error(ProviderError {
+                        kind: ProviderErrorKind::TransientUpstream,
+                        http_status: Some(502),
+                        retry_after: None,
+                        safe_message: "mid-stream reset".to_owned(),
+                    }),
+                ]))
+            }
+        }
+        let mid = Arc::new(MidStreamFailProvider {
+            calls: AtomicUsize::new(0),
+        });
+        let mid_retrying = RetryingModelProvider::from_arc(
+            Arc::clone(&mid),
+            RetryPolicy::new(3).with_base_backoff(Duration::from_millis(1)),
+        );
+        let err = collect_completion(
+            &mid_retrying,
+            base_request(WireProtocol::OpenAiResponses, "gpt-5"),
+        )
+        .await
+        .expect_err("mid-stream error must surface without retrying");
+        assert_eq!(err.http_status, Some(502));
+        assert_eq!(mid.calls.load(Ordering::SeqCst), 1);
+
+        // 4. collect_completion fails closed on stream ending without Done/Error.
+        struct TruncatedProvider;
+        impl ModelProvider for TruncatedProvider {
+            fn stream(&self, _req: CompletionRequest) -> BoxStream<'static, StreamEvent> {
+                Box::pin(stream::iter(vec![StreamEvent::Start]))
+            }
+        }
+        let trunc_err = collect_completion(
+            &TruncatedProvider,
+            base_request(WireProtocol::OpenAiResponses, "gpt-5"),
+        )
+        .await
+        .expect_err("truncated stream must fail closed");
+        assert_eq!(trunc_err.kind, ProviderErrorKind::MalformedResponse);
+
+        // 5. RetryPolicy delay clamps Retry-After and handles extreme attempts without overflow.
+        let policy = RetryPolicy::new(4)
+            .with_base_backoff(Duration::from_millis(500))
+            .with_max_backoff(Duration::from_secs(10));
+        assert_eq!(
+            policy.delay_for_attempt(0, Some(Duration::from_secs(60))),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            policy.delay_for_attempt(u32::MAX, None),
+            Duration::from_secs(10)
+        );
     }
 }

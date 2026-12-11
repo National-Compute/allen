@@ -1,7 +1,7 @@
 //! Jurisdictional data residency, prompt-cache, service-tier, and provider routing policies.
 //!
 //! Pure configuration and answering-provider verification types shared across `allen-model`,
-//! `allen-policy`, `allen-gateway`, `allen-runtime`, and `wasm32` policy workers.
+//! `allen-policy`, `allen-runtime`, egress proxies, and `wasm32` policy workers.
 
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeMap;

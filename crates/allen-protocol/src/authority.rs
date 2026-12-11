@@ -1,7 +1,7 @@
 //! Pure session authority state, capability derivation, entry projections, and storage port.
 //!
 //! This module contains zero SQL drivers and zero async runtimes so `allen-store-sqlite`,
-//! `allen-harness`, `allen-cli`, and host authority daemons share one canonical `SessionState`,
+//! `allen-harness`, terminal clients, and host authority daemons share one canonical `SessionState`,
 //! `project_core_entry`, `project_history_entry`, and [`SessionAuthorityPort`] contract.
 
 use crate::admission::{AdmissionClass, AuthenticatedClient, CurrentAuthority};

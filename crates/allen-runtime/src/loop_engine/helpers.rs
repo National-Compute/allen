@@ -387,16 +387,17 @@ impl SessionState {
         };
         ledger.sync_session_committed(self.committed_cost, self.committed_tokens);
         let (checked_cost, checked_tokens) = ledger.checked_totals();
+        let inflight = ledger.inflight_reserved();
         let (Some(total_cost), Some(total_tokens)) = (checked_cost, checked_tokens) else {
             let (fallback_cost, fallback_tokens) = ledger.totals();
             return BudgetSnapshot {
                 committed_cost: fallback_cost,
-                reserved_in_flight: MicroUsd::ZERO,
+                reserved_in_flight: inflight,
                 committed_tokens: fallback_tokens,
                 verdict: SpendVerdict::FailClosed,
             };
         };
-        BudgetSnapshot::evaluate(total_cost, MicroUsd::ZERO, total_tokens, limits)
+        BudgetSnapshot::evaluate(total_cost, inflight, total_tokens, limits)
     }
 
     pub(crate) fn build_messages(&self, prompt: &PromptPrefix) -> Vec<Message> {

@@ -2,7 +2,7 @@
   <img src="docs/assets/allen-banner.png" alt="Allen — Lightweight, durable Rust agent harness" width="100%" />
 </p>
 
-<h1 align="center">Allen 1.4</h1>
+<h1 align="center">Allen 1.5</h1>
 <p align="center">
   Lightweight, durable Rust agent harness for production AI workflows.<br />
   Dual-licensed under <code>MIT OR Apache-2.0</code> · Rust 2024 · MSRV <code>1.94</code> · Built by <a href="https://nationalcompute.io">National Compute</a>
@@ -23,7 +23,7 @@
 
 Most AI agent frameworks break down once you run them in production: prompt rules slip under untrusted tool output, floating-point spend counters drift, crashed workers replay live HTTP or repository mutations, and unguarded fetchers follow redirects to internal metadata hosts.
 
-**Allen 1.4** is an open-source Rust agent harness engineered for lightweight memory use, compiled state-machine policy guards, durable append-only execution, single-owner Tokio actors, HTTP/2 pooled transport with post-quantum TLS, and DNS-pinned HTTP egress. Every crate enforces `#![forbid(unsafe_code)]`, `#![warn(missing_docs)]`, `warnings = "deny"`, Rust edition `2024`, and MSRV `1.94`.
+**Allen 1.5** is an open-source Rust agent harness engineered for lightweight memory use, compiled state-machine policy guards, durable append-only execution, single-owner Tokio actors, HTTP/2 pooled transport with post-quantum TLS, and DNS-pinned HTTP egress. Every crate enforces `#![forbid(unsafe_code)]`, `#![warn(missing_docs)]`, `warnings = "deny"`, Rust edition `2024`, and MSRV `1.94`.
 
 ## Why Allen
 
@@ -66,30 +66,30 @@ See [`docs/workspace-layout.md`](docs/workspace-layout.md) for the full 11-crate
 
 ### Consuming via Cargo
 
-Add `allen-agent` (`1.4.0` on [crates.io](https://crates.io)) for the batteries-included builder and confined workspace coding tools, or pick lower-layer Allen crates directly in `Cargo.toml`:
+Add `allen-agent` (`1.5.0` on [crates.io](https://crates.io)) for the batteries-included builder and confined workspace coding tools, or pick lower-layer Allen crates directly in `Cargo.toml`:
 
 ```toml
 [dependencies]
-allen-agent = "1.4"
+allen-agent = "1.5"
 tokio = { version = "1.48", features = ["rt-multi-thread", "macros"] }
 ```
 
-`Allen 1.4` adds origin-pinned write-only HTTP credentials (`allen_http::grants::CredentialGrant`, `allen_credentials::grants::load_grant_store_from_file`), out-of-band typed `decide()` (`allen_runtime::decide`, `Agent::decide`, `AgentSession::decide`, `SharedSpendLedger`), and single-file guides (`docs/skill.md`, `docs/llms-full.txt`).
+`Allen 1.5` adds direct OpenAI ZDR wire parity (`store: false`, Responses `text.format` JSON Schema translation, reasoning-model temperature handling), secret-safe structured HTTP 4xx diagnostics, `RetryPolicy` / `RetryingModelProvider` / `collect_completion`, concurrent RAII in-flight `MicroUsd` spend reservations (`SharedSpendLedger::try_reserve`, `SpendReservation`) with optional `decide()` retries, curated OpenRouter Pareto model defaults, origin-pinned write-only HTTP credentials (`CredentialGrant`), out-of-band typed `decide()`, and single-file guides (`docs/skill.md`, `docs/llms-full.txt`).
 
 Or wire Layers 0–3 directly:
 
 ```toml
 [dependencies]
-allen-types = "1.4"
-allen-policy = "1.4"
-allen-store = "1.4"
-allen-model = "1.4"
-allen-runtime = "1.4"
-allen-harness = "1.4"
+allen-types = "1.5"
+allen-policy = "1.5"
+allen-store = "1.5"
+allen-model = "1.5"
+allen-runtime = "1.5"
+allen-harness = "1.5"
 tokio = { version = "1.48", features = ["rt", "macros", "sync"] }
 ```
 
-Add `allen-store-sqlite = "1.4"` (or `allen-agent = { version = "1.4", features = ["sqlite"] }`) when persisting sessions to SQLite instead of `InMemoryStore`.
+Add `allen-store-sqlite = "1.5"` (or `allen-agent = { version = "1.5", features = ["sqlite"] }`) when persisting sessions to SQLite instead of `InMemoryStore`.
 
 ### Minimal Layer 4 Agent Example
 

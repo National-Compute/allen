@@ -3,7 +3,7 @@
 //!
 //! `allen-http` owns the Layer 1 network transport boundary with `#![forbid(unsafe_code)]`,
 //! depending only on [`allen_types`] and async socket/TLS crates. LLM providers
-//! (`allen-model`), the loopback gateway (`allen-gateway`), web tools (`allen-runtime`),
+//! (`allen-model`), budget-enforcing model proxies, web tools (`allen-runtime`),
 //! and MCP clients (`allen-harness`) share this single HTTP/TLS implementation.
 //!
 //! # Modules

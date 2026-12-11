@@ -11,8 +11,8 @@ use crate::hooks::{UsageMetricSample, UsageMetricsSink};
 use crate::loop_engine::now_ms;
 use allen_model::provider::{
     CompletionRequest, CompletionResponse, Message, ModelProvider, ProviderError,
-    ProviderErrorKind, ProviderPolicy, ProviderRegistry, ResidencyError, Role, StopReason,
-    StreamEvent, WireProtocol,
+    ProviderErrorKind, ProviderPolicy, ProviderRegistry, ResidencyError, RetryPolicy, Role,
+    StopReason, StreamEvent, WireProtocol,
 };
 use allen_policy::spend::{BudgetLimits, BudgetSnapshot, SpendVerdict};
 use allen_types::money::{CostBasis, MicroUsd, PricingCatalog, StaticPricingCatalog, TokenUsage};
@@ -51,15 +51,98 @@ struct LedgerState {
     session_tokens: u64,
     out_of_band_cost: MicroUsd,
     out_of_band_tokens: u64,
+    inflight_reserved_cost: MicroUsd,
     cost_overflowed: bool,
     tokens_overflowed: bool,
+}
+
+/// Typed failure returned by [`SharedSpendLedger::try_reserve`].
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
+pub enum SpendReservationError {
+    /// Adding `requested` to `committed + inflight` would exceed `cap`.
+    #[error(
+        "spend reservation refused: requested {requested} with committed {committed} and in-flight {inflight} exceeds cap {cap}"
+    )]
+    BudgetExceeded {
+        /// Estimated spend requested for the new operation.
+        requested: MicroUsd,
+        /// Already committed spend across session turns and out-of-band calls.
+        committed: MicroUsd,
+        /// Spend currently reserved by other in-flight operations.
+        inflight: MicroUsd,
+        /// Hard spend cap enforced for the reservation.
+        cap: MicroUsd,
+    },
+    /// Checked integer spend addition overflowed; fails closed.
+    #[error("spend reservation refused: checked integer spend arithmetic overflowed")]
+    ArithmeticOverflow,
+}
+
+/// RAII guard holding an in-flight [`MicroUsd`] reservation against a [`SharedSpendLedger`].
+///
+/// Call [`Self::settle`] when the provider call completes to atomically release the reservation
+/// and record actual settled spend, or [`Self::release`] (or simply drop the guard) if the call
+/// fails, cancels, or panics before incurring spend.
+#[must_use = "dropping a SpendReservation immediately releases its reserved budget"]
+pub struct SpendReservation {
+    ledger: Arc<SharedSpendLedger>,
+    reserved: MicroUsd,
+    active: bool,
+}
+
+impl fmt::Debug for SpendReservation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SpendReservation")
+            .field("reserved", &self.reserved)
+            .field("active", &self.active)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SpendReservation {
+    /// Returns the estimated [`MicroUsd`] amount held by this reservation.
+    #[must_use]
+    pub const fn reserved(&self) -> MicroUsd {
+        self.reserved
+    }
+
+    /// Atomically releases this reservation and records `actual_cost` and `tokens` as committed
+    /// out-of-band spend on the underlying [`SharedSpendLedger`].
+    pub fn settle(mut self, actual_cost: MicroUsd, tokens: u64) {
+        if self.active {
+            self.active = false;
+            self.ledger
+                .settle_reservation(self.reserved, actual_cost, tokens);
+        }
+    }
+
+    /// Releases this reservation back to the [`SharedSpendLedger`] without recording committed
+    /// spend.
+    pub fn release(mut self) {
+        if self.active {
+            self.active = false;
+            self.ledger.release_reservation(self.reserved);
+        }
+    }
+}
+
+impl Drop for SpendReservation {
+    fn drop(&mut self) {
+        if self.active {
+            self.active = false;
+            self.ledger.release_reservation(self.reserved);
+        }
+    }
 }
 
 impl fmt::Debug for SharedSpendLedger {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let (cost, tokens) = self.totals();
+        let inflight = self.inflight_reserved();
         f.debug_struct("SharedSpendLedger")
             .field("total_cost", &cost)
+            .field("inflight_reserved", &inflight)
             .field("total_tokens", &tokens)
             .finish_non_exhaustive()
     }
@@ -138,6 +221,112 @@ impl SharedSpendLedger {
             guard.session_tokens.checked_add(guard.out_of_band_tokens)
         };
         (cost, tokens)
+    }
+
+    /// Atomically reserves `estimated_cost` against `hard_cap` for a concurrent in-flight call.
+    ///
+    /// Succeeds only when `committed + inflight_reserved + estimated_cost <= hard_cap` using
+    /// checked integer arithmetic. The returned [`SpendReservation`] automatically releases its
+    /// reserved budget on drop unless finalized via [`SpendReservation::settle`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpendReservationError::BudgetExceeded`] if reserving `estimated_cost` would
+    /// exceed `hard_cap`, or [`SpendReservationError::ArithmeticOverflow`] if prior or projected
+    /// spend totals overflow [`MicroUsd`].
+    pub fn try_reserve(
+        self: &Arc<Self>,
+        estimated_cost: MicroUsd,
+        hard_cap: MicroUsd,
+    ) -> Result<SpendReservation, SpendReservationError> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.cost_overflowed {
+            return Err(SpendReservationError::ArithmeticOverflow);
+        }
+        let committed = guard
+            .session_cost
+            .checked_add(guard.out_of_band_cost)
+            .ok_or(SpendReservationError::ArithmeticOverflow)?;
+        let inflight = guard.inflight_reserved_cost;
+        let projected = committed
+            .checked_add(inflight)
+            .and_then(|sum| sum.checked_add(estimated_cost))
+            .ok_or(SpendReservationError::ArithmeticOverflow)?;
+        if projected > hard_cap {
+            return Err(SpendReservationError::BudgetExceeded {
+                requested: estimated_cost,
+                committed,
+                inflight,
+                cap: hard_cap,
+            });
+        }
+        guard.inflight_reserved_cost = inflight
+            .checked_add(estimated_cost)
+            .ok_or(SpendReservationError::ArithmeticOverflow)?;
+        Ok(SpendReservation {
+            ledger: Arc::clone(self),
+            reserved: estimated_cost,
+            active: true,
+        })
+    }
+
+    /// Returns total [`MicroUsd`] currently held by active [`SpendReservation`] guards.
+    #[must_use]
+    pub fn inflight_reserved(&self) -> MicroUsd {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.inflight_reserved_cost
+    }
+
+    /// Returns remaining headroom under `hard_cap` after subtracting committed and in-flight
+    /// reserved spend, failing closed to [`MicroUsd::ZERO`] on overflow or exhaustion.
+    #[must_use]
+    pub fn remaining_budget(&self, hard_cap: MicroUsd) -> MicroUsd {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.cost_overflowed {
+            return MicroUsd::ZERO;
+        }
+        let Some(used) = guard
+            .session_cost
+            .checked_add(guard.out_of_band_cost)
+            .and_then(|c| c.checked_add(guard.inflight_reserved_cost))
+        else {
+            return MicroUsd::ZERO;
+        };
+        MicroUsd::try_from_micros(hard_cap.as_micros().saturating_sub(used.as_micros()))
+            .unwrap_or(MicroUsd::ZERO)
+    }
+
+    fn release_reservation(&self, reserved: MicroUsd) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let next = guard
+            .inflight_reserved_cost
+            .as_micros()
+            .saturating_sub(reserved.as_micros());
+        guard.inflight_reserved_cost = MicroUsd::try_from_micros(next).unwrap_or(MicroUsd::ZERO);
+    }
+
+    fn settle_reservation(&self, reserved: MicroUsd, actual_cost: MicroUsd, tokens: u64) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let next_inflight = guard
+            .inflight_reserved_cost
+            .as_micros()
+            .saturating_sub(reserved.as_micros());
+        guard.inflight_reserved_cost =
+            MicroUsd::try_from_micros(next_inflight).unwrap_or(MicroUsd::ZERO);
+        match guard.out_of_band_cost.checked_add(actual_cost) {
+            Some(next) => guard.out_of_band_cost = next,
+            None => {
+                guard.out_of_band_cost = MicroUsd::MAX;
+                guard.cost_overflowed = true;
+            }
+        }
+        match guard.out_of_band_tokens.checked_add(tokens) {
+            Some(next) => guard.out_of_band_tokens = next,
+            None => {
+                guard.out_of_band_tokens = u64::MAX;
+                guard.tokens_overflowed = true;
+            }
+        }
     }
 
     pub(crate) async fn lock_decide(&self) -> tokio::sync::MutexGuard<'_, ()> {
@@ -379,6 +568,9 @@ pub struct DecisionOptions {
     pub telemetry_role: String,
     /// Source label attached to [`UsageMetricSample`] emissions. Defaults to `"decide"`.
     pub telemetry_source_kind: String,
+    /// Optional bounded transient retry policy applied to pre-payload `429`/`5xx` provider errors.
+    /// Defaults to `None` (no automatic retries).
+    pub retry_policy: Option<RetryPolicy>,
 }
 
 impl Default for DecisionOptions {
@@ -396,6 +588,7 @@ impl Default for DecisionOptions {
             telemetry_user_id: None,
             telemetry_role: "worker".to_owned(),
             telemetry_source_kind: "decide".to_owned(),
+            retry_policy: None,
         }
     }
 }
@@ -414,6 +607,7 @@ impl fmt::Debug for DecisionOptions {
             .field("telemetry_user_id", &self.telemetry_user_id)
             .field("telemetry_role", &self.telemetry_role)
             .field("telemetry_source_kind", &self.telemetry_source_kind)
+            .field("retry_policy", &self.retry_policy)
             .finish_non_exhaustive()
     }
 }
@@ -507,6 +701,14 @@ impl DecisionOptions {
     #[must_use]
     pub fn with_telemetry_source_kind(mut self, source_kind: impl Into<String>) -> Self {
         self.telemetry_source_kind = source_kind.into();
+        self
+    }
+
+    /// Configures [`Self::retry_policy`] for transient pre-payload provider retries during
+    /// [`decide()`].
+    #[must_use]
+    pub const fn with_retry_policy(mut self, retry_policy: RetryPolicy) -> Self {
+        self.retry_policy = Some(retry_policy);
         self
     }
 }
@@ -1614,27 +1816,29 @@ pub async fn decide(
         None => None,
     };
 
-    let (prior_cost, prior_tokens) = if let Some(ref ledger) = options.spend_ledger {
-        let (checked_cost, checked_tokens) = ledger.checked_totals();
-        let (Some(c), Some(t)) = (checked_cost, checked_tokens) else {
-            let (fallback_cost, fallback_tokens) = ledger.totals();
-            return Err(DecisionError::BudgetExceeded {
-                snapshot: BudgetSnapshot {
-                    committed_cost: fallback_cost,
-                    reserved_in_flight: MicroUsd::ZERO,
-                    committed_tokens: fallback_tokens,
+    let (prior_cost, prior_tokens, inflight_reserved) =
+        if let Some(ref ledger) = options.spend_ledger {
+            let (checked_cost, checked_tokens) = ledger.checked_totals();
+            let inflight = ledger.inflight_reserved();
+            let (Some(c), Some(t)) = (checked_cost, checked_tokens) else {
+                let (fallback_cost, fallback_tokens) = ledger.totals();
+                return Err(DecisionError::BudgetExceeded {
+                    snapshot: BudgetSnapshot {
+                        committed_cost: fallback_cost,
+                        reserved_in_flight: inflight,
+                        committed_tokens: fallback_tokens,
+                        verdict: SpendVerdict::FailClosed,
+                    },
                     verdict: SpendVerdict::FailClosed,
-                },
-                verdict: SpendVerdict::FailClosed,
-            });
+                });
+            };
+            (c, t, inflight)
+        } else {
+            (options.prior_cost, options.prior_tokens, MicroUsd::ZERO)
         };
-        (c, t)
-    } else {
-        (options.prior_cost, options.prior_tokens)
-    };
 
     let pre_budget =
-        BudgetSnapshot::evaluate(prior_cost, MicroUsd::ZERO, prior_tokens, options.limits);
+        BudgetSnapshot::evaluate(prior_cost, inflight_reserved, prior_tokens, options.limits);
     if matches!(
         pre_budget.verdict,
         SpendVerdict::DenyHardLimit | SpendVerdict::FailClosed
@@ -1662,22 +1866,42 @@ pub async fn decide(
     };
 
     let started = Instant::now();
-    let mut stream = provider.stream(completion_req);
-    let mut done_resp: Option<CompletionResponse> = None;
-    let mut stream_err: Option<ProviderError> = None;
-    while let Some(ev) = stream.next().await {
-        match ev {
-            StreamEvent::Done(resp) => done_resp = Some(resp),
-            StreamEvent::Error(err) => {
-                stream_err = Some(err);
-                break;
+    let retry_policy = options.retry_policy.unwrap_or_else(RetryPolicy::disabled);
+    let mut attempt: u32 = 0;
+    let (done_resp, stream_err) = loop {
+        let mut stream = provider.stream(completion_req.clone());
+        let mut done_resp: Option<CompletionResponse> = None;
+        let mut stream_err: Option<ProviderError> = None;
+        let mut saw_payload = false;
+        while let Some(ev) = stream.next().await {
+            match ev {
+                StreamEvent::Done(resp) => done_resp = Some(resp),
+                StreamEvent::Error(err) => {
+                    stream_err = Some(err);
+                    break;
+                }
+                StreamEvent::TextDelta(_)
+                | StreamEvent::ThinkingDelta(_)
+                | StreamEvent::ToolCallDelta { .. } => {
+                    saw_payload = true;
+                }
+                StreamEvent::Start => {}
             }
-            StreamEvent::Start
-            | StreamEvent::TextDelta(_)
-            | StreamEvent::ThinkingDelta(_)
-            | StreamEvent::ToolCallDelta { .. } => {}
         }
-    }
+        if let Some(ref err) = stream_err
+            && !saw_payload
+            && err.is_retryable()
+            && attempt < retry_policy.max_retries()
+        {
+            let delay = retry_policy.delay_for_attempt(attempt, err.retry_after);
+            attempt = attempt.saturating_add(1);
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            continue;
+        }
+        break (done_resp, stream_err);
+    };
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
     if let Some(err) = stream_err {
@@ -2436,5 +2660,161 @@ mod tests {
         let blocked_pre = decide(&provider, req_simple, opts).await.unwrap_err();
         assert!(matches!(blocked_pre, DecisionError::BudgetExceeded { .. }));
         assert_eq!(provider.recorded_requests().len(), before_count);
+    }
+
+    #[tokio::test]
+    async fn shared_spend_ledger_concurrent_reservations_enforce_cap_and_release_on_drop() {
+        use tokio::sync::Barrier;
+
+        let ledger = Arc::new(SharedSpendLedger::new());
+        let cap = MicroUsd::try_from_micros(50_000).unwrap();
+        let per_call = MicroUsd::try_from_micros(10_000).unwrap();
+        let tasks = 32usize;
+        let barrier = Arc::new(Barrier::new(tasks));
+
+        let mut handles = Vec::with_capacity(tasks);
+        for _ in 0..tasks {
+            let ledger = Arc::clone(&ledger);
+            let barrier = Arc::clone(&barrier);
+            handles.push(tokio::spawn(async move {
+                barrier.wait().await;
+                ledger.try_reserve(per_call, cap)
+            }));
+        }
+
+        let mut held = Vec::new();
+        let mut rejected = 0usize;
+        for h in handles {
+            match h.await.unwrap() {
+                Ok(res) => held.push(res),
+                Err(SpendReservationError::BudgetExceeded { .. }) => rejected += 1,
+                Err(other) => panic!("unexpected reservation error: {other}"),
+            }
+        }
+        assert_eq!(held.len(), 5);
+        assert_eq!(rejected, tasks - 5);
+        assert_eq!(ledger.inflight_reserved(), cap);
+        assert_eq!(ledger.remaining_budget(cap), MicroUsd::ZERO);
+
+        // Active reservations block parallel `decide()` pre-call with zero provider requests.
+        let provider = ScriptedProvider::new();
+        let req = DecisionRequest::new("ctx", "claude-sonnet-4-5", WireProtocol::AnthropicMessages)
+            .with_question("ok", DecisionQuestion::Bool);
+        let opts = DecisionOptions::new()
+            .with_spend_ledger(Arc::clone(&ledger))
+            .with_limits(BudgetLimits {
+                hard_cost_cap: Some(cap),
+                ..BudgetLimits::default()
+            });
+        let blocked = decide(&provider, req.clone(), opts.clone())
+            .await
+            .expect_err("in-flight reservations must block decide()");
+        assert!(matches!(blocked, DecisionError::BudgetExceeded { .. }));
+        assert!(provider.recorded_requests().is_empty());
+
+        // Drop 2 reservations (simulating failure/cancel) and settle 3 at 8_000 each.
+        let r0 = held.pop().unwrap();
+        let r1 = held.pop().unwrap();
+        drop(r0);
+        r1.release();
+        for res in held {
+            res.settle(MicroUsd::try_from_micros(8_000).unwrap(), 100);
+        }
+        assert_eq!(ledger.inflight_reserved(), MicroUsd::ZERO);
+        assert_eq!(
+            ledger.totals(),
+            (MicroUsd::try_from_micros(24_000).unwrap(), 300)
+        );
+        assert_eq!(
+            ledger.remaining_budget(cap),
+            MicroUsd::try_from_micros(26_000).unwrap()
+        );
+
+        // Now `decide()` succeeds cleanly within remaining headroom.
+        provider.push_response(resp_with_json(&json!({ "ok": true }), 1_000));
+        let ok = decide(&provider, req, opts).await.unwrap();
+        assert_eq!(ok.get_bool("ok"), Some(true));
+        assert_eq!(
+            ledger.totals().0,
+            MicroUsd::try_from_micros(25_000).unwrap()
+        );
+
+        // Overflow fails closed.
+        let overflow_ledger = Arc::new(SharedSpendLedger::new());
+        overflow_ledger.sync_session_committed(MicroUsd::MAX, 0);
+        let overflow_err = overflow_ledger
+            .try_reserve(MicroUsd::try_from_micros(1).unwrap(), MicroUsd::MAX)
+            .expect_err("overflow must fail closed");
+        assert_eq!(overflow_err, SpendReservationError::ArithmeticOverflow);
+        assert_eq!(
+            overflow_ledger.remaining_budget(MicroUsd::MAX),
+            MicroUsd::ZERO
+        );
+    }
+
+    #[tokio::test]
+    async fn decide_honors_optional_retry_policy_for_transient_errors_only() {
+        use std::time::Duration;
+
+        let req = DecisionRequest::new("ctx", "claude-sonnet-4-5", WireProtocol::AnthropicMessages)
+            .with_question("ok", DecisionQuestion::Bool);
+
+        // 1. Default options do not retry a 429.
+        let p_default = ScriptedProvider::new();
+        p_default.push_events(vec![StreamEvent::Error(ProviderError {
+            kind: ProviderErrorKind::TransientRateLimit,
+            http_status: Some(429),
+            retry_after: Some(Duration::from_millis(1)),
+            safe_message: "rate limited".to_owned(),
+        })]);
+        p_default.push_response(resp_with_json(&json!({ "ok": true }), 200));
+        assert!(matches!(
+            decide(&p_default, req.clone(), DecisionOptions::new())
+                .await
+                .unwrap_err(),
+            DecisionError::Provider(ProviderError {
+                kind: ProviderErrorKind::TransientRateLimit,
+                ..
+            })
+        ));
+        assert_eq!(p_default.recorded_requests().len(), 1);
+
+        // 2. With RetryPolicy, 429 recovers and settles spend once.
+        let ledger = Arc::new(SharedSpendLedger::new());
+        let p_retry = ScriptedProvider::new();
+        p_retry.push_events(vec![StreamEvent::Error(ProviderError {
+            kind: ProviderErrorKind::TransientRateLimit,
+            http_status: Some(429),
+            retry_after: Some(Duration::from_millis(1)),
+            safe_message: "rate limited".to_owned(),
+        })]);
+        p_retry.push_response(resp_with_json(&json!({ "ok": true }), 250));
+        let retry_opts = DecisionOptions::new()
+            .with_spend_ledger(Arc::clone(&ledger))
+            .with_retry_policy(RetryPolicy::new(2).with_base_backoff(Duration::from_millis(1)));
+        let res = decide(&p_retry, req.clone(), retry_opts.clone())
+            .await
+            .unwrap();
+        assert_eq!(res.get_bool("ok"), Some(true));
+        assert_eq!(p_retry.recorded_requests().len(), 2);
+        assert_eq!(ledger.totals().0, MicroUsd::try_from_micros(250).unwrap());
+
+        // 3. Fatal 401 is never retried even when retry_policy is configured.
+        let p_auth = ScriptedProvider::new();
+        p_auth.push_events(vec![StreamEvent::Error(ProviderError {
+            kind: ProviderErrorKind::FatalAuthOrCredit,
+            http_status: Some(401),
+            retry_after: None,
+            safe_message: "bad key".to_owned(),
+        })]);
+        p_auth.push_response(resp_with_json(&json!({ "ok": true }), 100));
+        assert!(matches!(
+            decide(&p_auth, req, retry_opts).await.unwrap_err(),
+            DecisionError::Provider(ProviderError {
+                kind: ProviderErrorKind::FatalAuthOrCredit,
+                ..
+            })
+        ));
+        assert_eq!(p_auth.recorded_requests().len(), 1);
     }
 }
