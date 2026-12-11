@@ -74,6 +74,6 @@ bash scripts/gitleaks-canary.sh
 Each publishable `allen-*` crate includes:
 
 - Dual `MIT OR Apache-2.0` licensing (`license.workspace = true`), `publish = true`, `edition = "2024"`, `rust-version = "1.94"`, `repository.workspace = true`, `readme = "README.md"`, `keywords`, `categories`, and `description`.
-- Semver caret (`^`) dependencies (including `version = "1.4.0"` alongside `path = "../..."` for internal workspace crates, with no `=` exact pins).
+- Semver caret (`^`) dependencies (including `version = "1.5.0"` alongside `path = "../..."` for internal workspace crates, with no `=` exact pins).
 - Crate-level `README.md`, zero-warning rustdoc (`RUSTDOCFLAGS="-D warnings"`), and passing `cargo test --doc` examples.
 - Zero `unsafe` code (`#![forbid(unsafe_code)]`) and zero `clippy` warnings (`-D warnings`).
