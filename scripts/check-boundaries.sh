@@ -82,4 +82,29 @@ forbid_dep allen-harness "--all-features" "sqlx|sqlx-sqlite|libsqlite3-sys"
 forbid_dep allen-agent "" "allen-store-sqlite|sqlx|sqlx-sqlite|libsqlite3-sys|rusqlite|clap|tracing-subscriber|tracing-tracy"
 forbid_dep allen-agent "--no-default-features" "allen-store-sqlite|sqlx|sqlx-sqlite|libsqlite3-sys|rusqlite|clap|tracing-subscriber|tracing-tracy"
 
-echo "OK: all 11 Allen crates satisfy layer isolation, #![forbid(unsafe_code)], and #![warn(missing_docs)]"
+echo "Checking workspace manifests for private git or out-of-workspace path dependencies..."
+if grep -En '(^|[[:space:]])git[[:space:]]*=' Cargo.toml crates/*/Cargo.toml; then
+  echo "FAIL: workspace manifests must not declare git dependencies" >&2
+  exit 1
+fi
+if grep -En 'path[[:space:]]*=[[:space:]]*"(\.\./\.\.|/)' crates/*/Cargo.toml; then
+  echo "FAIL: crate manifests must not reference paths outside crates/" >&2
+  exit 1
+fi
+
+echo "Checking public sources and docs for unlisted allen-* crate references..."
+allowed_allen_tokens='^(allen-(types|policy|store|store-sqlite|http|protocol|model|credentials|runtime|harness|agent|bench|banner|architecture|agent-v1|agent-service|chat-upload-v1|release|profile|harness-example)|allen-[a-z0-9-]+-)$'
+unlisted_hits="$(
+  grep -rnEo 'allen-[a-z0-9-]+' \
+    crates/*/src crates/*/examples crates/*/tests crates/*/README.md \
+    docs README.md AGENTS.md 2>/dev/null \
+  | awk -F: -v pat="$allowed_allen_tokens" '$3 !~ pat { print $1 ":" $2 ": " $3 }' \
+  || true
+)"
+if [ -n "$unlisted_hits" ]; then
+  echo "FAIL: unlisted allen-* reference found in public sources or docs:" >&2
+  echo "$unlisted_hits" >&2
+  exit 1
+fi
+
+echo "OK: all 11 Allen crates satisfy layer isolation, #![forbid(unsafe_code)], #![warn(missing_docs)], and public boundary checks"

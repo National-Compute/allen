@@ -61,7 +61,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let gate = StaticPolicyGate::new(worker_ceiling, 7);
     let read_tool = ToolIdentity {
         name: "read".to_owned(),
-        implementation_id: "allen-sandbox::read".to_owned(),
+        implementation_id: "workspace::read".to_owned(),
         schema_sha256: "e3b0c44298fc1c149afbf4c8996fb924".to_owned(),
     };
     let action = ActionDescriptor::new(
