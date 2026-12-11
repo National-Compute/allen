@@ -83,6 +83,6 @@ pub use catalog::{
 };
 pub use provider::{
     DurationError, HeaderError, HeaderPair, HttpUrl, InvalidUrlError, PositiveDuration,
-    ProviderRegistry, SecretError, SecretString, Temperature, TemperatureError,
+    ProviderRegistry, RetryPolicy, SecretError, SecretString, Temperature, TemperatureError,
     normalize_provider_identity,
 };

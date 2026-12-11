@@ -2,8 +2,9 @@
 
 use super::{
     ProviderStreamEvent, ProviderStreamMachine, SseFrameDecoder, classify_inline_sse_error,
-    next_chunk_or_closed, parse_sse_frames, parse_tool_arguments_json, record_residency_halt,
-    replay_tool_arguments_string, validate_stream_completion,
+    next_chunk_or_closed, normalize_direct_openai_model_id,
+    openai_model_disallows_custom_temperature, parse_sse_frames, parse_tool_arguments_json,
+    record_residency_halt, replay_tool_arguments_string, validate_stream_completion,
 };
 use crate::provider::{
     CompletionRequest, CompletionResponse, ProviderError, ProviderErrorKind, ProviderRegistry,
@@ -345,7 +346,40 @@ pub(super) async fn stream_openai_responses_live(
         .await;
 }
 
+fn normalize_responses_text_format(response_format: &serde_json::Value) -> serde_json::Value {
+    let Some(obj) = response_format.as_object() else {
+        return response_format.clone();
+    };
+    if obj.get("type").and_then(serde_json::Value::as_str) == Some("json_schema")
+        && let Some(inner) = obj
+            .get("json_schema")
+            .and_then(serde_json::Value::as_object)
+    {
+        let mut out = serde_json::Map::new();
+        out.insert(
+            "type".to_owned(),
+            serde_json::Value::String("json_schema".to_owned()),
+        );
+        for key in ["name", "description", "schema", "strict"] {
+            if let Some(val) = inner.get(key) {
+                out.insert(key.to_owned(), val.clone());
+            }
+        }
+        return serde_json::Value::Object(out);
+    }
+    response_format.clone()
+}
+
+#[cfg(test)]
 pub(super) fn build_openai_responses_body(
+    request: &CompletionRequest,
+    stream: bool,
+) -> serde_json::Value {
+    build_openai_responses_body_for_provider("", request, stream)
+}
+
+pub(super) fn build_openai_responses_body_for_provider(
+    provider_name: &str,
     request: &CompletionRequest,
     stream: bool,
 ) -> serde_json::Value {
@@ -423,13 +457,25 @@ pub(super) fn build_openai_responses_body(
             }
         }
     }
+    let wire_model = normalize_direct_openai_model_id(provider_name, &request.model_id);
     let mut payload = serde_json::json!({
-        "model": request.model_id,
+        "model": wire_model,
         "input": input,
         "stream": stream,
     });
+    if request.policy.zero_data_retention || request.policy.residency.is_enforced() {
+        payload["store"] = serde_json::json!(false);
+    }
     if let Some(max_tok) = request.max_output_tokens {
         payload["max_output_tokens"] = serde_json::json!(max_tok.get());
+    }
+    if let Some(temp) = request.temperature {
+        let non_default = (temp.get() - 1.0).abs() > f32::EPSILON;
+        if !(non_default
+            && openai_model_disallows_custom_temperature(wire_model, request.thinking_level))
+        {
+            payload["temperature"] = serde_json::json!(temp.get());
+        }
     }
     let reasoning_effort = match request.thinking_level {
         ThinkingLevel::Off => None,
@@ -441,6 +487,11 @@ pub(super) fn build_openai_responses_body(
     };
     if let Some(effort) = reasoning_effort {
         payload["reasoning"] = serde_json::json!({ "effort": effort });
+    }
+    if let Some(ref response_format) = request.response_format {
+        payload["text"] = serde_json::json!({
+            "format": normalize_responses_text_format(response_format),
+        });
     }
     if !request.tools.is_empty() {
         payload["tools"] = serde_json::Value::Array(

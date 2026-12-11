@@ -4,9 +4,9 @@
 use super::parse_sse_frames;
 use super::{
     MAX_PRE_RESIDENCY_BUFFER_BYTES, ProviderStreamEvent, ProviderStreamMachine, SseFrameDecoder,
-    classify_inline_sse_error, next_chunk_or_closed, parse_tool_arguments_json,
-    record_residency_halt, replay_tool_arguments_string, stream_event_approx_bytes,
-    validate_stream_completion,
+    classify_inline_sse_error, next_chunk_or_closed, normalize_direct_openai_model_id,
+    openai_model_disallows_custom_temperature, parse_tool_arguments_json, record_residency_halt,
+    replay_tool_arguments_string, stream_event_approx_bytes, validate_stream_completion,
 };
 use crate::provider::{
     CompletionRequest, CompletionResponse, ProviderError, ProviderErrorKind, ProviderRegistry,
@@ -331,6 +331,42 @@ pub(super) fn build_openai_completions_body_for_provider(
     // OpenRouter returns exact billed `usage.cost` in SSE chunks only when `usage.include` is true.
     if provider_name.eq_ignore_ascii_case("openrouter") {
         payload["usage"] = serde_json::json!({ "include": true });
+    } else if provider_name.eq_ignore_ascii_case("openai")
+        && let Some(map) = payload.as_object_mut()
+    {
+        let wire_model = normalize_direct_openai_model_id(provider_name, &request.model_id);
+        map.insert(
+            "model".to_owned(),
+            serde_json::Value::String(wire_model.to_owned()),
+        );
+        // Direct OpenAI rejects OpenRouter-only routing/usage keys.
+        map.remove("provider");
+        map.remove("usage");
+        if let Some(max_tok) = map.remove("max_tokens")
+            && !map.contains_key("max_completion_tokens")
+        {
+            map.insert("max_completion_tokens".to_owned(), max_tok);
+        }
+        if let Some(serde_json::Value::Object(reasoning)) = map.remove("reasoning")
+            && let Some(effort) = reasoning.get("effort").and_then(serde_json::Value::as_str)
+            && !effort.is_empty()
+        {
+            map.insert(
+                "reasoning_effort".to_owned(),
+                serde_json::Value::String(effort.to_owned()),
+            );
+        }
+        if let Some(temp) = request.temperature {
+            let non_default = (temp.get() - 1.0).abs() > f32::EPSILON;
+            if non_default
+                && openai_model_disallows_custom_temperature(wire_model, request.thinking_level)
+            {
+                map.remove("temperature");
+            }
+        }
+        if request.policy.zero_data_retention || request.policy.residency.is_enforced() {
+            map.insert("store".to_owned(), serde_json::Value::Bool(false));
+        }
     }
     payload
 }

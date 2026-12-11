@@ -314,6 +314,24 @@ pub struct ProviderError {
     pub safe_message: String,
 }
 
+impl ProviderError {
+    /// Returns `true` when this failure is a transient rate-limit or upstream error safe to retry
+    /// before payload chunks have been delivered.
+    ///
+    /// HTTP `404` responses, authentication/credit errors, budget exhaustion, residency refusals,
+    /// context overflows, malformed payloads, and cancellations are never retryable.
+    #[must_use]
+    pub const fn is_retryable(&self) -> bool {
+        if matches!(self.http_status, Some(404)) {
+            return false;
+        }
+        matches!(
+            self.kind,
+            ProviderErrorKind::TransientRateLimit | ProviderErrorKind::TransientUpstream
+        )
+    }
+}
+
 impl From<ResidencyError> for ProviderError {
     fn from(err: ResidencyError) -> Self {
         Self {
@@ -324,6 +342,122 @@ impl From<ResidencyError> for ProviderError {
             retry_after: None,
             safe_message: err.safe_message,
         }
+    }
+}
+
+/// Bounded exponential backoff policy for transient model provider retries.
+///
+/// Defaults to `4` retries, `1 s` base backoff, and `15 s` maximum backoff. Honors upstream
+/// `Retry-After` hints clamped to [`Self::max_backoff`].
+///
+/// # Examples
+///
+/// ```rust
+/// use allen_model::provider::RetryPolicy;
+/// use std::time::Duration;
+///
+/// let policy = RetryPolicy::default();
+/// assert_eq!(policy.max_retries(), 4);
+/// assert_eq!(
+///     policy.delay_for_attempt(0, Some(Duration::from_secs(7))),
+///     Duration::from_secs(7)
+/// );
+/// assert_eq!(
+///     policy.delay_for_attempt(0, Some(Duration::from_secs(90))),
+///     Duration::from_secs(15)
+/// );
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetryPolicy {
+    max_retries: u32,
+    base_backoff: Duration,
+    max_backoff: Duration,
+}
+
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        Self {
+            max_retries: 4,
+            base_backoff: Duration::from_secs(1),
+            max_backoff: Duration::from_secs(15),
+        }
+    }
+}
+
+impl RetryPolicy {
+    /// Creates a [`RetryPolicy`] with `max_retries` and default `1 s` base / `15 s` max backoff.
+    #[must_use]
+    pub const fn new(max_retries: u32) -> Self {
+        Self {
+            max_retries,
+            base_backoff: Duration::from_secs(1),
+            max_backoff: Duration::from_secs(15),
+        }
+    }
+
+    /// Creates a [`RetryPolicy`] with zero retries.
+    #[must_use]
+    pub const fn disabled() -> Self {
+        Self::new(0)
+    }
+
+    /// Overrides the initial exponential backoff delay.
+    #[must_use]
+    pub fn with_base_backoff(mut self, base_backoff: Duration) -> Self {
+        self.base_backoff = base_backoff;
+        if self.max_backoff < self.base_backoff {
+            self.max_backoff = self.base_backoff;
+        }
+        self
+    }
+
+    /// Overrides the upper bound on computed and `Retry-After` delays.
+    #[must_use]
+    pub fn with_max_backoff(mut self, max_backoff: Duration) -> Self {
+        self.max_backoff = max_backoff;
+        if self.base_backoff > self.max_backoff {
+            self.base_backoff = self.max_backoff;
+        }
+        self
+    }
+
+    /// Returns the maximum number of retry attempts after the initial request fails.
+    #[must_use]
+    pub const fn max_retries(self) -> u32 {
+        self.max_retries
+    }
+
+    /// Returns the base backoff duration used on the first retry.
+    #[must_use]
+    pub const fn base_backoff(self) -> Duration {
+        self.base_backoff
+    }
+
+    /// Returns the maximum backoff duration applied to both exponential growth and `Retry-After`.
+    #[must_use]
+    pub const fn max_backoff(self) -> Duration {
+        self.max_backoff
+    }
+
+    /// Computes the backoff delay for zero-based retry `attempt` (`0` = first retry).
+    ///
+    /// When `retry_after` is supplied by the provider, returns `retry_after.min(self.max_backoff)`.
+    /// Otherwise computes `base_backoff * 2^attempt` with deterministic bounded jitter (`+0..25%`),
+    /// clamped to [`Self::max_backoff`].
+    #[must_use]
+    pub fn delay_for_attempt(self, attempt: u32, retry_after: Option<Duration>) -> Duration {
+        if let Some(hint) = retry_after {
+            return hint.min(self.max_backoff);
+        }
+        let exp = 1u32.checked_shl(attempt.min(16)).unwrap_or(u32::MAX);
+        let base_ms = u64::try_from(self.base_backoff.as_millis()).unwrap_or(u64::MAX);
+        let max_ms = u64::try_from(self.max_backoff.as_millis()).unwrap_or(u64::MAX);
+        let raw_ms = base_ms.saturating_mul(u64::from(exp));
+        // Deterministic spread across [0, 25%) of the base window to avoid lockstep retries
+        // without pulling in a PRNG dependency or failing wasm32 builds.
+        let jitter_pct = u64::from((attempt.wrapping_mul(7).wrapping_add(3)) % 25);
+        let jitter_ms = raw_ms.saturating_mul(jitter_pct) / 100;
+        Duration::from_millis(raw_ms.saturating_add(jitter_ms).min(max_ms))
     }
 }
 
