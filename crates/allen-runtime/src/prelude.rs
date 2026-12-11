@@ -6,7 +6,7 @@
 pub use crate::atif::{AtifExportOptions, export_entries_to_atif_json};
 pub use crate::decide::{
     DecisionAnswer, DecisionError, DecisionOptions, DecisionQuestion, DecisionRequest,
-    DecisionResult, SharedSpendLedger, decide,
+    DecisionResult, SharedSpendLedger, SpendReservation, SpendReservationError, decide,
 };
 pub use crate::events::{CollectingEventSink, EventSink, NoopEventSink, RunOutcome, RuntimeEvent};
 pub use crate::hooks::{

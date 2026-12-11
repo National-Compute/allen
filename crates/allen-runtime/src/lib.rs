@@ -232,7 +232,7 @@ pub mod web_tools;
 
 pub use decide::{
     DecisionAnswer, DecisionError, DecisionOptions, DecisionQuestion, DecisionRequest,
-    DecisionResult, SharedSpendLedger, decide,
+    DecisionResult, SharedSpendLedger, SpendReservation, SpendReservationError, decide,
 };
 pub use events::{CollectingEventSink, EventSink, NoopEventSink, RunOutcome, RuntimeEvent};
 pub use hooks::{
