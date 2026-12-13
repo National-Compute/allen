@@ -2873,4 +2873,40 @@ mod tests {
         assert!(!err400.is_retryable());
         assert_eq!(no_retry_inner.calls.load(Ordering::SeqCst), 1);
     }
+
+    #[test]
+    fn responses_and_codex_bodies_forward_tool_strict_flag() {
+        let make_tool = |name: &str, strict: Option<bool>| allen_types::tool::ToolDeclaration {
+            name: name.to_owned(),
+            description: format!("Tool {name}"),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": { "path": { "type": "string" } },
+                "required": ["path"],
+                "additionalProperties": false,
+            }),
+            strict,
+        };
+        let tools = vec![
+            make_tool("opt_tool", Some(false)),
+            make_tool("strict_tool", Some(true)),
+            make_tool("default_tool", None),
+        ];
+
+        let mut resp_req = base_request(WireProtocol::OpenAiResponses, "gpt-6.1-terra");
+        resp_req.tools = tools.clone();
+        let resp_body = build_openai_responses_body(&resp_req, true);
+        let resp_tools = resp_body["tools"].as_array().unwrap();
+        assert_eq!(resp_tools[0]["strict"], serde_json::json!(false));
+        assert_eq!(resp_tools[1]["strict"], serde_json::json!(true));
+        assert!(resp_tools[2].get("strict").is_none());
+
+        let mut codex_req = base_request(WireProtocol::OpenAiCodexResponses, "gpt-6.1-terra");
+        codex_req.tools = tools;
+        let codex_body = build_openai_codex_responses_body(&codex_req);
+        let codex_tools = codex_body["tools"].as_array().unwrap();
+        assert_eq!(codex_tools[0]["strict"], serde_json::json!(false));
+        assert_eq!(codex_tools[1]["strict"], serde_json::json!(true));
+        assert!(codex_tools[2].get("strict").is_none());
+    }
 }

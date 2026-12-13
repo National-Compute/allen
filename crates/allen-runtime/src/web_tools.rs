@@ -238,7 +238,7 @@ impl WebFetchTool {
                 "required": ["url"],
                 "additionalProperties": false
             }),
-            strict: Some(true),
+            strict: Some(false),
         };
         let id = ToolIdentity {
             name: decl.name.clone(),
@@ -1059,7 +1059,7 @@ impl WebSearchTool {
                 "required": ["query"],
                 "additionalProperties": false
             }),
-            strict: Some(true),
+            strict: Some(false),
         };
         let id = ToolIdentity {
             name: decl.name.clone(),

@@ -23,7 +23,27 @@ use tokio::sync::mpsc;
 /// OpenAI Responses reports `input_tokens` inclusive of `input_tokens_details.cached_tokens`.
 /// Subtract cached reads so `TokenUsage::input_tokens` represents non-cached input tokens and
 /// `TokenUsage::total()` / `ModelPricing::estimate()` never double-count cached reads.
-fn parse_openai_responses_usage(u: &serde_json::Value) -> TokenUsage {
+fn serialize_responses_tools(tools: &[allen_types::tool::ToolDeclaration]) -> serde_json::Value {
+    serde_json::Value::Array(
+        tools
+            .iter()
+            .map(|t| {
+                let mut obj = serde_json::json!({
+                    "type": "function",
+                    "name": t.name,
+                    "description": t.description,
+                    "parameters": t.parameters,
+                });
+                if let Some(strict) = t.strict {
+                    obj["strict"] = serde_json::json!(strict);
+                }
+                obj
+            })
+            .collect(),
+    )
+}
+
+pub(super) fn parse_openai_responses_usage(u: &serde_json::Value) -> TokenUsage {
     let cache_read_tokens = u
         .pointer("/input_tokens_details/cached_tokens")
         .and_then(|v| v.as_u64())
@@ -504,20 +524,7 @@ pub(super) fn build_openai_responses_body_for_provider(
         });
     }
     if !request.tools.is_empty() {
-        payload["tools"] = serde_json::Value::Array(
-            request
-                .tools
-                .iter()
-                .map(|t| {
-                    serde_json::json!({
-                        "type": "function",
-                        "name": t.name,
-                        "description": t.description,
-                        "parameters": t.parameters,
-                    })
-                })
-                .collect(),
-        );
+        payload["tools"] = serialize_responses_tools(&request.tools);
     }
     payload
 }
@@ -712,20 +719,7 @@ pub(super) fn build_openai_codex_responses_body(request: &CompletionRequest) -> 
     }
 
     if !request.tools.is_empty() {
-        payload["tools"] = serde_json::Value::Array(
-            request
-                .tools
-                .iter()
-                .map(|t| {
-                    serde_json::json!({
-                        "type": "function",
-                        "name": t.name,
-                        "description": t.description,
-                        "parameters": t.parameters,
-                    })
-                })
-                .collect(),
-        );
+        payload["tools"] = serialize_responses_tools(&request.tools);
         payload["tool_choice"] = serde_json::json!("auto");
         payload["parallel_tool_calls"] = serde_json::json!(true);
     }
