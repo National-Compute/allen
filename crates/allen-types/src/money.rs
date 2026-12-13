@@ -387,14 +387,91 @@ pub struct TokenUsage {
     pub cache_write_tokens: u64,
 }
 
+/// Disjoint usage breakdown derived from [`TokenUsage`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageView {
+    /// Prompt tokens billed at the full uncached input rate.
+    pub uncached_input_tokens: u64,
+    /// Prompt tokens served from provider prompt cache.
+    pub cache_read_tokens: u64,
+    /// Prompt tokens written into provider prompt cache.
+    pub cache_write_tokens: u64,
+    /// Generated output and reasoning tokens billed at the output rate.
+    pub output_tokens: u64,
+    /// Sum of uncached input, cache-read, and cache-write prompt tokens (saturating).
+    pub total_prompt_tokens: u64,
+}
+
 impl TokenUsage {
+    /// Normalizes usage from an inclusive-prompt provider (such as OpenAI or Google) whose
+    /// `prompt_tokens` includes `cache_read_tokens`.
+    ///
+    /// Computes `uncached = prompt_tokens.saturating_sub(cache_read_tokens)` so cached reads are
+    /// billed once at the cache-read rate rather than double-counted as uncached input tokens.
+    #[must_use]
+    pub const fn from_inclusive_prompt(
+        prompt_tokens: u64,
+        output_tokens: u64,
+        cache_read_tokens: u64,
+        cache_write_tokens: u64,
+    ) -> Self {
+        Self {
+            input_tokens: prompt_tokens.saturating_sub(cache_read_tokens),
+            output_tokens,
+            cache_read_tokens,
+            cache_write_tokens,
+        }
+    }
+
+    /// Constructs usage from an exclusive-input provider (such as Anthropic) whose raw
+    /// `input_tokens` already excludes `cache_read_tokens` and `cache_write_tokens`.
+    #[must_use]
+    pub const fn from_exclusive_prompt(
+        uncached_input_tokens: u64,
+        output_tokens: u64,
+        cache_read_tokens: u64,
+        cache_write_tokens: u64,
+    ) -> Self {
+        Self {
+            input_tokens: uncached_input_tokens,
+            output_tokens,
+            cache_read_tokens,
+            cache_write_tokens,
+        }
+    }
+
+    /// Returns the prompt tokens billed at the full uncached input rate.
+    #[must_use]
+    pub const fn uncached_input_tokens(self) -> u64 {
+        self.input_tokens
+    }
+
+    /// Returns the total prompt tokens across uncached input, cache reads, and cache writes,
+    /// saturating at `u64::MAX`.
+    #[must_use]
+    pub const fn total_prompt_tokens(self) -> u64 {
+        self.input_tokens
+            .saturating_add(self.cache_read_tokens)
+            .saturating_add(self.cache_write_tokens)
+    }
+
+    /// Returns a [`UsageView`] separating uncached input, cached prompt, and output buckets.
+    #[must_use]
+    pub const fn view(self) -> UsageView {
+        UsageView {
+            uncached_input_tokens: self.input_tokens,
+            cache_read_tokens: self.cache_read_tokens,
+            cache_write_tokens: self.cache_write_tokens,
+            output_tokens: self.output_tokens,
+            total_prompt_tokens: self.total_prompt_tokens(),
+        }
+    }
+
     /// Returns the sum of all four disjoint token buckets, saturating at `u64::MAX`.
     #[must_use]
     pub const fn total(self) -> u64 {
-        self.input_tokens
+        self.total_prompt_tokens()
             .saturating_add(self.output_tokens)
-            .saturating_add(self.cache_read_tokens)
-            .saturating_add(self.cache_write_tokens)
     }
 }
 
@@ -446,8 +523,19 @@ impl ModelPricing {
     /// ```
     #[must_use]
     pub fn estimate(self, usage: TokenUsage) -> MicroUsd {
+        self.checked_estimate(usage).unwrap_or(MicroUsd::MAX)
+    }
+
+    /// Computes ceiling-rounded microdollar cost for `usage` using checked integer arithmetic,
+    /// returning [`SpendError::Overflow`] if the total exceeds [`MAX_MICRO_USD`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpendError::Overflow`] when the computed microdollar amount exceeds
+    /// [`MAX_MICRO_USD`].
+    pub fn checked_estimate(self, usage: TokenUsage) -> Result<MicroUsd, SpendError> {
         let terms = [
-            (usage.input_tokens, self.input_per_million.0),
+            (usage.uncached_input_tokens(), self.input_per_million.0),
             (usage.output_tokens, self.output_per_million.0),
             (usage.cache_read_tokens, self.cache_read_per_million.0),
             (usage.cache_write_tokens, self.cache_write_per_million.0),
@@ -457,15 +545,15 @@ impl ModelPricing {
             if tokens == 0 || per_million == 0 {
                 continue;
             }
-            let num = (tokens as u128).saturating_mul(per_million as u128);
+            let num = (tokens as u128)
+                .checked_mul(per_million as u128)
+                .ok_or(SpendError::Overflow)?;
             let micros = num.div_ceil(1_000_000);
-            total_micros = total_micros.saturating_add(micros);
+            total_micros = total_micros
+                .checked_add(micros)
+                .ok_or(SpendError::Overflow)?;
         }
-        if total_micros > MAX_MICRO_USD as u128 {
-            MicroUsd::MAX
-        } else {
-            MicroUsd(total_micros as u64)
-        }
+        MicroUsd::try_from_micros(u64::try_from(total_micros).map_err(|_| SpendError::Overflow)?)
     }
 }
 
@@ -750,5 +838,59 @@ mod tests {
         }
         assert_eq!(MicroUsd::MAX.checked_mul(2), None);
         assert!(MicroUsd::from_usd(MAX_FINITE_USD as f64 + 1.0).is_err());
+    }
+
+    #[test]
+    fn inclusive_and_exclusive_prompt_usage_separation_and_checked_integer_pricing() {
+        // Inclusive provider (OpenAI / Google): `prompt_tokens` already includes `cached_tokens`.
+        // 1_200_000 prompt_tokens with 1_000_000 cached => 200_000 uncached + 1_000_000 cache_read.
+        let openai = TokenUsage::from_inclusive_prompt(1_200_000, 100_000, 1_000_000, 0);
+        assert_eq!(openai.uncached_input_tokens(), 200_000);
+        assert_eq!(openai.input_tokens, 200_000);
+        assert_eq!(openai.cache_read_tokens, 1_000_000);
+        assert_eq!(openai.total_prompt_tokens(), 1_200_000);
+        assert_eq!(openai.total(), 1_300_000);
+        assert_eq!(
+            openai.view(),
+            UsageView {
+                uncached_input_tokens: 200_000,
+                cache_read_tokens: 1_000_000,
+                cache_write_tokens: 0,
+                output_tokens: 100_000,
+                total_prompt_tokens: 1_200_000,
+            }
+        );
+
+        // Edge case: provider reports cached_tokens > prompt_tokens; saturates safely to 0.
+        let saturated = TokenUsage::from_inclusive_prompt(50, 10, 80, 0);
+        assert_eq!(saturated.uncached_input_tokens(), 0);
+        assert_eq!(saturated.cache_read_tokens, 80);
+
+        // Exclusive provider (Anthropic): raw `input_tokens` already excludes cache read & write.
+        let anthropic = TokenUsage::from_exclusive_prompt(200_000, 100_000, 1_000_000, 50_000);
+        assert_eq!(anthropic.uncached_input_tokens(), 200_000);
+        assert_eq!(anthropic.cache_read_tokens, 1_000_000);
+        assert_eq!(anthropic.cache_write_tokens, 50_000);
+        assert_eq!(anthropic.total_prompt_tokens(), 1_250_000);
+        assert_eq!(anthropic.total(), 1_350_000);
+
+        // Checked integer MicroUsd math (zero float rounding error):
+        // input=$2.50/1M, output=$10.00/1M, cache_read=$0.25/1M, cache_write=$3.75/1M
+        let pricing = ModelPricing {
+            input_per_million: micros(2_500_000),
+            output_per_million: micros(10_000_000),
+            cache_read_per_million: micros(250_000),
+            cache_write_per_million: micros(3_750_000),
+        };
+        // For OpenAI: 0.2M * $2.50 + 0.1M * $10 + 1.0M * $0.25 = $0.50 + $1.00 + $0.25 = $1.75
+        assert_eq!(pricing.checked_estimate(openai), Ok(micros(1_750_000)));
+        assert_eq!(pricing.estimate(openai), micros(1_750_000));
+        // For Anthropic: + 0.05M * $3.75 = +$0.1875 => $1.9375
+        assert_eq!(pricing.checked_estimate(anthropic), Ok(micros(1_937_500)));
+
+        // Overflow is checked rather than silently wrapping.
+        let huge = TokenUsage::from_exclusive_prompt(u64::MAX, 0, 0, 0);
+        assert_eq!(pricing.checked_estimate(huge), Err(SpendError::Overflow));
+        assert_eq!(pricing.estimate(huge), MicroUsd::MAX);
     }
 }

@@ -84,13 +84,18 @@ fn replay_tool_arguments_string(arguments: &serde_json::Value) -> String {
 }
 
 fn classify_inline_sse_error(provider: &str, err_obj: &serde_json::Value) -> ProviderError {
-    let err_type = err_obj
+    let raw_type = err_obj
         .get("type")
-        .or_else(|| err_obj.get("status"))
-        .or_else(|| err_obj.get("code"))
         .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("error"));
+    let err_type = raw_type
+        .or_else(|| err_obj.get("status").and_then(|v| v.as_str()))
+        .or_else(|| err_obj.get("code").and_then(|v| v.as_str()))
         .unwrap_or("");
-    let numeric_code = err_obj.get("code").and_then(|v| v.as_u64());
+    let numeric_code = err_obj.get("code").and_then(|v| {
+        v.as_u64()
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+    });
     let raw_msg = err_obj
         .get("message")
         .and_then(|v| v.as_str())
@@ -146,7 +151,7 @@ fn classify_inline_sse_error(provider: &str, err_obj: &serde_json::Value) -> Pro
             Some(402) => ProviderErrorKind::BudgetExhausted,
             Some(401 | 403) => ProviderErrorKind::FatalAuthOrCredit,
             Some(429) => ProviderErrorKind::TransientRateLimit,
-            Some(400) => {
+            Some(400..=499) => {
                 if is_context_overflow {
                     ProviderErrorKind::ContextLengthExceeded
                 } else {
@@ -163,7 +168,11 @@ fn classify_inline_sse_error(provider: &str, err_obj: &serde_json::Value) -> Pro
                     ProviderErrorKind::TransientRateLimit
                 } else if lower_msg.contains("cybersecurity risk")
                     || lower_msg.contains("content policy")
+                    || lower_msg.contains("content_policy")
                     || lower_msg.contains("safety policy")
+                    || lower_msg.contains("safety filter")
+                    || lower_msg.contains("usage policy")
+                    || lower_msg.contains("policy violation")
                     || lower_msg.contains("invalid request")
                 {
                     ProviderErrorKind::MalformedResponse
@@ -255,6 +264,26 @@ pub(crate) fn validate_stream_completion(
             retry_after: None,
             safe_message: format!(
                 "provider stream ended prematurely in state {:?}",
+                machine.state()
+            ),
+        })
+    }
+}
+
+/// Validates completion of a live HTTP SSE stream, classifying unexpected EOF prior to
+/// the protocol sentinel as [`ProviderErrorKind::TransientUpstream`] so retry layers can recover.
+pub(crate) fn validate_live_stream_completion(
+    machine: &StateMachine<ProviderStreamMachine>,
+) -> Result<(), ProviderError> {
+    if *machine.state() == ProviderStreamState::Completed {
+        Ok(())
+    } else {
+        Err(ProviderError {
+            kind: ProviderErrorKind::TransientUpstream,
+            http_status: None,
+            retry_after: None,
+            safe_message: format!(
+                "provider stream ended unexpectedly before completion (state {:?})",
                 machine.state()
             ),
         })
@@ -2741,5 +2770,107 @@ mod tests {
             policy.delay_for_attempt(u32::MAX, None),
             Duration::from_secs(10)
         );
+
+        // 6. RetryingModelProvider recovers from 2 transient 503 / SSE errors / truncated EOFs
+        // before succeeding, and never retries HTTP 400 invalid_request_error or content policy.
+        struct TransientThenOk {
+            calls: AtomicUsize,
+        }
+        impl ModelProvider for TransientThenOk {
+            fn stream(&self, req: CompletionRequest) -> BoxStream<'static, StreamEvent> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    Box::pin(stream::iter(vec![
+                        StreamEvent::Start,
+                        StreamEvent::Error(ProviderError {
+                            kind: ProviderErrorKind::TransientUpstream,
+                            http_status: Some(503),
+                            retry_after: None,
+                            safe_message: "upstream 503".to_owned(),
+                        }),
+                    ]))
+                } else if n == 1 {
+                    // Unexpected EOF before Done/Error with no emitted payload deltas.
+                    Box::pin(stream::iter(vec![StreamEvent::Start]))
+                } else {
+                    Box::pin(stream::iter(vec![
+                        StreamEvent::Start,
+                        StreamEvent::TextDelta("recovered".to_owned()),
+                        StreamEvent::Done(CompletionResponse {
+                            content: vec![ContentBlock::text("recovered")],
+                            stop_reason: StopReason::Stop,
+                            usage: TokenUsage::default(),
+                            reported_cost: None,
+                            answering_provider: None,
+                            model_id: req.model_id,
+                        }),
+                    ]))
+                }
+            }
+        }
+        let recover_inner = Arc::new(TransientThenOk {
+            calls: AtomicUsize::new(0),
+        });
+        let recover_provider = RetryingModelProvider::from_arc(
+            Arc::clone(&recover_inner),
+            RetryPolicy::new(3).with_base_backoff(Duration::from_millis(1)),
+        );
+        let recovered = collect_completion(
+            &recover_provider,
+            base_request(WireProtocol::OpenAiCompletions, "gpt-4.1"),
+        )
+        .await
+        .expect("two transient failures before 200 must recover cleanly");
+        assert_eq!(recovered.content, vec![ContentBlock::text("recovered")]);
+        assert_eq!(recover_inner.calls.load(Ordering::SeqCst), 3);
+
+        // Inline SSE service_unavailable_error with generic `type: "error"` classifies as transient.
+        let sse_503 = classify_inline_sse_error(
+            "OpenAI",
+            &serde_json::json!({
+                "type": "error",
+                "code": "service_unavailable_error",
+                "message": "The server is temporarily unable to service your request."
+            }),
+        );
+        assert_eq!(sse_503.kind, ProviderErrorKind::TransientUpstream);
+        assert!(sse_503.is_retryable());
+
+        // HTTP 400 / content policy refusal is never retried.
+        struct NonRetryable400 {
+            calls: AtomicUsize,
+        }
+        impl ModelProvider for NonRetryable400 {
+            fn stream(&self, _req: CompletionRequest) -> BoxStream<'static, StreamEvent> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let err = classify_inline_sse_error(
+                    "OpenAI",
+                    &serde_json::json!({
+                        "type": "error",
+                        "code": 400,
+                        "message": "content policy violation: request refused"
+                    }),
+                );
+                Box::pin(stream::iter(vec![
+                    StreamEvent::Start,
+                    StreamEvent::Error(err),
+                ]))
+            }
+        }
+        let no_retry_inner = Arc::new(NonRetryable400 {
+            calls: AtomicUsize::new(0),
+        });
+        let no_retry_provider = RetryingModelProvider::from_arc(
+            Arc::clone(&no_retry_inner),
+            RetryPolicy::new(3).with_base_backoff(Duration::from_millis(1)),
+        );
+        let err400 = collect_completion(
+            &no_retry_provider,
+            base_request(WireProtocol::OpenAiCompletions, "gpt-4.1"),
+        )
+        .await
+        .expect_err("400 content-policy refusal must not succeed");
+        assert!(!err400.is_retryable());
+        assert_eq!(no_retry_inner.calls.load(Ordering::SeqCst), 1);
     }
 }

@@ -318,11 +318,16 @@ impl ProviderError {
     /// Returns `true` when this failure is a transient rate-limit or upstream error safe to retry
     /// before payload chunks have been delivered.
     ///
-    /// HTTP `404` responses, authentication/credit errors, budget exhaustion, residency refusals,
-    /// context overflows, malformed payloads, and cancellations are never retryable.
+    /// Client `4xx` responses (other than `408 Request Timeout` and `429 Too Many Requests`),
+    /// authentication/credit errors, budget exhaustion, residency refusals, context overflows,
+    /// malformed payloads, and cancellations are never retryable.
     #[must_use]
     pub const fn is_retryable(&self) -> bool {
-        if matches!(self.http_status, Some(404)) {
+        if let Some(status) = self.http_status
+            && matches!(status, 400..=499)
+            && status != 408
+            && status != 429
+        {
             return false;
         }
         matches!(
@@ -1149,55 +1154,12 @@ async fn execute_openai_chat_completion(
             safe_message: err.into_message(),
         })?;
 
-    if status == 402 {
-        return Err(ProviderError {
-            kind: ProviderErrorKind::BudgetExhausted,
-            http_status: Some(status),
-            retry_after: None,
-            safe_message: "upstream or gateway budget exhausted (HTTP 402)".to_owned(),
-        });
-    }
-    if status == 401 || status == 403 {
-        return Err(ProviderError {
-            kind: ProviderErrorKind::FatalAuthOrCredit,
-            http_status: Some(status),
-            retry_after: None,
-            safe_message: format!("upstream rejected request with HTTP {status}"),
-        });
-    }
-    if status == 429 {
-        return Err(ProviderError {
-            kind: ProviderErrorKind::TransientRateLimit,
-            http_status: Some(status),
-            retry_after: Some(Duration::from_secs(2)),
-            safe_message: "upstream rate limit (HTTP 429)".to_owned(),
-        });
-    }
     if !(200..300).contains(&status) {
-        if let Ok(err_json) = serde_json::from_slice::<serde_json::Value>(&resp_body)
-            && err_json.get("error").and_then(|v| v.as_str())
-                == Some("policy_violation_outside_residency")
-        {
-            let msg = err_json
-                .get("message")
-                .and_then(|v| v.as_str())
-                .unwrap_or("gateway refused response outside residency policy")
-                .to_owned();
-            return Err(ProviderError {
-                kind: ProviderErrorKind::PolicyViolationOutsideResidency {
-                    provider: "<gateway>".to_owned(),
-                },
-                http_status: Some(status),
-                retry_after: None,
-                safe_message: msg,
-            });
-        }
-        return Err(ProviderError {
-            kind: ProviderErrorKind::TransientUpstream,
-            http_status: Some(status),
-            retry_after: None,
-            safe_message: format!("upstream returned HTTP {status}"),
-        });
+        return Err(crate::transports::classify_http_error(
+            status,
+            &_resp_headers,
+            &resp_body,
+        ));
     }
 
     let json: serde_json::Value =
@@ -1274,15 +1236,14 @@ async fn execute_openai_chat_completion(
         .pointer("/usage/prompt_tokens")
         .and_then(|v| v.as_u64())
         .unwrap_or(0);
-    let usage = TokenUsage {
-        input_tokens: raw_prompt_tokens.saturating_sub(cache_read_tokens),
-        output_tokens: json
-            .pointer("/usage/completion_tokens")
+    let usage = TokenUsage::from_inclusive_prompt(
+        raw_prompt_tokens,
+        json.pointer("/usage/completion_tokens")
             .and_then(|v| v.as_u64())
             .unwrap_or(0),
         cache_read_tokens,
-        cache_write_tokens: 0,
-    };
+        0,
+    );
     let reported_cost = json
         .pointer("/usage/cost")
         .and_then(|v| v.as_f64())
@@ -1443,11 +1404,17 @@ mod tests {
         };
 
         use futures_util::StreamExt;
-        for (status, expected_kind) in [
-            (402u16, ProviderErrorKind::BudgetExhausted),
-            (401u16, ProviderErrorKind::FatalAuthOrCredit),
-            (403u16, ProviderErrorKind::FatalAuthOrCredit),
-            (429u16, ProviderErrorKind::TransientRateLimit),
+        for (status, expected_kind, expected_retryable) in [
+            (400u16, ProviderErrorKind::MalformedResponse, false),
+            (402u16, ProviderErrorKind::BudgetExhausted, false),
+            (401u16, ProviderErrorKind::FatalAuthOrCredit, false),
+            (403u16, ProviderErrorKind::FatalAuthOrCredit, false),
+            (404u16, ProviderErrorKind::MalformedResponse, false),
+            (429u16, ProviderErrorKind::TransientRateLimit, true),
+            (502u16, ProviderErrorKind::TransientUpstream, true),
+            (503u16, ProviderErrorKind::TransientUpstream, true),
+            (504u16, ProviderErrorKind::TransientUpstream, true),
+            (529u16, ProviderErrorKind::TransientUpstream, true),
         ] {
             mode.store(status, std::sync::atomic::Ordering::SeqCst);
             let events: Vec<StreamEvent> = provider.stream(make_req()).collect().await;
@@ -1456,7 +1423,42 @@ mod tests {
             };
             assert_eq!(err.kind, expected_kind, "wrong kind for HTTP {status}");
             assert_eq!(err.http_status, Some(status));
+            assert_eq!(
+                err.is_retryable(),
+                expected_retryable,
+                "wrong retryability for HTTP {status}"
+            );
         }
         srv.abort();
+    }
+
+    #[test]
+    fn provider_error_is_retryable_rejects_client_4xx_and_allows_408_429_5xx() {
+        for status in [400u16, 401, 402, 403, 404, 422] {
+            let err = ProviderError {
+                kind: ProviderErrorKind::TransientUpstream,
+                http_status: Some(status),
+                retry_after: None,
+                safe_message: format!("HTTP {status}"),
+            };
+            assert!(!err.is_retryable(), "4xx status {status} must not retry");
+        }
+        for (kind, status) in [
+            (ProviderErrorKind::TransientRateLimit, Some(429u16)),
+            (ProviderErrorKind::TransientUpstream, Some(408u16)),
+            (ProviderErrorKind::TransientUpstream, Some(502u16)),
+            (ProviderErrorKind::TransientUpstream, Some(503u16)),
+            (ProviderErrorKind::TransientUpstream, Some(504u16)),
+            (ProviderErrorKind::TransientUpstream, Some(529u16)),
+            (ProviderErrorKind::TransientUpstream, None),
+        ] {
+            let err = ProviderError {
+                kind: kind.clone(),
+                http_status: status,
+                retry_after: None,
+                safe_message: "transient".to_owned(),
+            };
+            assert!(err.is_retryable(), "{kind:?} ({status:?}) must retry");
+        }
     }
 }

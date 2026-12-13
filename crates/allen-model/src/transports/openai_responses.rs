@@ -4,7 +4,8 @@ use super::{
     ProviderStreamEvent, ProviderStreamMachine, SseFrameDecoder, classify_inline_sse_error,
     next_chunk_or_closed, normalize_direct_openai_model_id,
     openai_model_disallows_custom_temperature, parse_sse_frames, parse_tool_arguments_json,
-    record_residency_halt, replay_tool_arguments_string, validate_stream_completion,
+    record_residency_halt, replay_tool_arguments_string, validate_live_stream_completion,
+    validate_stream_completion,
 };
 use crate::provider::{
     CompletionRequest, CompletionResponse, ProviderError, ProviderErrorKind, ProviderRegistry,
@@ -28,12 +29,8 @@ fn parse_openai_responses_usage(u: &serde_json::Value) -> TokenUsage {
         .and_then(|v| v.as_u64())
         .unwrap_or(0);
     let raw_input_tokens = u.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
-    TokenUsage {
-        input_tokens: raw_input_tokens.saturating_sub(cache_read_tokens),
-        output_tokens: u.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
-        cache_read_tokens,
-        cache_write_tokens: 0,
-    }
+    let output_tokens = u.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+    TokenUsage::from_inclusive_prompt(raw_input_tokens, output_tokens, cache_read_tokens, 0)
 }
 
 pub(super) async fn stream_openai_responses_live(
@@ -112,6 +109,19 @@ pub(super) async fn stream_openai_responses_live(
                     return;
                 }
             };
+            if let Some(err_obj) = val
+                .pointer("/response/error")
+                .or_else(|| val.get("error"))
+                .filter(|v| !v.is_null())
+            {
+                let _ = tx
+                    .send(StreamEvent::Error(classify_inline_sse_error(
+                        "OpenAI Responses",
+                        err_obj,
+                    )))
+                    .await;
+                return;
+            }
             let event_type = ev_name
                 .as_deref()
                 .or_else(|| val.get("type").and_then(|v| v.as_str()))
@@ -290,7 +300,7 @@ pub(super) async fn stream_openai_responses_live(
         }
     }
 
-    if let Err(err) = validate_stream_completion(&fsm) {
+    if let Err(err) = validate_live_stream_completion(&fsm) {
         let _ = tx.send(StreamEvent::Error(err)).await;
         return;
     }
@@ -748,6 +758,13 @@ pub(crate) fn parse_openai_responses_sse(
             retry_after: None,
             safe_message: format!("invalid OpenAI Responses SSE chunk: {e}"),
         })?;
+        if let Some(err_obj) = val
+            .pointer("/response/error")
+            .or_else(|| val.get("error"))
+            .filter(|v| !v.is_null())
+        {
+            return Err(classify_inline_sse_error("OpenAI Responses", err_obj));
+        }
         let event_type = ev_name
             .as_deref()
             .or_else(|| val.get("type").and_then(|v| v.as_str()))

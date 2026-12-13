@@ -3,7 +3,7 @@
 use super::{
     ProviderStreamEvent, ProviderStreamMachine, SseFrameDecoder, classify_inline_sse_error,
     next_chunk_or_closed, parse_sse_frames, parse_tool_arguments_json, record_residency_halt,
-    replay_tool_arguments_object, validate_stream_completion,
+    replay_tool_arguments_object, validate_live_stream_completion, validate_stream_completion,
 };
 use crate::provider::{
     CompletionRequest, CompletionResponse, ProviderError, ProviderErrorKind, ProviderRegistry,
@@ -114,16 +114,16 @@ pub(super) async fn stream_anthropic_live(
                         model_id = m.to_owned();
                     }
                     if let Some(u) = val.pointer("/message/usage") {
-                        usage.input_tokens =
-                            u.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
-                        usage.cache_read_tokens = u
-                            .get("cache_read_input_tokens")
-                            .and_then(|v| v.as_u64())
-                            .unwrap_or(0);
-                        usage.cache_write_tokens = u
-                            .get("cache_creation_input_tokens")
-                            .and_then(|v| v.as_u64())
-                            .unwrap_or(0);
+                        usage = TokenUsage::from_exclusive_prompt(
+                            u.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
+                            usage.output_tokens,
+                            u.get("cache_read_input_tokens")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0),
+                            u.get("cache_creation_input_tokens")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0),
+                        );
                     }
                 }
                 "content_block_start" => {
@@ -274,7 +274,7 @@ pub(super) async fn stream_anthropic_live(
         }
     }
 
-    if let Err(err) = validate_stream_completion(&fsm) {
+    if let Err(err) = validate_live_stream_completion(&fsm) {
         let _ = tx.send(StreamEvent::Error(err)).await;
         return;
     }
@@ -517,16 +517,16 @@ pub(crate) fn parse_anthropic_sse(
                     m.clone_into(&mut model_id);
                 }
                 if let Some(u) = val.pointer("/message/usage") {
-                    usage.input_tokens =
-                        u.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
-                    usage.cache_read_tokens = u
-                        .get("cache_read_input_tokens")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0);
-                    usage.cache_write_tokens = u
-                        .get("cache_creation_input_tokens")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0);
+                    usage = TokenUsage::from_exclusive_prompt(
+                        u.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
+                        usage.output_tokens,
+                        u.get("cache_read_input_tokens")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0),
+                        u.get("cache_creation_input_tokens")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0),
+                    );
                 }
             }
             "content_block_start" => {

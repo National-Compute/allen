@@ -230,6 +230,10 @@ pub mod tools;
 pub mod turn_fsm;
 pub mod web_tools;
 
+pub use compaction::{
+    PrefixStabilityOptions, PrefixStabilitySummary, assert_prefix_stable,
+    assert_prefix_stable_with_options, prefix_sha256,
+};
 pub use decide::{
     DecisionAnswer, DecisionError, DecisionOptions, DecisionQuestion, DecisionRequest,
     DecisionResult, SharedSpendLedger, SpendReservation, SpendReservationError, decide,

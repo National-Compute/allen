@@ -1397,4 +1397,89 @@ mod tests {
         assert!(!non_interactive.contains("Do not use `bash`"));
         assert!(non_interactive.contains("never call `read_skill` for unlisted names"));
     }
+
+    #[test]
+    fn harness_prefix_cache_invariance_verifies_tail_turn_meter_and_rejects_prefix_mutation() {
+        use crate::prelude::{
+            PrefixStabilityOptions, assert_prefix_stable, assert_prefix_stable_with_options,
+            prefix_sha256,
+        };
+        use allen_model::provider::{
+            CompletionRequest, Message, ProviderPolicy, Role, WireProtocol,
+        };
+        use allen_types::session::{ContentBlock, ThinkingLevel};
+
+        let system_prompt =
+            build_stable_system_prompt(SessionMode::Code, false, &["read".to_owned()]);
+        let sys_msg = Message {
+            role: Role::System,
+            content: vec![ContentBlock::text(system_prompt)],
+        };
+        let user_msg = Message {
+            role: Role::User,
+            content: vec![ContentBlock::text("Inspect src/lib.rs.")],
+        };
+        let asst_msg = Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::text("Reading src/lib.rs next.")],
+        };
+
+        let make_req = |turn: usize, messages: Vec<Message>| CompletionRequest {
+            request_id: format!("req_{turn}"),
+            session_id: Some("sess:harness-prefix".to_owned()),
+            model_id: "claude-sonnet-4-5".to_owned(),
+            protocol: WireProtocol::AnthropicMessages,
+            messages,
+            tools: Vec::new(),
+            max_output_tokens: None,
+            temperature: None,
+            thinking_level: ThinkingLevel::Off,
+            response_format: None,
+            policy: ProviderPolicy::default(),
+        };
+
+        let tail = |turn: usize| Message {
+            role: Role::User,
+            content: vec![ContentBlock::text(format!("[turn-meter: turn={turn}]"))],
+        };
+
+        let req_0 = make_req(1, vec![sys_msg.clone(), user_msg.clone(), tail(1)]);
+        let req_1 = make_req(
+            2,
+            vec![sys_msg.clone(), user_msg.clone(), asst_msg.clone(), tail(2)],
+        );
+        assert_eq!(
+            prefix_sha256(&req_0.messages[..2], &req_0.tools).unwrap(),
+            prefix_sha256(&req_1.messages[..2], &req_1.tools).unwrap()
+        );
+        let summary = assert_prefix_stable_with_options(
+            &[req_0, req_1.clone()],
+            PrefixStabilityOptions {
+                trailing_volatile_messages: 1,
+                allow_compaction_epochs: false,
+            },
+        );
+        assert_eq!(summary.epoch_count, 1);
+
+        let stable_only = vec![
+            make_req(1, vec![sys_msg.clone(), user_msg]),
+            make_req(
+                2,
+                vec![
+                    sys_msg,
+                    Message {
+                        role: Role::User,
+                        content: vec![ContentBlock::text("mutated")],
+                    },
+                    asst_msg,
+                ],
+            ),
+        ];
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = assert_prefix_stable(&stable_only);
+            }))
+            .is_err()
+        );
+    }
 }
