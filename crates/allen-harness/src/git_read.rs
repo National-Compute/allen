@@ -813,60 +813,87 @@ pub struct GithubReadTool {
 
 impl GithubReadTool {
     /// Creates a [`GithubReadTool`] backed by `repos` (canonical repository roots keyed by mount slug).
+    ///
+    /// When `repos` holds a single repository, the optional `repo` parameter is omitted from the
+    /// advertised JSON schema to keep tool declarations compact while still accepting explicit
+    /// single-repo targeting at runtime.
     #[must_use]
     pub fn new(repos: BTreeMap<String, PathBuf>) -> Self {
+        let mut props = serde_json::Map::new();
+        props.insert(
+            "action".to_owned(),
+            json!({
+                "type": "string",
+                "enum": [
+                    "repo_info",
+                    "pr_list",
+                    "pr_view",
+                    "pr_checks",
+                    "ci_runs",
+                    "ci_run_view",
+                    "releases",
+                    "issue_list",
+                    "issue_view",
+                    "issue_comments"
+                ],
+                "description": "Read-only GitHub query."
+            }),
+        );
+        if repos.len() != 1 {
+            props.insert(
+                "repo".to_owned(),
+                json!({
+                    "type": "string",
+                    "description": "Mounted repository slug."
+                }),
+            );
+        }
+        props.insert(
+            "state".to_owned(),
+            json!({
+                "type": "string",
+                "enum": ["open", "closed", "merged", "all"],
+                "description": "Filter for pr_list/issue_list (default: open)."
+            }),
+        );
+        props.insert(
+            "limit".to_owned(),
+            json!({
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 30,
+                "description": "Max items (1-30)."
+            }),
+        );
+        props.insert(
+            "number".to_owned(),
+            json!({
+                "type": "integer",
+                "minimum": 1,
+                "description": "PR or issue number."
+            }),
+        );
+        props.insert(
+            "run_id".to_owned(),
+            json!({
+                "type": "integer",
+                "minimum": 1,
+                "description": "Workflow run ID (for ci_run_view)."
+            }),
+        );
+        props.insert(
+            "branch".to_owned(),
+            json!({
+                "type": "string",
+                "description": "Branch filter (for ci_runs)."
+            }),
+        );
         let decl = ToolDeclaration {
             name: GITHUB_READ_TOOL_NAME.to_owned(),
-            description: "Strictly read-only live GitHub repository inspection via `gh`: repository metadata (repo_info), pull requests (pr_list, pr_view), PR CI checks (pr_checks), GitHub Actions workflow runs and jobs (ci_runs, ci_run_view), releases (releases), and issues (issue_list, issue_view, issue_comments).".to_owned(),
+            description: "Read-only GitHub inspection via `gh` (repo_info, pr_list/view/checks, ci_runs/view, releases, issue_list/view/comments).".to_owned(),
             parameters: json!({
                 "type": "object",
-                "properties": {
-                    "action": {
-                        "type": "string",
-                        "enum": [
-                            "repo_info",
-                            "pr_list",
-                            "pr_view",
-                            "pr_checks",
-                            "ci_runs",
-                            "ci_run_view",
-                            "releases",
-                            "issue_list",
-                            "issue_view",
-                            "issue_comments"
-                        ],
-                        "description": "Read-only GitHub query to perform."
-                    },
-                    "repo": {
-                        "type": "string",
-                        "description": "Mounted repository slug. Optional when exactly one Git repository is mounted; required when multiple repositories are mounted."
-                    },
-                    "state": {
-                        "type": "string",
-                        "enum": ["open", "closed", "merged", "all"],
-                        "description": "State filter for 'pr_list' ('open', 'closed', 'merged', 'all') or 'issue_list' ('open', 'closed', 'all'); defaults to 'open'."
-                    },
-                    "limit": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": 30,
-                        "description": "Result cap ('pr_list' and 'issue_list': 1..=30 default 15; 'ci_runs': 1..=25 default 15; 'releases': 1..=15 default 10)."
-                    },
-                    "number": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "description": "Positive pull request or issue number (required for 'pr_view', 'pr_checks', 'issue_view', and 'issue_comments')."
-                    },
-                    "run_id": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "description": "Positive GitHub Actions workflow run ID (required for 'ci_run_view')."
-                    },
-                    "branch": {
-                        "type": "string",
-                        "description": "Optional branch filter for 'ci_runs'."
-                    }
-                },
+                "properties": props,
                 "required": ["action"],
                 "additionalProperties": false
             }),
@@ -1231,47 +1258,70 @@ pub struct GithubWriteTool {
 }
 
 impl GithubWriteTool {
-    fn make_decl_and_ident() -> (ToolDeclaration, ToolIdentity) {
+    fn make_decl_and_ident(include_repo_param: bool) -> (ToolDeclaration, ToolIdentity) {
+        let mut props = serde_json::Map::new();
+        props.insert(
+            "action".to_owned(),
+            json!({
+                "type": "string",
+                "enum": ["issue_create", "issue_edit", "issue_comment", "pr_comment"],
+                "description": "GitHub write operation."
+            }),
+        );
+        if include_repo_param {
+            props.insert(
+                "repo".to_owned(),
+                json!({
+                    "type": "string",
+                    "description": "Mounted repository slug."
+                }),
+            );
+        }
+        props.insert(
+            "number".to_owned(),
+            json!({
+                "type": "integer",
+                "minimum": 1,
+                "description": "Issue or PR number (for edit/comment)."
+            }),
+        );
+        props.insert(
+            "title".to_owned(),
+            json!({
+                "type": "string",
+                "description": "Issue title (for issue_create/issue_edit)."
+            }),
+        );
+        props.insert(
+            "body".to_owned(),
+            json!({
+                "type": "string",
+                "description": "Markdown body."
+            }),
+        );
+        props.insert(
+            "state".to_owned(),
+            json!({
+                "type": "string",
+                "enum": ["open", "closed"],
+                "description": "Issue state (for issue_edit)."
+            }),
+        );
+        props.insert(
+            "labels".to_owned(),
+            json!({
+                "type": "array",
+                "items": { "type": "string" },
+                "maxItems": MAX_LABELS,
+                "description": "Issue labels."
+            }),
+        );
         let decl = ToolDeclaration {
             name: GITHUB_WRITE_TOOL_NAME.to_owned(),
-            description: "Create or edit GitHub issues and comment on issues or pull requests (`issue_create`, `issue_edit`, `issue_comment`, `pr_comment`). Private repositories execute directly via `gh`; public repositories delegate to the configured approval gate.".to_owned(),
+            description: "Create/edit GitHub issues or comment on issues/PRs via `gh` (direct on private repos; approval gate on public repos).".to_owned(),
             parameters: json!({
                 "type": "object",
-                "properties": {
-                    "action": {
-                        "type": "string",
-                        "enum": ["issue_create", "issue_edit", "issue_comment", "pr_comment"],
-                        "description": "GitHub write operation to perform or queue for approval."
-                    },
-                    "repo": {
-                        "type": "string",
-                        "description": "Mounted repository slug. Optional when one repository is mounted; required when multiple are mounted."
-                    },
-                    "number": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "description": "Positive issue or pull request number (required for 'issue_edit', 'issue_comment', and 'pr_comment')."
-                    },
-                    "title": {
-                        "type": "string",
-                        "description": "Single-line issue title (required for 'issue_create', optional for 'issue_edit')."
-                    },
-                    "body": {
-                        "type": "string",
-                        "description": "Markdown body text (required for 'issue_comment' and 'pr_comment'; optional for 'issue_create' and 'issue_edit')."
-                    },
-                    "state": {
-                        "type": "string",
-                        "enum": ["open", "closed"],
-                        "description": "Issue state transition for 'issue_edit' ('open' or 'closed')."
-                    },
-                    "labels": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "maxItems": MAX_LABELS,
-                        "description": "Optional list of issue label names for 'issue_create' or 'issue_edit'."
-                    }
-                },
+                "properties": props,
                 "required": ["action"],
                 "additionalProperties": false
             }),
@@ -1289,7 +1339,7 @@ impl GithubWriteTool {
     /// (public repositories will fail closed unless [`Self::new_with_public_write_gate`] supplies one).
     #[must_use]
     pub fn new(repos: BTreeMap<String, RepoWriteMeta>) -> Self {
-        let (decl, ident) = Self::make_decl_and_ident();
+        let (decl, ident) = Self::make_decl_and_ident(repos.len() != 1);
         Self {
             repos: Arc::new(repos),
             public_write_gate: None,
@@ -1304,7 +1354,7 @@ impl GithubWriteTool {
         repos: BTreeMap<String, RepoWriteMeta>,
         gate: Arc<dyn PublicRepoWriteGate>,
     ) -> Self {
-        let (decl, ident) = Self::make_decl_and_ident();
+        let (decl, ident) = Self::make_decl_and_ident(repos.len() != 1);
         Self {
             repos: Arc::new(repos),
             public_write_gate: Some(gate),
@@ -2990,6 +3040,75 @@ mod tests {
         assert_eq!(
             recorded[0].body.as_deref(),
             Some("Looks solid once tests pass.")
+        );
+    }
+
+    #[test]
+    fn github_tools_omit_repo_property_in_single_repo_schema_and_include_for_multi_repo() {
+        let mut single_read = BTreeMap::new();
+        single_read.insert("alpha".to_owned(), PathBuf::from("/tmp/alpha"));
+        let read_single = GithubReadTool::new(single_read.clone());
+        let read_single_props = read_single.declaration().parameters["properties"]
+            .as_object()
+            .expect("properties object");
+        assert!(
+            !read_single_props.contains_key("repo"),
+            "single-repo github_read should omit `repo` from schema"
+        );
+        // Explicit `repo` still validates at runtime for backwards compatibility.
+        assert!(
+            read_single
+                .describe(&json!({ "action": "pr_list", "repo": "alpha" }))
+                .is_ok()
+        );
+
+        let mut multi_read = single_read;
+        multi_read.insert("beta".to_owned(), PathBuf::from("/tmp/beta"));
+        let read_multi = GithubReadTool::new(multi_read);
+        let read_multi_props = read_multi.declaration().parameters["properties"]
+            .as_object()
+            .expect("properties object");
+        assert!(
+            read_multi_props.contains_key("repo"),
+            "multi-repo github_read should advertise `repo` in schema"
+        );
+
+        let mut single_write = BTreeMap::new();
+        single_write.insert(
+            "alpha".to_owned(),
+            RepoWriteMeta {
+                root: PathBuf::from("/tmp/alpha"),
+                repo_id: "repo:alpha".to_owned(),
+                label: "Alpha".to_owned(),
+                is_public: false,
+            },
+        );
+        let write_single = GithubWriteTool::new(single_write.clone());
+        let write_single_props = write_single.declaration().parameters["properties"]
+            .as_object()
+            .expect("properties object");
+        assert!(
+            !write_single_props.contains_key("repo"),
+            "single-repo github_write should omit `repo` from schema"
+        );
+
+        let mut multi_write = single_write;
+        multi_write.insert(
+            "beta".to_owned(),
+            RepoWriteMeta {
+                root: PathBuf::from("/tmp/beta"),
+                repo_id: "repo:beta".to_owned(),
+                label: "Beta".to_owned(),
+                is_public: false,
+            },
+        );
+        let write_multi = GithubWriteTool::new(multi_write);
+        let write_multi_props = write_multi.declaration().parameters["properties"]
+            .as_object()
+            .expect("properties object");
+        assert!(
+            write_multi_props.contains_key("repo"),
+            "multi-repo github_write should advertise `repo` in schema"
         );
     }
 }

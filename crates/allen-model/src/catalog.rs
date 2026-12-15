@@ -463,8 +463,10 @@ pub const OPENROUTER_PARETO_FRONTIER_MODEL_IDS: &[&str] = &[
     "anthropic/claude-opus-5.5",
     "anthropic/claude-sonnet-5.5",
     "anthropic/claude-haiku-5.5",
-    "openai/gpt-6.2-astra",
+    "openai/gpt-6.3-astra",
     "openai/gpt-6.2-sol",
+    "openai/gpt-6.1-terra",
+    "openai/gpt-6-luna",
     "google/gemini-4-neon",
     "google/gemini-4-hydrogen",
     "x-ai/grok-4.7",
@@ -472,7 +474,7 @@ pub const OPENROUTER_PARETO_FRONTIER_MODEL_IDS: &[&str] = &[
 
 /// Open-weight Pareto-frontier OpenRouter model identifiers shown by default.
 pub const OPENROUTER_PARETO_OPEN_WEIGHT_MODEL_IDS: &[&str] = &[
-    "deepseek/deepseek-v4.1-flash-1017",
+    "deepseek/deepseek-v4.1-flash-1214",
     "deepseek/deepseek-v4-pro-0813",
     "z-ai/glm-5.4",
     "z-ai/glm-5.3-flash",
@@ -485,12 +487,14 @@ pub const OPENROUTER_PARETO_DEFAULT_MODEL_IDS: &[&str] = &[
     "anthropic/claude-opus-5.5",
     "anthropic/claude-sonnet-5.5",
     "anthropic/claude-haiku-5.5",
-    "openai/gpt-6.2-astra",
+    "openai/gpt-6.3-astra",
     "openai/gpt-6.2-sol",
+    "openai/gpt-6.1-terra",
+    "openai/gpt-6-luna",
     "google/gemini-4-neon",
     "google/gemini-4-hydrogen",
     "x-ai/grok-4.7",
-    "deepseek/deepseek-v4.1-flash-1017",
+    "deepseek/deepseek-v4.1-flash-1214",
     "deepseek/deepseek-v4-pro-0813",
     "z-ai/glm-5.4",
     "z-ai/glm-5.3-flash",
@@ -634,8 +638,8 @@ pub fn builtin_fallback_models(provider: NativeProviderId) -> Vec<CatalogModelRe
             ),
             make_record(
                 spec,
-                "openai/gpt-6.2-astra",
-                "OpenAI: GPT-6.2 Astra",
+                "openai/gpt-6.3-astra",
+                "OpenAI: GPT-6.3 Astra",
                 true,
                 true,
                 CatalogModelCost {
@@ -658,6 +662,36 @@ pub fn builtin_fallback_models(provider: NativeProviderId) -> Vec<CatalogModelRe
                     output: 10.0,
                     cache_read: 0.1,
                     cache_write: 2.5,
+                },
+                1_050_000,
+                128_000,
+            ),
+            make_record(
+                spec,
+                "openai/gpt-6.1-terra",
+                "OpenAI: GPT-6.1 Terra",
+                true,
+                true,
+                CatalogModelCost {
+                    input: 1.0,
+                    output: 5.0,
+                    cache_read: 0.05,
+                    cache_write: 1.25,
+                },
+                1_050_000,
+                128_000,
+            ),
+            make_record(
+                spec,
+                "openai/gpt-6-luna",
+                "OpenAI: GPT-6 Luna",
+                true,
+                true,
+                CatalogModelCost {
+                    input: 0.1,
+                    output: 0.5,
+                    cache_read: 0.01,
+                    cache_write: 0.125,
                 },
                 1_050_000,
                 128_000,
@@ -709,18 +743,18 @@ pub fn builtin_fallback_models(provider: NativeProviderId) -> Vec<CatalogModelRe
             ),
             make_record(
                 spec,
-                "deepseek/deepseek-v4.1-flash-1017",
-                "DeepSeek: DeepSeek V4.1 Flash 1017",
+                "deepseek/deepseek-v4.1-flash-1214",
+                "DeepSeek: DeepSeek V4.1 Flash 1214",
                 true,
                 true,
                 CatalogModelCost {
-                    input: 0.02,
-                    output: 0.2,
-                    cache_read: 0.001,
+                    input: 0.08,
+                    output: 0.1,
+                    cache_read: 0.006,
                     cache_write: 0.0,
                 },
                 1_048_576,
-                384_000,
+                943_718,
             ),
             make_record(
                 spec,
@@ -729,9 +763,9 @@ pub fn builtin_fallback_models(provider: NativeProviderId) -> Vec<CatalogModelRe
                 true,
                 false,
                 CatalogModelCost {
-                    input: 0.1259,
-                    output: 4.4,
-                    cache_read: 0.13,
+                    input: 0.55,
+                    output: 2.0,
+                    cache_read: 0.3,
                     cache_write: 0.0,
                 },
                 1_048_576,
@@ -759,13 +793,13 @@ pub fn builtin_fallback_models(provider: NativeProviderId) -> Vec<CatalogModelRe
                 true,
                 true,
                 CatalogModelCost {
-                    input: 0.0356,
-                    output: 0.0784,
-                    cache_read: 0.03,
+                    input: 0.042,
+                    output: 0.184,
+                    cache_read: 0.041,
                     cache_write: 0.0,
                 },
                 1_048_576,
-                131_072,
+                943_718,
             ),
             make_record(
                 spec,
@@ -789,16 +823,61 @@ pub fn builtin_fallback_models(provider: NativeProviderId) -> Vec<CatalogModelRe
                 true,
                 true,
                 CatalogModelCost {
-                    input: 0.253,
+                    input: 0.21,
                     output: 8.1,
                     cache_read: 0.18,
                     cache_write: 0.0,
                 },
                 1_048_576,
-                943_718,
+                693_000,
             ),
         ],
         NativeProviderId::Anthropic => vec![
+            make_record(
+                spec,
+                "claude-opus-5-5",
+                "Claude Opus 5.5",
+                true,
+                true,
+                CatalogModelCost {
+                    input: 4.0,
+                    output: 20.0,
+                    cache_read: 0.2,
+                    cache_write: 5.0,
+                },
+                1_000_000,
+                128_000,
+            ),
+            make_record(
+                spec,
+                "claude-sonnet-5-5",
+                "Claude Sonnet 5.5",
+                true,
+                true,
+                CatalogModelCost {
+                    input: 2.0,
+                    output: 10.0,
+                    cache_read: 0.1,
+                    cache_write: 2.5,
+                },
+                1_000_000,
+                128_000,
+            ),
+            make_record(
+                spec,
+                "claude-haiku-5-5",
+                "Claude Haiku 5.5",
+                true,
+                true,
+                CatalogModelCost {
+                    input: 0.1,
+                    output: 0.5,
+                    cache_read: 0.01,
+                    cache_write: 0.125,
+                },
+                1_000_000,
+                128_000,
+            ),
             make_record(
                 spec,
                 "claude-sonnet-4-5",
@@ -848,6 +927,36 @@ pub fn builtin_fallback_models(provider: NativeProviderId) -> Vec<CatalogModelRe
         NativeProviderId::Google => vec![
             make_record(
                 spec,
+                "gemini-4-neon",
+                "Gemini 4 Neon",
+                true,
+                true,
+                CatalogModelCost {
+                    input: 3.0,
+                    output: 15.0,
+                    cache_read: 0.15,
+                    cache_write: 0.083333,
+                },
+                1_048_576,
+                943_718,
+            ),
+            make_record(
+                spec,
+                "gemini-4-hydrogen",
+                "Gemini 4 Hydrogen",
+                true,
+                true,
+                CatalogModelCost {
+                    input: 1.5,
+                    output: 7.5,
+                    cache_read: 0.075,
+                    cache_write: 0.083333,
+                },
+                1_048_576,
+                943_718,
+            ),
+            make_record(
+                spec,
                 "gemini-2.5-pro",
                 "Gemini 2.5 Pro",
                 true,
@@ -878,6 +987,66 @@ pub fn builtin_fallback_models(provider: NativeProviderId) -> Vec<CatalogModelRe
             ),
         ],
         NativeProviderId::OpenAi => vec![
+            make_record(
+                spec,
+                "gpt-6.3-astra",
+                "GPT-6.3 Astra",
+                true,
+                true,
+                CatalogModelCost {
+                    input: 8.0,
+                    output: 40.0,
+                    cache_read: 0.4,
+                    cache_write: 10.0,
+                },
+                1_050_000,
+                128_000,
+            ),
+            make_record(
+                spec,
+                "gpt-6.2-sol",
+                "GPT-6.2 Sol",
+                true,
+                true,
+                CatalogModelCost {
+                    input: 2.0,
+                    output: 10.0,
+                    cache_read: 0.1,
+                    cache_write: 2.5,
+                },
+                1_050_000,
+                128_000,
+            ),
+            make_record(
+                spec,
+                "gpt-6.1-terra",
+                "GPT-6.1 Terra",
+                true,
+                true,
+                CatalogModelCost {
+                    input: 1.0,
+                    output: 5.0,
+                    cache_read: 0.05,
+                    cache_write: 1.25,
+                },
+                1_050_000,
+                128_000,
+            ),
+            make_record(
+                spec,
+                "gpt-6-luna",
+                "GPT-6 Luna",
+                true,
+                true,
+                CatalogModelCost {
+                    input: 0.1,
+                    output: 0.5,
+                    cache_read: 0.01,
+                    cache_write: 0.125,
+                },
+                1_050_000,
+                128_000,
+            ),
             make_record(
                 spec,
                 "gpt-5",
@@ -912,8 +1081,38 @@ pub fn builtin_fallback_models(provider: NativeProviderId) -> Vec<CatalogModelRe
         NativeProviderId::OpenAiCodex => vec![
             make_record(
                 spec,
+                "gpt-6.3-astra",
+                "GPT-6.3-Astra",
+                true,
+                true,
+                CatalogModelCost::default(),
+                272_000,
+                128_000,
+            ),
+            make_record(
+                spec,
                 "gpt-6.2-sol",
                 "GPT-6.2-Sol",
+                true,
+                true,
+                CatalogModelCost::default(),
+                500_000,
+                128_000,
+            ),
+            make_record(
+                spec,
+                "gpt-6.2-astra",
+                "GPT-6.2-Astra",
+                true,
+                true,
+                CatalogModelCost::default(),
+                272_000,
+                128_000,
+            ),
+            make_record(
+                spec,
+                "gpt-6.1-terra",
+                "GPT-6.1 Terra",
                 true,
                 true,
                 CatalogModelCost::default(),
@@ -932,8 +1131,38 @@ pub fn builtin_fallback_models(provider: NativeProviderId) -> Vec<CatalogModelRe
             ),
             make_record(
                 spec,
+                "gpt-6-astra",
+                "GPT-6-Astra",
+                true,
+                true,
+                CatalogModelCost::default(),
+                272_000,
+                128_000,
+            ),
+            make_record(
+                spec,
                 "gpt-6-sol",
                 "GPT-6-Sol",
+                true,
+                true,
+                CatalogModelCost::default(),
+                272_000,
+                128_000,
+            ),
+            make_record(
+                spec,
+                "gpt-6-luna",
+                "GPT-6-Luna",
+                true,
+                true,
+                CatalogModelCost::default(),
+                272_000,
+                128_000,
+            ),
+            make_record(
+                spec,
+                "gpt-5.6-luna",
+                "GPT-5.6-Luna",
                 true,
                 true,
                 CatalogModelCost::default(),
@@ -1064,6 +1293,7 @@ pub fn parse_provider_models_response(
                     cache_read: parse_per_token_to_per_million(p, "input_cache_read"),
                     cache_write: parse_per_token_to_per_million(p, "input_cache_write"),
                 });
+                let id_lower = id.to_ascii_lowercase();
                 let reasoning = item
                     .get("supported_parameters")
                     .and_then(Value::as_array)
@@ -1073,10 +1303,18 @@ pub fn parse_provider_models_response(
                             .filter_map(Value::as_str)
                             .any(|p| matches!(p, "reasoning" | "include_reasoning"))
                     })
-                    || id.to_ascii_lowercase().contains("thinking")
-                    || id.to_ascii_lowercase().contains("claude-sonnet-4")
-                    || id.to_ascii_lowercase().contains("claude-opus-4")
-                    || id.to_ascii_lowercase().contains("gemini-2.5");
+                    || id_lower.contains("thinking")
+                    || id_lower.contains("claude-sonnet-4")
+                    || id_lower.contains("claude-opus-4")
+                    || id_lower.contains("claude-sonnet-5")
+                    || id_lower.contains("claude-opus-5")
+                    || id_lower.contains("claude-haiku-5")
+                    || id_lower.contains("claude-fable-5")
+                    || id_lower.contains("claude-mythos-5")
+                    || id_lower.contains("gemini-2.5")
+                    || id_lower.contains("gemini-3")
+                    || id_lower.contains("gemini-4")
+                    || id_lower.contains("gpt-6");
                 out.push(make_record(
                     spec,
                     id,
@@ -1112,7 +1350,12 @@ pub fn parse_provider_models_response(
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or(id);
                 let lower = id.to_ascii_lowercase();
-                let reasoning = lower.contains("claude-opus-4")
+                let reasoning = lower.contains("claude-opus-5")
+                    || lower.contains("claude-sonnet-5")
+                    || lower.contains("claude-haiku-5")
+                    || lower.contains("claude-fable-5")
+                    || lower.contains("claude-mythos-5")
+                    || lower.contains("claude-opus-4")
                     || lower.contains("claude-sonnet-4")
                     || lower.contains("claude-haiku-4-5")
                     || lower.contains("claude-3-7");
@@ -1163,7 +1406,13 @@ pub fn parse_provider_models_response(
                 let reasoning = item
                     .get("thinking")
                     .and_then(Value::as_bool)
-                    .unwrap_or_else(|| id.contains("2.5") || id.contains("thinking"));
+                    .unwrap_or_else(|| {
+                        let lower = id.to_ascii_lowercase();
+                        lower.contains("gemini-4")
+                            || lower.contains("gemini-3")
+                            || lower.contains("2.5")
+                            || lower.contains("thinking")
+                    });
                 out.push(make_record(
                     spec,
                     id,
@@ -1235,6 +1484,16 @@ pub fn parse_provider_models_response(
                 else {
                     continue;
                 };
+                if item
+                    .get("visibility")
+                    .and_then(Value::as_str)
+                    .is_some_and(|v| !v.eq_ignore_ascii_case("list"))
+                {
+                    continue;
+                }
+                if item.get("supported_in_api").and_then(Value::as_bool) == Some(false) {
+                    continue;
+                }
                 let name = item
                     .get("display_name")
                     .or_else(|| item.get("name"))
@@ -1395,7 +1654,18 @@ mod tests {
             Some(NativeProviderId::OpenAiCodex)
         );
         let codex_models = builtin_fallback_models(NativeProviderId::OpenAiCodex);
-        for slug in ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-sol", "gpt-5.6-sol"] {
+        for slug in [
+            "gpt-6.3-astra",
+            "gpt-6.2-sol",
+            "gpt-6.2-astra",
+            "gpt-6.1-terra",
+            "gpt-6.1-sol",
+            "gpt-6-astra",
+            "gpt-6-sol",
+            "gpt-6-luna",
+            "gpt-5.6-luna",
+            "gpt-5.6-sol",
+        ] {
             let rec = codex_models
                 .iter()
                 .find(|m| m.id == slug)
@@ -1414,25 +1684,46 @@ mod tests {
     }
 
     #[test]
-    fn parse_codex_models_response_extracts_slugs_and_reasoning() {
+    fn parse_codex_models_response_extracts_slugs_and_skips_hidden_entries() {
         let body = json!({
             "models": [
+                {
+                    "slug": "gpt-6.3-astra",
+                    "display_name": "GPT-6.3-Astra",
+                    "context_window": 272000,
+                    "visibility": "list",
+                    "supported_in_api": true,
+                    "supported_reasoning_levels": [{"effort": "low"}, {"effort": "high"}]
+                },
                 {
                     "slug": "gpt-6.2-sol",
                     "display_name": "GPT-6.2-Sol",
                     "context_window": 500000,
                     "supported_reasoning_levels": [{"effort": "low"}, {"effort": "medium"}]
+                },
+                {
+                    "slug": "gpt-reserve",
+                    "display_name": "GPT-Reserve",
+                    "context_window": 272000,
+                    "visibility": "hide"
+                },
+                {
+                    "slug": "unsupported-codex",
+                    "display_name": "Unsupported",
+                    "visibility": "list",
+                    "supported_in_api": false
                 }
             ]
         })
         .to_string();
         let models =
             parse_provider_models_response(NativeProviderId::OpenAiCodex, body.as_bytes()).unwrap();
-        assert_eq!(models.len(), 1);
-        assert_eq!(models[0].spec(), "openai-codex/gpt-6.2-sol");
-        assert_eq!(models[0].api, WireProtocol::OpenAiCodexResponses);
-        assert_eq!(models[0].context_window, 500_000);
-        assert!(models[0].reasoning);
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].spec(), "openai-codex/gpt-6.3-astra");
+        assert_eq!(models[1].spec(), "openai-codex/gpt-6.2-sol");
+        assert_eq!(models[1].api, WireProtocol::OpenAiCodexResponses);
+        assert_eq!(models[1].context_window, 500_000);
+        assert!(models[1].reasoning);
     }
 
     #[test]
@@ -1581,22 +1872,22 @@ mod tests {
 
     #[test]
     fn openrouter_pareto_default_filter_hides_non_pareto_until_prefix_search() {
-        assert_eq!(OPENROUTER_PARETO_FRONTIER_MODEL_IDS.len(), 8);
+        assert_eq!(OPENROUTER_PARETO_FRONTIER_MODEL_IDS.len(), 10);
         assert_eq!(OPENROUTER_PARETO_OPEN_WEIGHT_MODEL_IDS.len(), 6);
-        assert_eq!(OPENROUTER_PARETO_DEFAULT_MODEL_IDS.len(), 14);
+        assert_eq!(OPENROUTER_PARETO_DEFAULT_MODEL_IDS.len(), 16);
         assert_eq!(
             normalize_openrouter_model_id("  OpenRouter/Anthropic/Claude-Sonnet-5.5 "),
             "anthropic/claude-sonnet-5.5"
         );
         assert_eq!(
-            openrouter_pareto_tier("openrouter/openai/gpt-6.2-astra"),
+            openrouter_pareto_tier("openrouter/openai/gpt-6.3-astra"),
             Some(OpenRouterParetoTier::Frontier)
         );
         assert_eq!(
-            openrouter_pareto_tier("deepseek/deepseek-v4.1-flash-1017"),
+            openrouter_pareto_tier("deepseek/deepseek-v4.1-flash-1214"),
             Some(OpenRouterParetoTier::OpenWeight)
         );
-        assert_eq!(openrouter_pareto_tier("openai/gpt-6.2-astra:batch"), None);
+        assert_eq!(openrouter_pareto_tier("openai/gpt-6.3-astra:batch"), None);
         assert_eq!(openrouter_pareto_tier("meta-llama/llama-4-maverick"), None);
 
         let spec = OPENROUTER_SPEC;
@@ -1604,8 +1895,8 @@ mod tests {
         let mut models = builtin_fallback_models(NativeProviderId::OpenRouter);
         models.push(make_record(
             &spec,
-            "openai/gpt-6.2-astra:batch",
-            "OpenAI: GPT-6.2 Astra (batch)",
+            "openai/gpt-6.3-astra:batch",
+            "OpenAI: GPT-6.3 Astra (batch)",
             true,
             true,
             custom_cost,
@@ -1634,7 +1925,7 @@ mod tests {
         ));
         models.extend(builtin_fallback_models(NativeProviderId::Anthropic));
 
-        // Blank query shows only the 14 Pareto defaults (+ non-OpenRouter models) and hides
+        // Blank query shows only the 16 Pareto defaults (+ non-OpenRouter models) and hides
         // :batch / non-Pareto OpenRouter entries.
         let default_visible = filter_openrouter_catalog_for_query(&models, "   ", None);
         assert!(
@@ -1647,7 +1938,7 @@ mod tests {
         assert!(
             !default_visible
                 .iter()
-                .any(|m| m.id == "openai/gpt-6.2-astra:batch")
+                .any(|m| m.id == "openai/gpt-6.3-astra:batch")
         );
         assert!(
             !default_visible

@@ -23,7 +23,9 @@
 use crate::tools::{ExecutionMode, Tool, ToolDescribeError, ToolOutput};
 use allen_http::{HttpMethod, SafeHttpConfig, safe_http_request};
 use allen_model::provider::{CredentialProvider, HeaderError, HeaderPair, HttpUrl, SecretString};
-use allen_policy::policy::{ActionDescriptor, EffectClass, Permit, PolicyGate, ToolIdentity};
+use allen_policy::policy::{
+    ActionDescriptor, EffectClass, Permit, PolicyError, PolicyGate, ToolIdentity,
+};
 use allen_types::tool::ToolDeclaration;
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
@@ -1325,6 +1327,362 @@ async fn wait_cancelled(cancel: &mut tokio::sync::watch::Receiver<bool>) {
     }
 }
 
+/// Canonical registered name of the consolidated [`WebTool`].
+pub const WEB_TOOL_NAME: &str = "web";
+
+/// Returns `true` when at least one web-search backend (`ALLEN_WEB_SEARCH_URL`, Parallel, or Exa)
+/// has a non-empty endpoint or credential configured.
+pub async fn is_web_search_configured(credentials: &dyn CredentialProvider) -> bool {
+    let has_env = |name: &str| {
+        std::env::var(name)
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty())
+    };
+    if has_env("ALLEN_WEB_SEARCH_URL") || has_env("PARALLEL_API_KEY") || has_env("EXA_API_KEY") {
+        return true;
+    }
+    for provider in ["parallel", "exa", "web_search"] {
+        if let Ok(auth) = credentials.resolve_for(provider, "web_search").await
+            && !auth.bearer_or_api_key.expose_secret().trim().is_empty()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Consolidated SSRF-hardened `web` [`Tool`] combining [`WebFetchTool`] (`action="fetch"`) and
+/// optional [`WebSearchTool`] (`action="search"`).
+///
+/// Only advertises `action="search"` in its tool schema when `search` is configured, avoiding
+/// exposing an unconfigured search path to the model. Every invocation verifies the caller's
+/// [`PolicyGate`] permit for `web` before delegating to the underlying implementation.
+pub struct WebTool {
+    decl: ToolDeclaration,
+    id: ToolIdentity,
+    fetch: Arc<WebFetchTool>,
+    search: Option<Arc<WebSearchTool>>,
+}
+
+impl WebTool {
+    /// Creates a [`WebTool`] with `fetch` enabled and optional `search`.
+    #[must_use]
+    pub fn new(fetch: WebFetchTool, search: Option<WebSearchTool>) -> Self {
+        let search_enabled = search.is_some();
+        let decl = if search_enabled {
+            ToolDeclaration {
+                name: WEB_TOOL_NAME.to_owned(),
+                description: "Fetch a public HTTP/HTTPS URL (`action=\"fetch\"`) or search the public web (`action=\"search\"`). Blocks private, loopback, link-local, and metadata addresses."
+                    .to_owned(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": ["fetch", "search"],
+                            "description": "Operation: `fetch` a URL or `search` the web."
+                        },
+                        "url": {
+                            "type": "string",
+                            "description": "Public http:// or https:// URL (required for `fetch`)."
+                        },
+                        "max_bytes": {
+                            "type": "integer",
+                            "description": "Optional max characters for `fetch` (capped at 32768)."
+                        },
+                        "query": {
+                            "type": "string",
+                            "description": "Search query text (required for `search`)."
+                        },
+                        "max_results": {
+                            "type": "integer",
+                            "description": "Optional max results for `search` (1-10, default 5)."
+                        }
+                    },
+                    "required": ["action"],
+                    "additionalProperties": false
+                }),
+                strict: Some(false),
+            }
+        } else {
+            ToolDeclaration {
+                name: WEB_TOOL_NAME.to_owned(),
+                description: "Fetch a public HTTP/HTTPS URL (`action=\"fetch\"`) and return readable text or JSON. Blocks private, loopback, link-local, and metadata addresses."
+                    .to_owned(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": ["fetch"],
+                            "description": "Operation (`fetch`)."
+                        },
+                        "url": {
+                            "type": "string",
+                            "description": "Public http:// or https:// URL to fetch."
+                        },
+                        "max_bytes": {
+                            "type": "integer",
+                            "description": "Optional max characters to return (capped at 32768)."
+                        }
+                    },
+                    "required": ["action", "url"],
+                    "additionalProperties": false
+                }),
+                strict: Some(false),
+            }
+        };
+        let id = ToolIdentity {
+            name: decl.name.clone(),
+            implementation_id: "allen-runtime::web".to_owned(),
+            schema_sha256: decl.schema_sha256(),
+        };
+        Self {
+            decl,
+            id,
+            fetch: Arc::new(fetch),
+            search: search.map(Arc::new),
+        }
+    }
+
+    /// Builds a [`WebTool`] using `search_config` and `credentials`, enabling `action="search"`
+    /// only when a search backend is configured.
+    pub async fn from_runtime_config(
+        search_config: WebSearchConfig,
+        credentials: Arc<dyn CredentialProvider>,
+    ) -> Self {
+        let search = if is_web_search_configured(credentials.as_ref()).await {
+            Some(WebSearchTool::new(search_config, credentials))
+        } else {
+            None
+        };
+        Self::new(WebFetchTool::default(), search)
+    }
+
+    /// Returns `true` when `action="search"` is advertised and enabled on this tool.
+    #[must_use]
+    pub fn search_enabled(&self) -> bool {
+        self.search.is_some()
+    }
+}
+
+enum ParsedWebCall {
+    Fetch(Value),
+    Search(Value),
+}
+
+fn parse_web_call(
+    arguments: &Value,
+    search_enabled: bool,
+) -> Result<ParsedWebCall, ToolDescribeError> {
+    let Some(obj) = arguments.as_object() else {
+        return Err(ToolDescribeError::InvalidArgument {
+            name: "arguments",
+            reason: "expected a JSON object".to_owned(),
+        });
+    };
+    let action = obj
+        .get("action")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or(ToolDescribeError::MissingArgument("action"))?;
+    match action {
+        "fetch" => {
+            if let Some(unknown) = obj
+                .keys()
+                .find(|k| !matches!(k.as_str(), "action" | "url" | "max_bytes"))
+            {
+                return Err(ToolDescribeError::InvalidArgument {
+                    name: "arguments",
+                    reason: format!("web fetch does not accept `{unknown}`"),
+                });
+            }
+            let mut inner = serde_json::Map::new();
+            if let Some(url) = obj.get("url") {
+                inner.insert("url".to_owned(), url.clone());
+            }
+            if let Some(max_bytes) = obj.get("max_bytes") {
+                inner.insert("max_bytes".to_owned(), max_bytes.clone());
+            }
+            Ok(ParsedWebCall::Fetch(Value::Object(inner)))
+        }
+        "search" => {
+            if !search_enabled {
+                return Err(ToolDescribeError::InvalidArgument {
+                    name: "action",
+                    reason: "web search is not configured; only `fetch` is available".to_owned(),
+                });
+            }
+            if let Some(unknown) = obj
+                .keys()
+                .find(|k| !matches!(k.as_str(), "action" | "query" | "max_results"))
+            {
+                return Err(ToolDescribeError::InvalidArgument {
+                    name: "arguments",
+                    reason: format!("web search does not accept `{unknown}`"),
+                });
+            }
+            let mut inner = serde_json::Map::new();
+            if let Some(query) = obj.get("query") {
+                inner.insert("query".to_owned(), query.clone());
+            }
+            if let Some(max_results) = obj.get("max_results") {
+                inner.insert("max_results".to_owned(), max_results.clone());
+            }
+            Ok(ParsedWebCall::Search(Value::Object(inner)))
+        }
+        other => Err(ToolDescribeError::InvalidArgument {
+            name: "action",
+            reason: if search_enabled {
+                format!("unsupported web action {other:?}; expected `fetch` or `search`")
+            } else {
+                format!("unsupported web action {other:?}; expected `fetch`")
+            },
+        }),
+    }
+}
+
+struct VerifiedInnerWebGate {
+    revision: u64,
+    expected_action_sha: String,
+    expected_tool: ToolIdentity,
+    permit_id: String,
+}
+
+impl VerifiedInnerWebGate {
+    fn issue_for(revision: u64, action: &ActionDescriptor) -> (Arc<dyn PolicyGate>, Permit) {
+        let permit_id = format!("permit:web-inner:{revision}");
+        let permit = Permit::issue(
+            permit_id.clone(),
+            revision,
+            action.action_sha256(),
+            action.tool().clone(),
+        );
+        let gate = Arc::new(Self {
+            revision,
+            expected_action_sha: action.action_sha256().to_owned(),
+            expected_tool: action.tool().clone(),
+            permit_id,
+        });
+        (gate, permit)
+    }
+}
+
+impl PolicyGate for VerifiedInnerWebGate {
+    fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    fn authorize(&self, _action: &ActionDescriptor) -> Result<Permit, PolicyError> {
+        Err(PolicyError::PermitMismatch(
+            "inner web gate does not authorize arbitrary actions".to_owned(),
+        ))
+    }
+
+    fn verify_permit(&self, permit: &Permit, action: &ActionDescriptor) -> Result<(), PolicyError> {
+        if permit.permit_id() == self.permit_id
+            && permit.policy_revision() == self.revision
+            && permit.action_sha256() == self.expected_action_sha
+            && action.action_sha256() == self.expected_action_sha
+            && permit.tool() == &self.expected_tool
+            && action.tool() == &self.expected_tool
+        {
+            Ok(())
+        } else {
+            Err(PolicyError::PermitMismatch(
+                "inner web permit mismatch".to_owned(),
+            ))
+        }
+    }
+}
+
+impl Tool for WebTool {
+    fn declaration(&self) -> &ToolDeclaration {
+        &self.decl
+    }
+
+    fn identity(&self) -> &ToolIdentity {
+        &self.id
+    }
+
+    fn effect_class(&self) -> EffectClass {
+        EffectClass::NetworkRead
+    }
+
+    fn mode(&self) -> ExecutionMode {
+        ExecutionMode::Parallel
+    }
+
+    fn describe(&self, arguments: &Value) -> Result<ActionDescriptor, ToolDescribeError> {
+        let parsed = parse_web_call(arguments, self.search.is_some())?;
+        let inner_action = match parsed {
+            ParsedWebCall::Fetch(inner_args) => self.fetch.describe(&inner_args)?,
+            ParsedWebCall::Search(inner_args) => self
+                .search
+                .as_ref()
+                .ok_or_else(|| ToolDescribeError::InvalidArgument {
+                    name: "action",
+                    reason: "web search is not configured".to_owned(),
+                })?
+                .describe(&inner_args)?,
+        };
+        Ok(ActionDescriptor::new(
+            self.id.clone(),
+            EffectClass::NetworkRead,
+            inner_action.targets().to_vec(),
+            arguments,
+        ))
+    }
+
+    fn execute(
+        &self,
+        arguments: Value,
+        permit: Permit,
+        gate: Arc<dyn PolicyGate>,
+        cancel: tokio::sync::watch::Receiver<bool>,
+    ) -> BoxFuture<'static, ToolOutput> {
+        let outer_action = match self.describe(&arguments) {
+            Ok(a) => a,
+            Err(err) => return Box::pin(async move { ToolOutput::err(err.to_string()) }),
+        };
+        if let Err(err) = gate.verify_permit(&permit, &outer_action) {
+            return Box::pin(async move { ToolOutput::err(format!("policy denied web: {err}")) });
+        }
+        let parsed = match parse_web_call(&arguments, self.search.is_some()) {
+            Ok(p) => p,
+            Err(err) => return Box::pin(async move { ToolOutput::err(err.to_string()) }),
+        };
+        let revision = gate.revision();
+        match parsed {
+            ParsedWebCall::Fetch(inner_args) => {
+                let inner_action = match self.fetch.describe(&inner_args) {
+                    Ok(a) => a,
+                    Err(err) => return Box::pin(async move { ToolOutput::err(err.to_string()) }),
+                };
+                let (inner_gate, inner_permit) =
+                    VerifiedInnerWebGate::issue_for(revision, &inner_action);
+                self.fetch
+                    .execute(inner_args, inner_permit, inner_gate, cancel)
+            }
+            ParsedWebCall::Search(inner_args) => {
+                let Some(search) = self.search.as_ref() else {
+                    return Box::pin(async {
+                        ToolOutput::err("web search is not configured in this session")
+                    });
+                };
+                let inner_action = match search.describe(&inner_args) {
+                    Ok(a) => a,
+                    Err(err) => return Box::pin(async move { ToolOutput::err(err.to_string()) }),
+                };
+                let (inner_gate, inner_permit) =
+                    VerifiedInnerWebGate::issue_for(revision, &inner_action);
+                search.execute(inner_args, inner_permit, inner_gate, cancel)
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1377,7 +1735,11 @@ mod tests {
         let ceiling = PolicyCeiling::try_new(
             ExecutionRole::Worker,
             vec![EffectClass::NetworkRead],
-            Allowlist::Only(vec!["web_fetch".into(), "web_search".into()]),
+            Allowlist::Only(vec![
+                WEB_TOOL_NAME.into(),
+                "web_fetch".into(),
+                "web_search".into(),
+            ]),
             Allowlist::Any,
             Allowlist::Any,
             None,
@@ -1917,5 +2279,83 @@ mod tests {
         );
 
         stall_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn web_tool_adapts_schema_enforces_permits_and_dispatches_fetch_and_search() {
+        // 1. Fetch-only mode hides `search` from schema and rejects `action="search"`.
+        let fetch_only = WebTool::new(WebFetchTool::new(loopback_http()), None);
+        assert_eq!(fetch_only.declaration().name, WEB_TOOL_NAME);
+        assert!(!fetch_only.search_enabled());
+        let fetch_only_props = fetch_only.declaration().parameters["properties"]
+            .as_object()
+            .unwrap();
+        assert!(!fetch_only_props.contains_key("query"));
+        assert_eq!(
+            fetch_only_props["action"]["enum"],
+            json!(["fetch"]),
+            "fetch-only schema must not advertise search"
+        );
+        let err = fetch_only
+            .describe(&json!({ "action": "search", "query": "rust" }))
+            .unwrap_err();
+        assert!(err.to_string().contains("not configured"));
+
+        // Reject cross-action keys on fetch.
+        assert!(
+            fetch_only
+                .describe(&json!({ "action": "fetch", "url": "https://example.com", "query": "x" }))
+                .is_err()
+        );
+
+        // 2. Full mode advertises both actions and dispatches over loopback HTTP.
+        let (addr, srv) = spawn_json_server(
+            r#"{"results":[{"title":"Allen Docs","url":"https://example.com/docs","snippet":"Consolidated web tool."}]}"#,
+        )
+        .await;
+
+        let search_tool = WebSearchTool::new(
+            WebSearchConfig::new(WebSearchBackend::Custom {
+                endpoint: HttpUrl::try_new(format!("http://{addr}/search")).unwrap(),
+                auth: None,
+            })
+            .with_http(loopback_http()),
+            Arc::new(MapKeyProvider::default()),
+        );
+        let full = WebTool::new(WebFetchTool::new(loopback_http()), Some(search_tool));
+        assert!(full.search_enabled());
+        assert_eq!(
+            full.declaration().parameters["properties"]["action"]["enum"],
+            json!(["fetch", "search"])
+        );
+
+        let gate: Arc<dyn PolicyGate> = network_gate();
+        let search_args =
+            json!({ "action": "search", "query": "allen web tool", "max_results": 2 });
+        let action = full.describe(&search_args).unwrap();
+        let permit = gate.authorize(&action).unwrap();
+        let (_tx, cancel) = tokio::sync::watch::channel(false);
+        let out = full
+            .execute(
+                search_args.clone(),
+                permit,
+                Arc::clone(&gate),
+                cancel.clone(),
+            )
+            .await;
+        let _req = srv.await.unwrap();
+        assert!(!out.is_error(), "unexpected error: {}", out.text());
+        assert!(out.text().contains("1. Allen Docs"), "{}", out.text());
+
+        // Mismatched permit fails closed before inner execution.
+        let wrong_action = full
+            .describe(&json!({ "action": "search", "query": "other query" }))
+            .unwrap();
+        let wrong_permit = gate.authorize(&wrong_action).unwrap();
+        let denied = full
+            .execute(search_args, wrong_permit, Arc::clone(&gate), cancel)
+            .await;
+        assert!(denied.is_error());
+        assert!(denied.text().contains("policy denied web"));
     }
 }
