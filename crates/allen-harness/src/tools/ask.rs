@@ -62,7 +62,7 @@ impl AskTool {
     pub fn new() -> Self {
         let decl = ToolDeclaration {
             name: ASK_TOOL_NAME.to_owned(),
-            description: "Ask the human user one or more concise, structured questions when a consequential decision or preference cannot be resolved by inspecting the workspace. Pauses execution until the user answers.".to_owned(),
+            description: "Ask the user 1–6 structured questions when workspace inspection cannot resolve a decision. Pauses until answered.".to_owned(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -70,27 +70,27 @@ impl AskTool {
                         "type": "array",
                         "minItems": 1,
                         "maxItems": MAX_QUESTIONS,
-                        "description": "Ordered list of 1 to 6 concise questions for the user",
+                        "description": "1–6 concise questions.",
                         "items": {
                             "type": "object",
                             "properties": {
                                 "id": {
                                     "type": "string",
-                                    "description": "Optional stable identifier for this question (defaults to q1, q2, ...)"
+                                    "description": "Optional stable ID (default: q1, q2, ...)."
                                 },
                                 "prompt": {
                                     "type": "string",
-                                    "description": "Clear, concise question text"
+                                    "description": "Question text."
                                 },
                                 "options": {
                                     "type": "array",
                                     "maxItems": MAX_OPTIONS_PER_QUESTION,
                                     "items": { "type": "string" },
-                                    "description": "Optional multiple-choice options; omit for free-text input"
+                                    "description": "Optional choices; omit for free text."
                                 },
                                 "allow_other": {
                                     "type": "boolean",
-                                    "description": "Whether the user may enter a custom response when options are provided"
+                                    "description": "Allow custom answer alongside options."
                                 }
                             },
                             "required": ["prompt"],

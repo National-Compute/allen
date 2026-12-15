@@ -29,3 +29,4 @@ pub use crate::tools::{
     ToolRegistryError, TypedTool, TypedToolAdapter,
 };
 pub use crate::turn_fsm::TurnStopReason;
+pub use crate::web_tools::{WEB_TOOL_NAME, WebTool, is_web_search_configured};

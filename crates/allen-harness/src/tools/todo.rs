@@ -89,7 +89,7 @@ impl TodoTool {
     pub fn new(state: Arc<Mutex<Vec<TodoItem>>>) -> Self {
         let decl = ToolDeclaration {
             name: TODO_TOOL_NAME.to_owned(),
-            description: "Replace the session progress checklist shown to the user. Send the full ordered list of steps with status `pending`, `in_progress`, or `completed`.".to_owned(),
+            description: "Replace the session progress checklist with the full ordered list of steps (`pending`, `in_progress`, `completed`).".to_owned(),
             parameters: json!({
                 "type": "object",
                 "properties": {
