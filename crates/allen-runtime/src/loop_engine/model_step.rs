@@ -107,6 +107,7 @@ impl<S: AgentStore + 'static> SessionRuntime<S> {
             blank_restarts,
             last_provider_error,
             stop_requested,
+            retry_count,
         } = self
             .run_turn_loop_body(
                 lease,
@@ -157,7 +158,8 @@ impl<S: AgentStore + 'static> SessionRuntime<S> {
         let mut receipt_payload = serde_json::json!({
             "stop_reason": stop_reason,
             "turns": turns_completed,
-            "blank_restarts": blank_restarts
+            "blank_restarts": blank_restarts,
+            "retry_count": retry_count
         });
         if let Some(ref err_msg) = last_provider_error {
             receipt_payload["error"] = serde_json::Value::String(err_msg.clone());
@@ -249,6 +251,12 @@ impl<S: AgentStore + 'static> SessionRuntime<S> {
         let mut blank_restarts: u8 = 0;
         let mut final_turn_used = false;
         let mut next_is_final_turn = false;
+        let mut max_turns_synthesis_active = false;
+        let has_final_turn_prompt = options
+            .final_turn_prompt
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        let mut retry_count: u32 = 0;
         let mut last_response: Option<CompletionResponse> = None;
         let mut last_provider_error: Option<String> = None;
         let mut last_provider_error_kind: Option<ProviderErrorKind> = None;
@@ -267,6 +275,7 @@ impl<S: AgentStore + 'static> SessionRuntime<S> {
                     blank_restarts,
                     last_provider_error,
                     stop_requested,
+                    retry_count,
                 });
             }
             let pre_budget =
@@ -282,6 +291,7 @@ impl<S: AgentStore + 'static> SessionRuntime<S> {
                     blank_restarts,
                     last_provider_error,
                     stop_requested,
+                    retry_count,
                 });
             }
             if options
@@ -296,6 +306,7 @@ impl<S: AgentStore + 'static> SessionRuntime<S> {
                     blank_restarts,
                     last_provider_error,
                     stop_requested,
+                    retry_count,
                 });
             }
             let pre_budget_eff = apply_external_soft_stop(pre_budget, options, final_turn_used);
@@ -309,21 +320,34 @@ impl<S: AgentStore + 'static> SessionRuntime<S> {
                 .await?;
                 next_is_final_turn = true;
             } else if turns_completed >= options.max_turns.get() {
-                self.commit_unresolved_tool_results(
-                    lease,
-                    state,
-                    &initial_pending_tool_calls,
-                    "Skipped tool execution: max_turns limit reached.",
-                )
-                .await?;
-                return Ok(TurnLoopResult {
-                    stop_reason: TurnStopReason::MaxTurns,
-                    last_response,
-                    turns_completed,
-                    blank_restarts,
-                    last_provider_error,
-                    stop_requested,
-                });
+                if !final_turn_used && has_final_turn_prompt {
+                    self.commit_unresolved_tool_results(
+                        lease,
+                        state,
+                        &initial_pending_tool_calls,
+                        "Skipped tool execution: max_turns limit reached; proceeding to final synthesis turn.",
+                    )
+                    .await?;
+                    next_is_final_turn = true;
+                    max_turns_synthesis_active = true;
+                } else {
+                    self.commit_unresolved_tool_results(
+                        lease,
+                        state,
+                        &initial_pending_tool_calls,
+                        "Skipped tool execution: max_turns limit reached.",
+                    )
+                    .await?;
+                    return Ok(TurnLoopResult {
+                        stop_reason: TurnStopReason::MaxTurns,
+                        last_response,
+                        turns_completed,
+                        blank_restarts,
+                        last_provider_error,
+                        stop_requested,
+                        retry_count,
+                    });
+                }
             } else {
                 self.execute_tool_batch(
                     lease,
@@ -351,6 +375,7 @@ impl<S: AgentStore + 'static> SessionRuntime<S> {
                         blank_restarts,
                         last_provider_error,
                         stop_requested,
+                        retry_count,
                     });
                 }
                 self.flush_pending_steers(lease, state, &mut live.pending_steers)
@@ -386,7 +411,12 @@ impl<S: AgentStore + 'static> SessionRuntime<S> {
                 next_is_final_turn = true;
             }
             if !next_is_final_turn && turns_completed >= options.max_turns.get() {
-                break TurnStopReason::MaxTurns;
+                if !final_turn_used && has_final_turn_prompt {
+                    next_is_final_turn = true;
+                    max_turns_synthesis_active = true;
+                } else {
+                    break TurnStopReason::MaxTurns;
+                }
             }
 
             let active_tools = if next_is_final_turn {
@@ -492,9 +522,11 @@ impl<S: AgentStore + 'static> SessionRuntime<S> {
                                 }
                                 StreamEvent::Done(resp) => {
                                     attempt_resp = Some(resp);
+                                    break;
                                 }
                                 StreamEvent::Error(err) => {
                                     attempt_err = Some(err);
+                                    break;
                                 }
                             }
                         }
@@ -508,20 +540,19 @@ impl<S: AgentStore + 'static> SessionRuntime<S> {
                     turn_resp = Some(resp);
                     break;
                 }
-                let Some(err) = attempt_err else {
-                    break;
-                };
+                let err = attempt_err.unwrap_or_else(|| allen_model::provider::ProviderError {
+                    kind: ProviderErrorKind::TransientUpstream,
+                    http_status: None,
+                    retry_after: None,
+                    safe_message: "provider stream ended unexpectedly before completion".to_owned(),
+                });
 
                 let remaining_wall = options
                     .limits
                     .max_wall_clock
                     .map(|max_wall| max_wall.saturating_sub(started_at.elapsed()));
                 let wall_allows_retry = remaining_wall.is_none_or(|r| !r.is_zero());
-                if matches!(
-                    err.kind,
-                    ProviderErrorKind::TransientRateLimit | ProviderErrorKind::TransientUpstream
-                ) && attempt < options.max_provider_retries
-                    && wall_allows_retry
+                if err.is_retryable() && attempt < options.max_provider_retries && wall_allows_retry
                 {
                     let shift = u32::from(attempt.min(4));
                     let jitter_permille = {
@@ -560,6 +591,7 @@ impl<S: AgentStore + 'static> SessionRuntime<S> {
                         delay = delay.min(remaining);
                     }
                     attempt += 1;
+                    retry_count = retry_count.saturating_add(1);
                     let delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
                     let safe_retry_msg: String =
                         err.safe_message.trim().chars().take(240).collect();
@@ -1055,16 +1087,58 @@ impl<S: AgentStore + 'static> SessionRuntime<S> {
                     break TurnStopReason::WaitingApproval;
                 }
                 TurnDecision::Finish(reason) => {
-                    if !tool_calls.is_empty() {
-                        self.commit_unresolved_tool_results(
-                            lease,
-                            state,
-                            &tool_calls,
-                            &format!("tool skipped: run stopped before execution ({reason:?})"),
-                        )
-                        .await?;
+                    if reason == TurnStopReason::MaxTurns
+                        && !final_turn_used
+                        && has_final_turn_prompt
+                    {
+                        if !tool_calls.is_empty() {
+                            self.commit_unresolved_tool_results(
+                                lease,
+                                state,
+                                &tool_calls,
+                                "tool skipped: max_turns limit reached; proceeding to final synthesis turn",
+                            )
+                            .await?;
+                        }
+                        self.flush_pending_steers(lease, state, &mut live.pending_steers)
+                            .await?;
+                        if let Some(msg) = retry_prompt {
+                            self.append_user_message(
+                                lease,
+                                state,
+                                vec![ContentBlock::text(msg)],
+                                None,
+                                None,
+                            )
+                            .await?;
+                        }
+                        next_is_final_turn = true;
+                        max_turns_synthesis_active = true;
+                    } else if reason == TurnStopReason::CompletedAfterFinalTurn
+                        && max_turns_synthesis_active
+                    {
+                        if !tool_calls.is_empty() {
+                            self.commit_unresolved_tool_results(
+                                lease,
+                                state,
+                                &tool_calls,
+                                "tool skipped: run stopped after final synthesis turn (MaxTurns)",
+                            )
+                            .await?;
+                        }
+                        break TurnStopReason::MaxTurns;
+                    } else {
+                        if !tool_calls.is_empty() {
+                            self.commit_unresolved_tool_results(
+                                lease,
+                                state,
+                                &tool_calls,
+                                &format!("tool skipped: run stopped before execution ({reason:?})"),
+                            )
+                            .await?;
+                        }
+                        break reason;
                     }
-                    break reason;
                 }
             }
         };
@@ -1076,6 +1150,7 @@ impl<S: AgentStore + 'static> SessionRuntime<S> {
             blank_restarts,
             last_provider_error,
             stop_requested,
+            retry_count,
         })
     }
 }

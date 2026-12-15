@@ -9,7 +9,7 @@ pub use crate::journal::{EffectEvent, EffectRecord, EffectState};
 pub use crate::lifecycle::{CommandSettlement, SessionLifecycleState, TurnState};
 pub use crate::money::{
     BasisPoints, BillingClass, CostBasis, MicroUsd, ModelPricing, PricingCatalog, SettledCost,
-    SpendCategory, TokenUsage,
+    SpendCategory, TokenUsage, UsageView,
 };
 pub use crate::residency::{ProviderPolicy, ProviderRegistry, ResidencyPolicy};
 pub use crate::secret::SecretString;

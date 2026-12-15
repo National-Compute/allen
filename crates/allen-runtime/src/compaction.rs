@@ -15,10 +15,11 @@ pub use crate::options::CompactionConfig;
 
 use crate::loop_engine::{now_ms, try_next_entry_id};
 use crate::options::{PromptPrefix, RuntimeOptions};
-use allen_model::provider::{Message, Role};
+use allen_model::provider::{CompletionRequest, Message, Role};
 use allen_store::LeaseToken;
 use allen_types::ids::EntryId;
 use allen_types::session::{ContentBlock, SessionEntry, SessionEntryPayload};
+use allen_types::tool::ToolDeclaration;
 
 pub(crate) const DEFAULT_KEEP_RECENT_ON_COMPACT: usize = 2;
 
@@ -341,4 +342,214 @@ pub(crate) async fn build_compaction_entry(
             summary_text,
         },
     })
+}
+
+/// Configuration for [`assert_prefix_stable_with_options`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PrefixStabilityOptions {
+    /// Number of trailing volatile messages excluded from the immutable cacheable prefix on each
+    /// turn (for example `1` when middleware appends a single turn meter at the tail).
+    pub trailing_volatile_messages: usize,
+    /// When `true`, allows epoch resets when branch compaction inserts or updates a
+    /// `CompactionSummary` (`Role::System` after the base system prompt), while enforcing strict
+    /// byte identity within each epoch.
+    pub allow_compaction_epochs: bool,
+}
+
+/// Digest and epoch summary produced by [`assert_prefix_stable`] and
+/// [`assert_prefix_stable_with_options`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrefixStabilitySummary {
+    /// Number of model requests checked.
+    pub request_count: usize,
+    /// Number of cache epochs observed (`1` when no compaction epoch reset occurred).
+    pub epoch_count: usize,
+    /// Canonical lowercase-hex SHA-256 digest of `(tools, prefix_messages)` for each turn.
+    pub prefix_sha256s: Vec<String>,
+}
+
+fn canonical_prefix_bytes(
+    messages: &[Message],
+    tools: &[ToolDeclaration],
+) -> Result<Vec<u8>, serde_json::Error> {
+    serde_json::to_vec(&(tools, messages))
+}
+
+fn canonical_prefix_bytes_or_panic(
+    messages: &[Message],
+    tools: &[ToolDeclaration],
+    turn: usize,
+) -> Vec<u8> {
+    match canonical_prefix_bytes(messages, tools) {
+        Ok(bytes) => bytes,
+        Err(err) => panic!("failed to serialize prefix bytes for turn {turn}: {err}"),
+    }
+}
+
+fn canonical_tools_bytes_or_panic(tools: &[ToolDeclaration], turn: usize) -> Vec<u8> {
+    match serde_json::to_vec(tools) {
+        Ok(bytes) => bytes,
+        Err(err) => panic!("failed to serialize tool declarations for turn {turn}: {err}"),
+    }
+}
+
+fn is_valid_compaction_transition(prev_prefix: &[Message], cur_prefix: &[Message]) -> bool {
+    let (Some(prev_head), Some(cur_head)) = (prev_prefix.first(), cur_prefix.first()) else {
+        return false;
+    };
+    let Ok(prev_head_bytes) = serde_json::to_vec(prev_head) else {
+        return false;
+    };
+    let Ok(cur_head_bytes) = serde_json::to_vec(cur_head) else {
+        return false;
+    };
+    if prev_head_bytes != cur_head_bytes {
+        return false;
+    }
+    cur_prefix.iter().enumerate().skip(1).any(|(idx, msg)| {
+        if msg.role != Role::System {
+            return false;
+        }
+        match prev_prefix.get(idx) {
+            Some(prev_msg) => serde_json::to_vec(prev_msg).ok() != serde_json::to_vec(msg).ok(),
+            None => true,
+        }
+    })
+}
+
+/// Computes the canonical lowercase-hex SHA-256 digest (`prefix_sha256`) over serialized
+/// `(tools, messages)`.
+///
+/// # Errors
+///
+/// Returns [`serde_json::Error`] if `tools` or `messages` fail JSON serialization.
+pub fn prefix_sha256(
+    messages: &[Message],
+    tools: &[ToolDeclaration],
+) -> Result<String, serde_json::Error> {
+    let bytes = canonical_prefix_bytes(messages, tools)?;
+    Ok(allen_types::text::sha256_hex(&bytes))
+}
+
+/// Asserts that every request in `requests` preserves the exact serialized prefix bytes
+/// (`prefix_sha256`) and tool declarations from all prior turns in the run.
+///
+/// # Panics
+///
+/// Panics if any turn alters tool declarations, shrinks the message list, or mutates any message
+/// in an earlier prefix.
+pub fn assert_prefix_stable(requests: &[CompletionRequest]) -> PrefixStabilitySummary {
+    assert_prefix_stable_with_options(requests, PrefixStabilityOptions::default())
+}
+
+/// Asserts prompt-prefix cache stability across `requests` using `options`.
+///
+/// # Panics
+///
+/// Panics if `requests[t]` has fewer messages than `options.trailing_volatile_messages`, changes
+/// tool declarations across turns, or alters earlier serialized prefix bytes (`prefix_sha256`)
+/// without an authorized compaction epoch boundary when `options.allow_compaction_epochs` is set.
+pub fn assert_prefix_stable_with_options(
+    requests: &[CompletionRequest],
+    options: PrefixStabilityOptions,
+) -> PrefixStabilitySummary {
+    if requests.is_empty() {
+        return PrefixStabilitySummary {
+            request_count: 0,
+            epoch_count: 0,
+            prefix_sha256s: Vec::new(),
+        };
+    }
+
+    let baseline_tools = canonical_tools_bytes_or_panic(&requests[0].tools, 0);
+    let mut prev_stable_len = requests[0]
+        .messages
+        .len()
+        .checked_sub(options.trailing_volatile_messages)
+        .unwrap_or_else(|| {
+            panic!(
+                "turn 0 has {} messages, fewer than trailing_volatile_messages={}",
+                requests[0].messages.len(),
+                options.trailing_volatile_messages
+            )
+        });
+
+    let first_bytes = canonical_prefix_bytes_or_panic(
+        &requests[0].messages[..prev_stable_len],
+        &requests[0].tools,
+        0,
+    );
+    let mut prefix_sha256s = Vec::with_capacity(requests.len());
+    prefix_sha256s.push(allen_types::text::sha256_hex(&first_bytes));
+    let mut epoch_count: usize = 1;
+
+    for (turn, req) in requests.iter().enumerate().skip(1) {
+        let cur_tools = canonical_tools_bytes_or_panic(&req.tools, turn);
+        assert_eq!(
+            cur_tools, baseline_tools,
+            "turn {turn} altered tool declarations across prefix cache turns"
+        );
+
+        let cur_stable_len = req
+            .messages
+            .len()
+            .checked_sub(options.trailing_volatile_messages)
+            .unwrap_or_else(|| {
+                panic!(
+                    "turn {turn} has {} messages, fewer than trailing_volatile_messages={}",
+                    req.messages.len(),
+                    options.trailing_volatile_messages
+                )
+            });
+
+        let cur_full_bytes =
+            canonical_prefix_bytes_or_panic(&req.messages[..cur_stable_len], &req.tools, turn);
+        prefix_sha256s.push(allen_types::text::sha256_hex(&cur_full_bytes));
+
+        let prev_req = &requests[turn - 1];
+        if cur_stable_len >= prev_stable_len {
+            let prev_bytes = canonical_prefix_bytes_or_panic(
+                &prev_req.messages[..prev_stable_len],
+                &prev_req.tools,
+                turn - 1,
+            );
+            let cur_prefix_bytes =
+                canonical_prefix_bytes_or_panic(&req.messages[..prev_stable_len], &req.tools, turn);
+            if cur_prefix_bytes != prev_bytes {
+                if options.allow_compaction_epochs
+                    && is_valid_compaction_transition(
+                        &prev_req.messages[..prev_stable_len],
+                        &req.messages[..cur_stable_len],
+                    )
+                {
+                    epoch_count += 1;
+                } else {
+                    let prev_sha = allen_types::text::sha256_hex(&prev_bytes);
+                    let cur_sha = allen_types::text::sha256_hex(&cur_prefix_bytes);
+                    panic!(
+                        "turn {turn} mutated earlier prefix bytes: prev_sha256={prev_sha}, cur_sha256={cur_sha}"
+                    );
+                }
+            }
+        } else if options.allow_compaction_epochs
+            && is_valid_compaction_transition(
+                &prev_req.messages[..prev_stable_len],
+                &req.messages[..cur_stable_len],
+            )
+        {
+            epoch_count += 1;
+        } else {
+            panic!(
+                "turn {turn} shrank prefix from {prev_stable_len} to {cur_stable_len} messages without a compaction epoch boundary"
+            );
+        }
+
+        prev_stable_len = cur_stable_len;
+    }
+
+    PrefixStabilitySummary {
+        request_count: requests.len(),
+        epoch_count,
+        prefix_sha256s,
+    }
 }

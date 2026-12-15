@@ -27,7 +27,7 @@ High-level, fluent Rust agent SDK built on [`allen-runtime`](https://crates.io/c
 
 ```toml
 [dependencies]
-allen-agent = "1.6"
+allen-agent = "1.7"
 tokio = { version = "1.48", features = ["rt-multi-thread", "macros"] }
 ```
 

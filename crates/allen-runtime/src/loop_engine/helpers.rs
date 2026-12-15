@@ -240,6 +240,7 @@ pub(super) struct TurnLoopResult {
     pub(super) blank_restarts: u8,
     pub(super) last_provider_error: Option<String>,
     pub(super) stop_requested: bool,
+    pub(super) retry_count: u32,
 }
 
 pub(crate) fn now_ms() -> i64 {

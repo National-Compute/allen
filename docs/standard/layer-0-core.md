@@ -15,7 +15,7 @@ All entity identifiers, boundary primitives, and session records are typed newty
 | --- | --- | --- |
 | `ids` | `TenantId`, `SessionId`, `RunId`, `CommandId`, `EntryId`, `EffectId`, `ModelId`, `ProviderId`, `OwnerFence(u64)`, `SessionRevision(u64)`, `ScopeEpochs { branch_epoch, activity_epoch }` | Explicit multi-tenant & DAG entity keys, monotonic fencing epochs (`StoreError::StaleFence`), optimistic CAS revisions, and `/tree` branch vs. activity epoch separation |
 | `secret` | `SecretString` | Redacted secret wrapper (`Debug`/`Display` emit `"[REDACTED]"`, never implements `Serialize`, drop-time memory scrubbing via `zeroize`) |
-| `text` | `hex_lower`, `truncate_utf8_prefix` | Lowercase hexadecimal digest encoding and UTF-8 char-boundary truncation shared across policy, protocol, SQLite, runtime, and harness crates |
+| `text` | `hex_lower`, `sha256_hex`, `truncate_utf8_prefix` | Lowercase hexadecimal digest encoding, SHA-256 hex hashing, and UTF-8 char-boundary truncation shared across policy, protocol, SQLite, runtime, and harness crates |
 | `time` | `PositiveDuration` | Strictly non-zero duration wrapper for timeouts, retry intervals, and lease TTLs |
 | `http` | `HttpUrl`, `HeaderPair`, `HttpTimeouts` | Validated URLs, CRLF/NUL-safe headers, and explicit `connect` / `response_headers` / `idle_read` bounds |
 | `residency` | `ResidencyPolicy`, `ProviderPolicy`, `ProviderRegistry`, `CachePolicy` | Jurisdictional residency, ZDR, prompt-cache retention/warming, and post-response provider verification |
@@ -29,7 +29,7 @@ All monetary calculations use exact checked integer `MicroUsd` (`$1.00 = 1_000_0
 
 ### Core Contracts
 
-- **`MicroUsd` & `PricingCatalog` (`allen_types::money`):** `checked_add`, `checked_sub`, `checked_mul`, `saturating_add`, `saturating_sub`, `try_from_usd_nearest`, `try_from_usd_floor`, `try_from_usd_ceil`, `format_usd_2`, `format_usd_4`, `ModelPricing::CONSERVATIVE_FALLBACK` (`$15` input / `$75` output per 1M tokens), `SpendCategory::{Inference, SandboxCompute, ExternalTool}`, and `BillingClass::{Billable, InternalNonBillable}`.
+- **`MicroUsd`, `TokenUsage` & `PricingCatalog` (`allen_types::money`):** `checked_add`, `checked_sub`, `checked_mul`, `saturating_add`, `saturating_sub`, `try_from_usd_nearest`, `try_from_usd_floor`, `try_from_usd_ceil`, `format_usd_2`, `format_usd_4`, `TokenUsage::{from_inclusive_prompt, from_exclusive_prompt, uncached_input_tokens, total_prompt_tokens, view}`, `UsageView`, `ModelPricing::{estimate, checked_estimate, CONSERVATIVE_FALLBACK}` (`$15` input / `$75` output per 1M tokens), `SpendCategory::{Inference, SandboxCompute, ExternalTool}`, and `BillingClass::{Billable, InternalNonBillable}`.
 - **`BudgetSnapshot::evaluate` (`allen_policy::spend`):** Evaluates `committed_cost + reserved_in_flight` and `committed_tokens` against `BudgetLimits` (`hard_cost_cap`, `hard_token_cap`, `soft_stop_bps`). Returns `SpendVerdict::{Allow, SoftStopForFinalTurn, DenyHardLimit, FailClosed}` (overflow or `soft_stop_bps > 10_000` fails closed).
 - **Conservative model-family pricing & multi-scope guardrails (`allen_policy::spend`):** `resolve_conservative_model_rates`, `estimate_conservative_cost_micros`, `resolve_effective_worker_cost`, and `evaluate_spend_guardrail_micros` enforce organization, project-window, and campaign caps alongside missing-telemetry, sub-floor bypass (`< $0.0001` reported when conservative estimate `>= $0.01`), and burn-rate anomaly guardrails (broadest blast radius first: `Organization -> ProjectWindow -> Campaign`).
 

@@ -185,15 +185,14 @@ pub(crate) fn parse_google_genai_json(
         .pointer("/usageMetadata/cachedContentTokenCount")
         .and_then(|v| v.as_u64())
         .unwrap_or(0);
-    let usage = TokenUsage {
-        input_tokens: raw_prompt_tokens.saturating_sub(cache_read_tokens),
-        output_tokens: val
-            .pointer("/usageMetadata/candidatesTokenCount")
+    let usage = TokenUsage::from_inclusive_prompt(
+        raw_prompt_tokens,
+        val.pointer("/usageMetadata/candidatesTokenCount")
             .and_then(|v| v.as_u64())
             .unwrap_or(0),
         cache_read_tokens,
-        cache_write_tokens: 0,
-    };
+        0,
+    );
     let finish_reason = val
         .pointer("/candidates/0/finishReason")
         .and_then(|v| v.as_str());

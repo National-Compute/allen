@@ -1,13 +1,13 @@
 //! OpenAI Chat Completions and OpenRouter request builder and SSE/JSON response parsers.
 
-#[cfg(test)]
-use super::parse_sse_frames;
 use super::{
     MAX_PRE_RESIDENCY_BUFFER_BYTES, ProviderStreamEvent, ProviderStreamMachine, SseFrameDecoder,
     classify_inline_sse_error, next_chunk_or_closed, normalize_direct_openai_model_id,
     openai_model_disallows_custom_temperature, parse_tool_arguments_json, record_residency_halt,
-    replay_tool_arguments_string, stream_event_approx_bytes, validate_stream_completion,
+    replay_tool_arguments_string, stream_event_approx_bytes, validate_live_stream_completion,
 };
+#[cfg(test)]
+use super::{parse_sse_frames, validate_stream_completion};
 use crate::provider::{
     CompletionRequest, CompletionResponse, ProviderError, ProviderErrorKind, ProviderRegistry,
     Role, StopReason, StreamEvent,
@@ -28,18 +28,23 @@ fn parse_openai_completions_usage(u: &serde_json::Value, prev: TokenUsage) -> To
         .pointer("/prompt_tokens_details/cached_tokens")
         .and_then(|v| v.as_u64())
         .unwrap_or(prev.cache_read_tokens);
-    let input_tokens = match u.get("prompt_tokens").and_then(|v| v.as_u64()) {
-        Some(raw_prompt_tokens) => raw_prompt_tokens.saturating_sub(cache_read_tokens),
-        None => prev.input_tokens,
-    };
-    TokenUsage {
-        input_tokens,
-        output_tokens: u
-            .get("completion_tokens")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(prev.output_tokens),
-        cache_read_tokens,
-        cache_write_tokens: 0,
+    let output_tokens = u
+        .get("completion_tokens")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(prev.output_tokens);
+    match u.get("prompt_tokens").and_then(|v| v.as_u64()) {
+        Some(raw_prompt_tokens) => TokenUsage::from_inclusive_prompt(
+            raw_prompt_tokens,
+            output_tokens,
+            cache_read_tokens,
+            0,
+        ),
+        None => TokenUsage::from_exclusive_prompt(
+            prev.input_tokens,
+            output_tokens,
+            cache_read_tokens,
+            0,
+        ),
     }
 }
 
@@ -121,7 +126,9 @@ pub(super) async fn stream_openai_completions_live(
                 }
             };
             let _ = fsm.consume(&ProviderStreamEvent::Chunk);
-            if let Some(err_obj) = val.get("error").filter(|v| !v.is_null()) {
+            if let Some(err_obj) = val.get("error").filter(|v| !v.is_null()).or_else(|| {
+                (val.get("type").and_then(|v| v.as_str()) == Some("error")).then_some(&val)
+            }) {
                 buffered_events.clear();
                 let _ = tx
                     .send(StreamEvent::Error(classify_inline_sse_error(
@@ -263,6 +270,11 @@ pub(super) async fn stream_openai_completions_live(
         }
     }
 
+    if let Err(err) = validate_live_stream_completion(&fsm) {
+        buffered_events.clear();
+        let _ = tx.send(StreamEvent::Error(err)).await;
+        return;
+    }
     if !residency_verified {
         if let Err(err) = request.policy.verify_answering_provider_with_registry(
             answering_provider.as_deref(),
@@ -278,11 +290,6 @@ pub(super) async fn stream_openai_completions_live(
                 return;
             }
         }
-    }
-
-    if let Err(err) = validate_stream_completion(&fsm) {
-        let _ = tx.send(StreamEvent::Error(err)).await;
-        return;
     }
     let resolved_provider = answering_provider.or_else(|| Some(provider_name.to_owned()));
     if let Err(err) = request
@@ -539,7 +546,11 @@ pub(crate) fn parse_openai_completions_sse(
             safe_message: format!("invalid OpenAI SSE chunk: {e}"),
         })?;
         let _ = fsm.consume(&ProviderStreamEvent::Chunk);
-        if let Some(err_obj) = val.get("error").filter(|v| !v.is_null()) {
+        if let Some(err_obj) = val
+            .get("error")
+            .filter(|v| !v.is_null())
+            .or_else(|| (val.get("type").and_then(|v| v.as_str()) == Some("error")).then_some(&val))
+        {
             return Err(classify_inline_sse_error("OpenAI", err_obj));
         }
         if let Some(p) = val.get("provider").and_then(|v| v.as_str()) {

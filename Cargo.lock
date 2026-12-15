@@ -13,7 +13,7 @@ dependencies = [
 
 [[package]]
 name = "allen-agent"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "allen-credentials",
  "allen-harness",
@@ -38,7 +38,7 @@ dependencies = [
 
 [[package]]
 name = "allen-credentials"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "allen-http",
  "allen-model",
@@ -55,7 +55,7 @@ dependencies = [
 
 [[package]]
 name = "allen-harness"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "allen-credentials",
  "allen-http",
@@ -79,7 +79,7 @@ dependencies = [
 
 [[package]]
 name = "allen-http"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "allen-types",
  "base64",
@@ -104,7 +104,7 @@ dependencies = [
 
 [[package]]
 name = "allen-model"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "allen-http",
  "allen-types",
@@ -121,7 +121,7 @@ dependencies = [
 
 [[package]]
 name = "allen-policy"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "allen-types",
  "schemars",
@@ -134,7 +134,7 @@ dependencies = [
 
 [[package]]
 name = "allen-protocol"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "allen-types",
  "schemars",
@@ -145,7 +145,7 @@ dependencies = [
 
 [[package]]
 name = "allen-runtime"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "allen-http",
  "allen-model",
@@ -167,7 +167,7 @@ dependencies = [
 
 [[package]]
 name = "allen-store"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "allen-types",
  "futures-util",
@@ -180,7 +180,7 @@ dependencies = [
 
 [[package]]
 name = "allen-store-sqlite"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "allen-protocol",
  "allen-store",
@@ -198,7 +198,7 @@ dependencies = [
 
 [[package]]
 name = "allen-types"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "rust-fsm",
  "schemars",

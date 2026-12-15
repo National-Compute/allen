@@ -6285,3 +6285,755 @@ async fn prefix_wire_bytes_remain_immutable_across_turns_prior_to_compaction() {
         );
     }
 }
+
+#[tokio::test]
+async fn live_http_transient_503_sse_error_and_eof_retry_succeeds_with_prefix_invariance_and_atif_retry_count()
+ {
+    use crate::atif::{AtifExportOptions, export_entries_to_atif_json};
+    use allen_model::provider::Message;
+    use allen_model::transports::MultiProtocolHttpProvider;
+    use futures_util::stream::BoxStream;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    struct RecordingHttpProvider {
+        inner: MultiProtocolHttpProvider,
+        recorded: Mutex<Vec<CompletionRequest>>,
+    }
+
+    impl ModelProvider for RecordingHttpProvider {
+        fn stream(&self, request: CompletionRequest) -> BoxStream<'static, StreamEvent> {
+            self.recorded.lock().unwrap().push(request.clone());
+            self.inner.stream(request)
+        }
+    }
+
+    struct ToolCountHook(Arc<AtomicUsize>);
+    impl RuntimeHook for ToolCountHook {
+        fn on_before_tool_call(&self, _ctx: &ToolCallContext<'_>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    async fn read_one_http_request(s: &mut tokio::net::TcpStream) {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let mut header_end = None;
+        let mut content_len = 0usize;
+        while let Ok(n) = s.read(&mut tmp).await {
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if header_end.is_none()
+                && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+            {
+                let end = pos + 4;
+                header_end = Some(end);
+                let headers = String::from_utf8_lossy(&buf[..end]);
+                for line in headers.lines() {
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("content-length")
+                    {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+            }
+            if let Some(end) = header_end
+                && buf.len() >= end + content_len
+            {
+                break;
+            }
+        }
+    }
+
+    let attempt = Arc::new(AtomicUsize::new(0));
+    let attempt_srv = Arc::clone(&attempt);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            read_one_http_request(&mut s).await;
+            let n = attempt_srv.fetch_add(1, Ordering::SeqCst);
+            let resp = match n {
+                // Attempt 0: HTTP 503 Service Unavailable
+                0 => {
+                    let body = r#"{"error":{"type":"service_unavailable_error","message":"upstream 503 overloaded"}}"#;
+                    format!(
+                        "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                }
+                // Attempt 1: HTTP 200 SSE inline service_unavailable_error frame
+                1 => concat!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                    "data: {\"type\":\"error\",\"code\":\"service_unavailable_error\",\"message\":\"temporary sse drop\"}\n\n",
+                )
+                .to_owned(),
+                // Attempt 2: HTTP 200 SSE truncated unexpected EOF before [DONE]
+                2 => concat!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                    "data: {\"id\":\"c1\",\"model\":\"gpt-4.1\",\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n",
+                )
+                .to_owned(),
+                // Attempt 3: Turn 1 succeeds with one read tool call + [DONE]
+                3 => concat!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                    "data: {\"id\":\"c1\",\"model\":\"gpt-4.1\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"src/lib.rs\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                    "data: {\"id\":\"c1\",\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":12}}\n\n",
+                    "data: [DONE]\n\n",
+                )
+                .to_owned(),
+                // Attempt 4: Turn 2 final completion + [DONE]
+                _ => concat!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                    "data: {\"id\":\"c2\",\"model\":\"gpt-4.1\",\"choices\":[{\"delta\":{\"content\":\"Recovered cleanly after transient failures.\"},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: {\"id\":\"c2\",\"usage\":{\"prompt_tokens\":160,\"completion_tokens\":10,\"prompt_tokens_details\":{\"cached_tokens\":120}}}\n\n",
+                    "data: [DONE]\n\n",
+                )
+                .to_owned(),
+            };
+            let _ = s.write_all(resp.as_bytes()).await;
+            let _ = s.shutdown().await;
+        }
+    });
+
+    let base_url = HttpUrl::try_new(format!("http://{addr}")).unwrap();
+    let http_provider = MultiProtocolHttpProvider::new(
+        "openai",
+        base_url,
+        Arc::new(StaticKeyProvider::new(
+            SecretString::try_new("sk-loopback-test").unwrap(),
+        )),
+    )
+    .with_buffer_until_verified(false);
+    let recording_provider = Arc::new(RecordingHttpProvider {
+        inner: http_provider,
+        recorded: Mutex::new(Vec::new()),
+    });
+
+    let store = Arc::new(InMemoryStore::new());
+    let tenant = tid("org:live-retry");
+    let session = sid("sess:live-retry-1");
+    store.create_session(&tenant, &session, None).await.unwrap();
+    let lease = store
+        .acquire_session_lease(&tenant, &session, &oid("worker"), Duration::from_secs(60))
+        .await
+        .unwrap();
+
+    let ws = Arc::new(InMemoryMockWorkspace::new());
+    ws.try_insert("src/lib.rs", "pub fn ok() {}\n").unwrap();
+    let tool_execs = Arc::new(AtomicUsize::new(0));
+
+    let runtime = Arc::new(
+        SessionRuntime::builder(
+            Arc::clone(&store),
+            Arc::clone(&recording_provider) as Arc<dyn ModelProvider>,
+            auditor_gate(),
+            Arc::new(StaticToolRegistry::try_new(mock_readonly_tools(ws)).unwrap()),
+        )
+        .build(),
+    );
+    let opts = RuntimeOptions::new("gpt-4.1", WireProtocol::OpenAiCompletions)
+        .with_max_provider_retries(4)
+        .with_retry_base_backoff(pdur_ms(1))
+        .with_runtime_hook(Arc::new(ToolCountHook(Arc::clone(&tool_execs))));
+
+    let (tx, rx) = mpsc::channel(16);
+    let (_cancel_tx, cancel) = watch::channel(false);
+    let rt = Arc::clone(&runtime);
+    let lease_run = lease.clone();
+    let task = tokio::spawn(async move {
+        rt.serve_session_with_outcome(
+            lease_run,
+            PromptPrefix::stable_only("Inspect repository cleanly."),
+            opts,
+            rx,
+            cancel,
+        )
+        .await
+    });
+    tx.send(cmd(
+        "cmd:open",
+        SessionCommandBody::OpenAndConfigure { controls: vec![] },
+    ))
+    .await
+    .unwrap();
+    tx.send(cmd(
+        "cmd:retry-submit",
+        SessionCommandBody::Submit {
+            behavior: InputBehavior::Start,
+            blocks: vec![ContentBlock::text("Read src/lib.rs")],
+        },
+    ))
+    .await
+    .unwrap();
+    tx.send(cmd("cmd:close", SessionCommandBody::Close))
+        .await
+        .unwrap();
+    drop(tx);
+
+    let outcome = task
+        .await
+        .unwrap()
+        .expect("serve outcome")
+        .expect("run outcome");
+    srv.abort();
+
+    assert_eq!(outcome.stop_reason, TurnStopReason::Completed);
+    assert_eq!(outcome.turns, 2);
+    assert_eq!(
+        outcome.final_response.as_ref().unwrap().content,
+        vec![ContentBlock::text(
+            "Recovered cleanly after transient failures."
+        )]
+    );
+    assert_eq!(tool_execs.load(Ordering::SeqCst), 1);
+    assert_eq!(attempt.load(Ordering::SeqCst), 5);
+
+    let reqs = recording_provider.recorded.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 5);
+    let summary = assert_prefix_stable(&reqs);
+    assert_eq!(summary.request_count, 5);
+    assert_eq!(summary.epoch_count, 1);
+    assert_eq!(summary.prefix_sha256s[0], summary.prefix_sha256s[3]);
+    let _: Vec<&Message> = reqs[0].messages.iter().collect();
+
+    let receipt = store
+        .lookup_receipt(&tenant, &session, &cid("cmd:retry-submit"))
+        .await
+        .unwrap()
+        .expect("submit receipt");
+    assert_eq!(receipt.settlement, CommandSettlement::Completed);
+    assert_eq!(receipt.payload_json["retry_count"], 3);
+
+    let branch = store
+        .load_branch(&tenant, &session, None)
+        .await
+        .unwrap()
+        .entries;
+    let doc = export_entries_to_atif_json(
+        &branch,
+        &AtifExportOptions {
+            session_id: session.as_str(),
+            agent_name: "allen",
+            agent_version: "1.6.0",
+            model_name: Some("gpt-4.1"),
+            tool_definitions: None,
+            status: "completed",
+        },
+    );
+    assert_eq!(doc["final_metrics"]["extra"]["retry_count"], 3);
+    assert_eq!(doc["final_metrics"]["extra"]["provider_retry_count"], 3);
+    assert_eq!(doc["steps"][1]["extra"]["retry_count"], 3);
+}
+
+#[tokio::test]
+async fn live_http_400_policy_refusal_never_retries() {
+    use crate::atif::{AtifExportOptions, export_entries_to_atif_json};
+    use allen_model::transports::MultiProtocolHttpProvider;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hits);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            let mut tmp = [0u8; 4096];
+            let _ = s.read(&mut tmp).await;
+            hits_srv.fetch_add(1, Ordering::SeqCst);
+            let body = r#"{"error":{"type":"invalid_request_error","code":"content_policy_violation","message":"request violates content policy"}}"#;
+            let resp = format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = s.write_all(resp.as_bytes()).await;
+            let _ = s.shutdown().await;
+        }
+    });
+
+    let base_url = HttpUrl::try_new(format!("http://{addr}")).unwrap();
+    let provider = Arc::new(
+        MultiProtocolHttpProvider::new(
+            "openai",
+            base_url,
+            Arc::new(StaticKeyProvider::new(
+                SecretString::try_new("sk-loopback-400").unwrap(),
+            )),
+        )
+        .with_buffer_until_verified(false),
+    );
+
+    let store = Arc::new(InMemoryStore::new());
+    let tenant = tid("org:live-400");
+    let session = sid("sess:live-400-1");
+    store.create_session(&tenant, &session, None).await.unwrap();
+    let lease = store
+        .acquire_session_lease(&tenant, &session, &oid("worker"), Duration::from_secs(60))
+        .await
+        .unwrap();
+
+    let runtime = Arc::new(
+        SessionRuntime::builder(
+            Arc::clone(&store),
+            provider as Arc<dyn ModelProvider>,
+            auditor_gate(),
+            Arc::new(StaticToolRegistry::try_new(vec![]).unwrap()),
+        )
+        .build(),
+    );
+    let opts = RuntimeOptions::new("gpt-4.1", WireProtocol::OpenAiCompletions)
+        .with_max_provider_retries(3)
+        .with_retry_base_backoff(pdur_ms(1));
+
+    let (tx, rx) = mpsc::channel(16);
+    let (_cancel_tx, cancel) = watch::channel(false);
+    let rt = Arc::clone(&runtime);
+    let task = tokio::spawn(async move {
+        rt.serve_session_with_outcome(
+            lease,
+            PromptPrefix::stable_only("Refusal boundary check."),
+            opts,
+            rx,
+            cancel,
+        )
+        .await
+    });
+    tx.send(cmd(
+        "cmd:open",
+        SessionCommandBody::OpenAndConfigure { controls: vec![] },
+    ))
+    .await
+    .unwrap();
+    tx.send(cmd(
+        "cmd:400-submit",
+        SessionCommandBody::Submit {
+            behavior: InputBehavior::Start,
+            blocks: vec![ContentBlock::text("trigger 400")],
+        },
+    ))
+    .await
+    .unwrap();
+    tx.send(cmd("cmd:close", SessionCommandBody::Close))
+        .await
+        .unwrap();
+    drop(tx);
+
+    let outcome = task
+        .await
+        .unwrap()
+        .expect("serve outcome")
+        .expect("run outcome");
+    srv.abort();
+
+    assert_eq!(outcome.stop_reason, TurnStopReason::ProviderFatalError);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    let receipt = store
+        .lookup_receipt(&tenant, &session, &cid("cmd:400-submit"))
+        .await
+        .unwrap()
+        .expect("submit receipt");
+    assert_eq!(receipt.settlement, CommandSettlement::Rejected);
+    assert_eq!(receipt.payload_json["retry_count"], 0);
+
+    let branch = store
+        .load_branch(&tenant, &session, None)
+        .await
+        .unwrap()
+        .entries;
+    let doc = export_entries_to_atif_json(
+        &branch,
+        &AtifExportOptions {
+            session_id: session.as_str(),
+            agent_name: "allen",
+            agent_version: "1.6.0",
+            model_name: Some("gpt-4.1"),
+            tool_definitions: None,
+            status: "completed",
+        },
+    );
+    assert_eq!(doc["final_metrics"]["extra"]["retry_count"], 0);
+    assert_eq!(doc["final_metrics"]["extra"]["provider_retry_count"], 0);
+}
+
+#[tokio::test]
+async fn max_turns_with_final_turn_prompt_runs_one_shot_tool_free_synthesis_and_stops_with_max_turns()
+ {
+    struct ToolCountHook(Arc<AtomicUsize>);
+    impl RuntimeHook for ToolCountHook {
+        fn on_before_tool_call(&self, _ctx: &ToolCallContext<'_>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let store = Arc::new(InMemoryStore::new());
+    let tenant = tid("org:maxturns-synth");
+    let session = sid("sess:maxturns-synth-1");
+    store.create_session(&tenant, &session, None).await.unwrap();
+    let lease = store
+        .acquire_session_lease(&tenant, &session, &oid("worker"), Duration::from_secs(60))
+        .await
+        .unwrap();
+
+    let ws = Arc::new(InMemoryMockWorkspace::new());
+    ws.try_insert("src/lib.rs", "pub fn alpha() -> u32 { 7 }\n")
+        .unwrap();
+    let tool_execs = Arc::new(AtomicUsize::new(0));
+
+    let provider = Arc::new(ScriptedProvider::new());
+    for turn_i in 1..=2u32 {
+        provider.push_response(CompletionResponse {
+            content: vec![ContentBlock::ToolCall {
+                id: format!("call_{turn_i}"),
+                name: "read".into(),
+                arguments: serde_json::json!({ "path": "src/lib.rs" }),
+            }],
+            stop_reason: StopReason::ToolUse,
+            usage: TokenUsage {
+                input_tokens: 40,
+                output_tokens: 10,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+            },
+            reported_cost: Some(micro(100)),
+            answering_provider: Some("anthropic".into()),
+            model_id: "claude-sonnet-4-5".into(),
+        });
+    }
+    provider.push_response(CompletionResponse {
+        content: vec![ContentBlock::text(
+            "One-shot final synthesis summary produced at max_turns.",
+        )],
+        stop_reason: StopReason::Stop,
+        usage: TokenUsage {
+            input_tokens: 60,
+            output_tokens: 16,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+        },
+        reported_cost: Some(micro(120)),
+        answering_provider: Some("anthropic".into()),
+        model_id: "claude-sonnet-4-5".into(),
+    });
+
+    let runtime = SessionRuntime::builder(
+        Arc::clone(&store),
+        Arc::clone(&provider) as Arc<dyn ModelProvider>,
+        auditor_gate(),
+        Arc::new(StaticToolRegistry::try_new(mock_readonly_tools(ws)).unwrap()),
+    )
+    .build();
+    let opts = RuntimeOptions::new("claude-sonnet-4-5", WireProtocol::AnthropicMessages)
+        .with_max_turns(std::num::NonZeroU32::new(2).unwrap())
+        .with_final_turn_prompt("Synthesize the final answer now without calling any tools.")
+        .with_runtime_hook(Arc::new(ToolCountHook(Arc::clone(&tool_execs))));
+
+    let (_tx, cancel) = watch::channel(false);
+    let outcome = runtime
+        .run_once(
+            lease,
+            PromptPrefix::stable_only("Inspect workspace concisely."),
+            vec![ContentBlock::text("Read files and summarize")],
+            opts,
+            cancel,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(outcome.stop_reason, TurnStopReason::MaxTurns);
+    assert_eq!(outcome.turns, 3);
+    assert_eq!(
+        outcome.final_response.as_ref().unwrap().content,
+        vec![ContentBlock::text(
+            "One-shot final synthesis summary produced at max_turns."
+        )]
+    );
+    assert_eq!(tool_execs.load(Ordering::SeqCst), 1);
+
+    let reqs = provider.recorded_requests();
+    assert_eq!(reqs.len(), 3);
+    assert!(!reqs[0].tools.is_empty());
+    assert!(!reqs[1].tools.is_empty());
+    assert!(
+        reqs[2].tools.is_empty(),
+        "synthesis turn at max_turns must strip all tool declarations"
+    );
+    assert!(
+        serde_json::to_string(reqs[2].messages.last().unwrap())
+            .unwrap()
+            .contains("Synthesize the final answer now without calling any tools."),
+        "synthesis turn must append final_turn_prompt at the tail"
+    );
+}
+
+#[tokio::test]
+async fn prefix_cache_invariance_with_tail_turn_meter_hook_and_compaction_epochs() {
+    use allen_model::provider::Message;
+
+    struct TailTurnMeterHook;
+    impl RuntimeHook for TailTurnMeterHook {
+        fn on_before_model_call(&self, ctx: &mut ModelCallContext<'_>) {
+            ctx.request.messages.push(Message {
+                role: Role::User,
+                content: vec![ContentBlock::text(format!(
+                    "[turn-meter: turn={}]",
+                    ctx.turn
+                ))],
+            });
+        }
+    }
+
+    // 1. Multi-turn run with tail-only turn meter keeps every prefix SHA-256 identical.
+    let store_a = Arc::new(InMemoryStore::new());
+    let tenant_a = tid("org:tail-meter");
+    let session_a = sid("sess:tail-meter-1");
+    store_a
+        .create_session(&tenant_a, &session_a, None)
+        .await
+        .unwrap();
+    let lease_a = store_a
+        .acquire_session_lease(
+            &tenant_a,
+            &session_a,
+            &oid("worker"),
+            Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+
+    let ws_a = Arc::new(InMemoryMockWorkspace::new());
+    ws_a.try_insert("src/lib.rs", "pub fn m() {}\n").unwrap();
+    let provider_a = Arc::new(ScriptedProvider::new());
+    for i in 1..=4u32 {
+        provider_a.push_response(CompletionResponse {
+            content: vec![ContentBlock::ToolCall {
+                id: format!("call_m_{i}"),
+                name: "read".into(),
+                arguments: serde_json::json!({ "path": "src/lib.rs" }),
+            }],
+            stop_reason: StopReason::ToolUse,
+            usage: TokenUsage {
+                input_tokens: 40,
+                output_tokens: 10,
+                cache_read_tokens: 100 * u64::from(i),
+                cache_write_tokens: 0,
+            },
+            reported_cost: Some(micro(100)),
+            answering_provider: Some("anthropic".into()),
+            model_id: "claude-sonnet-4-5".into(),
+        });
+    }
+    provider_a.push_response(CompletionResponse {
+        content: vec![ContentBlock::text("Tail meter left prefix cache intact.")],
+        stop_reason: StopReason::Stop,
+        usage: TokenUsage {
+            input_tokens: 10,
+            output_tokens: 10,
+            cache_read_tokens: 500,
+            cache_write_tokens: 0,
+        },
+        reported_cost: Some(micro(80)),
+        answering_provider: Some("anthropic".into()),
+        model_id: "claude-sonnet-4-5".into(),
+    });
+
+    let runtime_a = SessionRuntime::builder(
+        Arc::clone(&store_a),
+        Arc::clone(&provider_a) as Arc<dyn ModelProvider>,
+        auditor_gate(),
+        Arc::new(StaticToolRegistry::try_new(mock_readonly_tools(ws_a)).unwrap()),
+    )
+    .build();
+    let opts_a = RuntimeOptions::new("claude-sonnet-4-5", WireProtocol::AnthropicMessages)
+        .with_max_turns(std::num::NonZeroU32::new(8).unwrap())
+        .with_runtime_hook(Arc::new(TailTurnMeterHook));
+    let (_tx_a, cancel_a) = watch::channel(false);
+    let out_a = runtime_a
+        .run_once(
+            lease_a,
+            PromptPrefix::stable_only("Stable instructions."),
+            vec![ContentBlock::text("Run tail turn-meter cache test.")],
+            opts_a,
+            cancel_a,
+        )
+        .await
+        .unwrap();
+    assert_eq!(out_a.stop_reason, TurnStopReason::Completed);
+    assert_eq!(out_a.turns, 5);
+
+    let reqs_a = provider_a.recorded_requests();
+    let summary_a = assert_prefix_stable_with_options(
+        &reqs_a,
+        PrefixStabilityOptions {
+            trailing_volatile_messages: 1,
+            allow_compaction_epochs: false,
+        },
+    );
+    assert_eq!(summary_a.request_count, 5);
+    assert_eq!(summary_a.epoch_count, 1);
+
+    // Negative check: mutating a non-tail prefix message fails both strict and epoch assertions.
+    let mut tampered = reqs_a.clone();
+    tampered[2].messages[1] = Message {
+        role: Role::User,
+        content: vec![ContentBlock::text("mutated user turn")],
+    };
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = assert_prefix_stable_with_options(
+                &tampered,
+                PrefixStabilityOptions {
+                    trailing_volatile_messages: 1,
+                    allow_compaction_epochs: false,
+                },
+            );
+        }))
+        .is_err()
+    );
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = assert_prefix_stable_with_options(
+                &tampered,
+                PrefixStabilityOptions {
+                    trailing_volatile_messages: 1,
+                    allow_compaction_epochs: true,
+                },
+            );
+        }))
+        .is_err()
+    );
+
+    // 2. Multi-turn run crossing compaction watermark resets once cleanly into Epoch 2, preserving
+    // byte-identical prefixes within each epoch alongside tail turn-meter hooks.
+    let store_b = Arc::new(InMemoryStore::new());
+    let tenant_b = tid("org:epoch-watermark");
+    let session_b = sid("sess:epoch-watermark-1");
+    store_b
+        .create_session(&tenant_b, &session_b, None)
+        .await
+        .unwrap();
+    let lease_b = store_b
+        .acquire_session_lease(
+            &tenant_b,
+            &session_b,
+            &oid("worker"),
+            Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+
+    let ws_b = Arc::new(InMemoryMockWorkspace::new());
+    ws_b.try_insert("src/lib.rs", "pub fn w() {}\n").unwrap();
+    let provider_b = Arc::new(ScriptedProvider::new());
+    // Turns 1 & 2 below threshold -> Turn 3 crosses 50% of 1000 tokens -> auto-compaction -> Turns 4 & 5.
+    let turn_prompt_tokens = [100u64, 200, 600, 120];
+    for (idx, &prompt_toks) in turn_prompt_tokens.iter().enumerate() {
+        provider_b.push_response(CompletionResponse {
+            content: vec![ContentBlock::ToolCall {
+                id: format!("call_w_{idx}"),
+                name: "read".into(),
+                arguments: serde_json::json!({ "path": "src/lib.rs" }),
+            }],
+            stop_reason: StopReason::ToolUse,
+            usage: TokenUsage {
+                input_tokens: prompt_toks,
+                output_tokens: 15,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+            },
+            reported_cost: Some(micro(100)),
+            answering_provider: Some("anthropic".into()),
+            model_id: "claude-sonnet-4-5".into(),
+        });
+    }
+    provider_b.push_response(CompletionResponse {
+        content: vec![ContentBlock::text(
+            "Epoch 2 remained cache-stable after compaction.",
+        )],
+        stop_reason: StopReason::Stop,
+        usage: TokenUsage {
+            input_tokens: 160,
+            output_tokens: 12,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+        },
+        reported_cost: Some(micro(80)),
+        answering_provider: Some("anthropic".into()),
+        model_id: "claude-sonnet-4-5".into(),
+    });
+
+    let compaction = CompactionConfig::new(NonZeroU64::new(1_000).unwrap())
+        .with_threshold_bps(bps(5_000))
+        .with_keep_recent_entries(2);
+    let runtime_b = SessionRuntime::builder(
+        Arc::clone(&store_b),
+        Arc::clone(&provider_b) as Arc<dyn ModelProvider>,
+        auditor_gate(),
+        Arc::new(StaticToolRegistry::try_new(mock_readonly_tools(ws_b)).unwrap()),
+    )
+    .build();
+    let opts_b = RuntimeOptions::new("claude-sonnet-4-5", WireProtocol::AnthropicMessages)
+        .with_max_turns(std::num::NonZeroU32::new(8).unwrap())
+        .with_compaction(compaction)
+        .with_runtime_hook(Arc::new(TailTurnMeterHook));
+    let (_tx_b, cancel_b) = watch::channel(false);
+    let out_b = runtime_b
+        .run_once(
+            lease_b,
+            PromptPrefix::stable_only("Stable instructions."),
+            vec![ContentBlock::text("Cross compaction watermark.")],
+            opts_b,
+            cancel_b,
+        )
+        .await
+        .unwrap();
+    assert_eq!(out_b.stop_reason, TurnStopReason::Completed);
+    assert_eq!(out_b.turns, 5);
+
+    let reqs_b = provider_b.recorded_requests();
+    let summary_b = assert_prefix_stable_with_options(
+        &reqs_b,
+        PrefixStabilityOptions {
+            trailing_volatile_messages: 1,
+            allow_compaction_epochs: true,
+        },
+    );
+    assert_eq!(summary_b.request_count, 5);
+    assert_eq!(summary_b.epoch_count, 2);
+
+    // Without allow_compaction_epochs, the epoch reset must be rejected.
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = assert_prefix_stable_with_options(
+                &reqs_b,
+                PrefixStabilityOptions {
+                    trailing_volatile_messages: 1,
+                    allow_compaction_epochs: false,
+                },
+            );
+        }))
+        .is_err()
+    );
+
+    // Mutating system prompt head messages[0] must fail even with allow_compaction_epochs = true.
+    let mut head_tampered = reqs_b;
+    head_tampered[1].messages[0] = Message {
+        role: Role::System,
+        content: vec![ContentBlock::text("mutated system head")],
+    };
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = assert_prefix_stable_with_options(
+                &head_tampered,
+                PrefixStabilityOptions {
+                    trailing_volatile_messages: 1,
+                    allow_compaction_epochs: true,
+                },
+            );
+        }))
+        .is_err()
+    );
+}

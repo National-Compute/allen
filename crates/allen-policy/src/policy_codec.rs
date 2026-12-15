@@ -355,15 +355,14 @@ pub fn extract_json_metadata(body: &[u8]) -> ResponseMetadata {
         .pointer("/usage/prompt_tokens")
         .and_then(|v| v.as_u64())
         .unwrap_or(0);
-    let usage = TokenUsage {
-        input_tokens: raw_prompt_tokens.saturating_sub(cache_read_tokens),
-        output_tokens: val
-            .pointer("/usage/completion_tokens")
+    let usage = TokenUsage::from_inclusive_prompt(
+        raw_prompt_tokens,
+        val.pointer("/usage/completion_tokens")
             .and_then(|v| v.as_u64())
             .unwrap_or(0),
         cache_read_tokens,
-        cache_write_tokens: 0,
-    };
+        0,
+    );
     let reported_cost = val
         .pointer("/usage/cost")
         .and_then(|v| v.as_f64())

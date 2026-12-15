@@ -1,5 +1,6 @@
-//! Shared pure-Rust text and hexadecimal encoding helpers.
+//! Shared pure-Rust text, digest, and hexadecimal encoding helpers.
 
+use sha2::{Digest as _, Sha256};
 use std::fmt::Write as _;
 
 /// Formats `bytes` as lowercase hexadecimal ASCII without separators.
@@ -10,6 +11,12 @@ pub fn hex_lower(bytes: &[u8]) -> String {
         let _ = write!(&mut out, "{b:02x}");
     }
     out
+}
+
+/// Computes the lowercase hex SHA-256 digest of `bytes`.
+#[must_use]
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    hex_lower(&Sha256::digest(bytes))
 }
 
 /// Returns the largest UTF-8 char-boundary prefix of `input` whose byte length is at most
@@ -30,6 +37,18 @@ mod tests {
     fn hex_lower_encodes_empty_and_bytes() {
         assert_eq!(hex_lower(b""), "");
         assert_eq!(hex_lower(&[0x00, 0x0f, 0xa5, 0xff]), "000fa5ff");
+    }
+
+    #[test]
+    fn sha256_hex_matches_known_vector() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
     }
 
     #[test]

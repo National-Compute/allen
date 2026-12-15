@@ -187,6 +187,25 @@ async fn drive_retrying_stream<P: ModelProvider + ?Sized>(
             }
         }
 
+        if retry_err.is_none() {
+            let eof_err = ProviderError {
+                kind: if emitted_payload {
+                    crate::provider::ProviderErrorKind::MalformedResponse
+                } else {
+                    crate::provider::ProviderErrorKind::TransientUpstream
+                },
+                http_status: None,
+                retry_after: None,
+                safe_message: "upstream stream ended unexpectedly before completion".to_owned(),
+            };
+            if !emitted_payload && attempt < policy.max_retries() {
+                retry_err = Some(eof_err);
+            } else {
+                let _ = tx.send(StreamEvent::Error(eof_err)).await;
+                return;
+            }
+        }
+
         let Some(err) = retry_err else {
             return;
         };

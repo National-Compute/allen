@@ -35,3 +35,7 @@ pub use crate::skills::{
     SkillWorkspace, format_available_skills_section,
 };
 pub use crate::tools::{AskTool, TodoItem, TodoStatus, TodoTool};
+pub use allen_runtime::{
+    PrefixStabilityOptions, PrefixStabilitySummary, assert_prefix_stable,
+    assert_prefix_stable_with_options, prefix_sha256,
+};

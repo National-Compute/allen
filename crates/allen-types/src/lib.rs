@@ -12,10 +12,10 @@
 //! | --- | --- |
 //! | [`ids`] | Validated multi-tenant string identifiers ([`ids::TenantId`], [`ids::SessionId`], [`ids::RunId`], [`ids::CommandId`], [`ids::EntryId`], [`ids::EffectId`], [`ids::ModelId`], [`ids::ProviderId`]), [`ids::OwnerFence`], [`ids::SessionRevision`], and [`ids::ScopeEpochs`]. |
 //! | [`secret`] | Zero-dependency redacted [`secret::SecretString`] wrapper (`Debug`/`Display` emit `"[REDACTED]"`, never implements `Serialize`). |
-//! | [`text`] | Shared pure [`text::hex_lower`] and UTF-8 boundary [`text::truncate_utf8_prefix`] helpers. |
+//! | [`text`] | Shared pure [`text::hex_lower`], [`text::sha256_hex`], and UTF-8 boundary [`text::truncate_utf8_prefix`] helpers. |
 //! | [`time`] | Strictly positive [`time::PositiveDuration`] wrapper for timeouts, retry intervals, and lease TTLs. |
 //! | [`http`] | Validated [`http::HttpUrl`], CRLF/NUL-safe [`http::HeaderPair`], and [`http::HttpTimeouts`]. |
-//! | [`money`] | Checked integer [`money::MicroUsd`], [`money::BasisPoints`], [`money::TokenUsage`], [`money::ModelPricing`], [`money::PricingCatalog`], [`money::SpendCategory`], and [`money::BillingClass`]. |
+//! | [`money`] | Checked integer [`money::MicroUsd`], [`money::BasisPoints`], [`money::TokenUsage`], [`money::UsageView`], [`money::ModelPricing`], [`money::PricingCatalog`], [`money::SpendCategory`], and [`money::BillingClass`]. |
 //! | [`residency`] | Jurisdictional [`residency::ResidencyPolicy`], [`residency::ProviderPolicy`], [`residency::ProviderRegistry`], and [`residency::CachePolicy`]. |
 //! | [`tool`] | Model-visible [`tool::ToolDeclaration`] schema and deterministic `schema_sha256` digest. |
 //! | [`lifecycle`] | Session lifecycle FSM ([`lifecycle::transition_session_lifecycle`]), [`lifecycle::classify_submit`], and [`lifecycle::CommandSettlement`]. |

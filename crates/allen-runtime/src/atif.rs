@@ -356,6 +356,8 @@ pub fn export_entries_to_atif_json(
     let mut saw_assistant_turn = false;
     let mut total_tool_calls: u64 = 0;
     let mut total_tool_errors: u64 = 0;
+    let mut total_retry_count: u64 = 0;
+    let mut pending_step_retries: u64 = 0;
     let mut provider_retries: Vec<serde_json::Value> = Vec::new();
     let mut terminal_provider_error: Option<(String, String)> = None;
 
@@ -473,12 +475,21 @@ pub fn export_entries_to_atif_json(
                         serde_json::json!({ "results": obs_results }),
                     );
                 }
+                let step_retries = std::mem::take(&mut pending_step_retries);
+                if step_retries > 0 {
+                    step_obj.insert(
+                        "extra".to_owned(),
+                        serde_json::json!({ "retry_count": step_retries }),
+                    );
+                }
                 steps.push(serde_json::Value::Object(step_obj));
             }
             SessionEntryPayload::Custom {
                 custom_type,
                 payload,
             } if custom_type == "allen:provider_retry:v1" => {
+                total_retry_count = total_retry_count.saturating_add(1);
+                pending_step_retries = pending_step_retries.saturating_add(1);
                 if provider_retries.len() < 64 {
                     provider_retries.push(serde_json::json!({
                         "attempt": payload.get("attempt").cloned().unwrap_or(serde_json::Value::Null),
@@ -558,8 +569,12 @@ pub fn export_entries_to_atif_json(
         serde_json::json!(total_tool_errors),
     );
     extra_obj.insert(
+        "retry_count".to_owned(),
+        serde_json::json!(total_retry_count),
+    );
+    extra_obj.insert(
         "provider_retry_count".to_owned(),
-        serde_json::json!(provider_retries.len() as u64),
+        serde_json::json!(total_retry_count),
     );
     if !provider_retries.is_empty() {
         extra_obj.insert(
