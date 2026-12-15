@@ -3,7 +3,7 @@
 Self-contained technical context for the Allen open-source Rust agent harness (`MIT OR Apache-2.0`, Rust edition `2024`, MSRV `1.94`, `#![forbid(unsafe_code)]`).
 Aggregates the repository overview, workspace layout, Layered Standard Specification (`docs/standard/*.md`), and compiling SDK recipes for `allen-agent`, `CredentialGrant`, and `decide()`.
 
-> **Crate Versions (`1.6.0`):** Published `1.6.0` crates across Layers 0–4 (`allen-types` through `allen-agent`) include `Agent` (confined `read`/`write`/`edit`/`bash`/`ls`/`find`/`grep`, `JsonOutputCheck`, full `ProviderPolicy`/retry/pricing/sampling controls, and multi-session `SharedSpendLedger`), `SessionRuntime`, `GuardApprovalHook`, `MicroUsd`, `allen_http::grants::CredentialGrant`, `allen_credentials::grants::load_grant_store_from_file`, out-of-band `decide()` with `SharedSpendLedger::try_reserve` / `SpendReservation`, and `RetryingModelProvider` / `RetryPolicy` with OpenAI Direct ZDR wire parity.
+> **Crate Versions (`1.7.0`):** Published `1.7.0` crates across Layers 0–4 (`allen-types` through `allen-agent`) include `Agent` (confined `read`/`write`/`edit`/`bash`/`ls`/`find`/`grep`, `JsonOutputCheck`, full `ProviderPolicy`/retry/pricing/sampling controls, and multi-session `SharedSpendLedger`), `SessionRuntime` (with transient HTTP/SSE EOF retry hardening, one-shot `final_turn_prompt` synthesis at `max_turns`, and `prefix_sha256`/`assert_prefix_stable`), `GuardApprovalHook`, `MicroUsd` with disjoint `UsageView` / `checked_estimate`, `allen_http::grants::CredentialGrant`, `allen_credentials::grants::load_grant_store_from_file`, out-of-band `decide()` with `SharedSpendLedger::try_reserve` / `SpendReservation`, and `RetryingModelProvider` / `RetryPolicy` with OpenAI Direct ZDR and `ToolDeclaration::strict` wire parity.
 
 ---
 
@@ -14,7 +14,7 @@ Aggregates the repository overview, workspace layout, Layered Standard Specifica
   <img src="docs/assets/allen-banner.png" alt="Allen — Lightweight, durable Rust agent harness" width="100%" />
 </p>
 
-<h1 align="center">Allen 1.6</h1>
+<h1 align="center">Allen 1.7</h1>
 <p align="center">
   Lightweight, durable Rust agent harness for production AI workflows.<br />
   Dual-licensed under <code>MIT OR Apache-2.0</code> · Rust 2024 · MSRV <code>1.94</code> · Built by <a href="https://nationalcompute.io">National Compute</a>
@@ -35,7 +35,7 @@ Aggregates the repository overview, workspace layout, Layered Standard Specifica
 
 Most AI agent frameworks break down once you run them in production: prompt rules slip under untrusted tool output, floating-point spend counters drift, crashed workers replay live HTTP or repository mutations, and unguarded fetchers follow redirects to internal metadata hosts.
 
-**Allen 1.6** is an open-source Rust agent harness engineered for lightweight memory use, compiled state-machine policy guards, durable append-only execution, single-owner Tokio actors, HTTP/2 pooled transport with post-quantum TLS, and DNS-pinned HTTP egress. Every crate enforces `#![forbid(unsafe_code)]`, `#![warn(missing_docs)]`, `warnings = "deny"`, Rust edition `2024`, and MSRV `1.94`.
+**Allen 1.7** is an open-source Rust agent harness engineered for lightweight memory use, compiled state-machine policy guards, durable append-only execution, single-owner Tokio actors, HTTP/2 pooled transport with post-quantum TLS, and DNS-pinned HTTP egress. Every crate enforces `#![forbid(unsafe_code)]`, `#![warn(missing_docs)]`, `warnings = "deny"`, Rust edition `2024`, and MSRV `1.94`.
 
 ## Why Allen
 
@@ -78,30 +78,30 @@ See [`docs/workspace-layout.md`](docs/workspace-layout.md) for the full 11-crate
 
 ### Consuming via Cargo
 
-Add `allen-agent` (`1.6.0` on [crates.io](https://crates.io)) for the batteries-included builder and confined workspace coding tools, or pick lower-layer Allen crates directly in `Cargo.toml`:
+Add `allen-agent` (`1.7.0` on [crates.io](https://crates.io)) for the batteries-included builder and confined workspace coding tools, or pick lower-layer Allen crates directly in `Cargo.toml`:
 
 ```toml
 [dependencies]
-allen-agent = "1.6"
+allen-agent = "1.7"
 tokio = { version = "1.48", features = ["rt-multi-thread", "macros"] }
 ```
 
-`Allen 1.6` expands Layer 4 (`allen-agent`) with confined read-only workspace inspection tools (`ls`, `find`, `grep` with `.gitignore` support and symlink rejection), optional 1-based line-numbered `read`, structured `JsonOutputCheck` + `extract_json_object`, full `AgentBuilder` controls (`with_provider_policy`, `with_temperature`, `with_max_output_tokens`, `with_pricing`, `with_retry_policy`, `with_final_check`, `with_shared_spend_ledger`, `with_soft_stop_ratio`, `with_final_turn_prompt`), `AgentSession::last_thinking()`, and multi-session `SharedSpendLedger` accounting alongside `Allen 1.5`'s direct OpenAI ZDR wire parity, `RetryingModelProvider`, and RAII `SpendReservation`.
+`Allen 1.7` adds transient HTTP/SSE EOF and inline-error retry hardening with `retry_count` receipt and ATIF reporting, disjoint cached/uncached input token accounting (`TokenUsage::from_inclusive_prompt`, `from_exclusive_prompt`, `UsageView`, `ModelPricing::checked_estimate`), one-shot `final_turn_prompt` synthesis at `max_turns`, `prefix_sha256` / `assert_prefix_stable` prefix-cache invariance checks, and `ToolDeclaration::strict` forwarding on OpenAI Responses wires alongside `Allen 1.6`'s confined read-only tools, `JsonOutputCheck`, full `AgentBuilder` controls, and multi-session `SharedSpendLedger`.
 
 Or wire Layers 0–3 directly:
 
 ```toml
 [dependencies]
-allen-types = "1.6"
-allen-policy = "1.6"
-allen-store = "1.6"
-allen-model = "1.6"
-allen-runtime = "1.6"
-allen-harness = "1.6"
+allen-types = "1.7"
+allen-policy = "1.7"
+allen-store = "1.7"
+allen-model = "1.7"
+allen-runtime = "1.7"
+allen-harness = "1.7"
 tokio = { version = "1.48", features = ["rt", "macros", "sync"] }
 ```
 
-Add `allen-store-sqlite = "1.6"` (or `allen-agent = { version = "1.6", features = ["sqlite"] }`) when persisting sessions to SQLite instead of `InMemoryStore`.
+Add `allen-store-sqlite = "1.7"` (or `allen-agent = { version = "1.7", features = ["sqlite"] }`) when persisting sessions to SQLite instead of `InMemoryStore`.
 
 ### Minimal Layer 4 Agent Example
 
@@ -446,7 +446,7 @@ All entity identifiers, boundary primitives, and session records are typed newty
 | --- | --- | --- |
 | `ids` | `TenantId`, `SessionId`, `RunId`, `CommandId`, `EntryId`, `EffectId`, `ModelId`, `ProviderId`, `OwnerFence(u64)`, `SessionRevision(u64)`, `ScopeEpochs { branch_epoch, activity_epoch }` | Explicit multi-tenant & DAG entity keys, monotonic fencing epochs (`StoreError::StaleFence`), optimistic CAS revisions, and `/tree` branch vs. activity epoch separation |
 | `secret` | `SecretString` | Redacted secret wrapper (`Debug`/`Display` emit `"[REDACTED]"`, never implements `Serialize`, drop-time memory scrubbing via `zeroize`) |
-| `text` | `hex_lower`, `truncate_utf8_prefix` | Lowercase hexadecimal digest encoding and UTF-8 char-boundary truncation shared across policy, protocol, SQLite, runtime, and harness crates |
+| `text` | `hex_lower`, `sha256_hex`, `truncate_utf8_prefix` | Lowercase hexadecimal digest encoding, SHA-256 hex hashing, and UTF-8 char-boundary truncation shared across policy, protocol, SQLite, runtime, and harness crates |
 | `time` | `PositiveDuration` | Strictly non-zero duration wrapper for timeouts, retry intervals, and lease TTLs |
 | `http` | `HttpUrl`, `HeaderPair`, `HttpTimeouts` | Validated URLs, CRLF/NUL-safe headers, and explicit `connect` / `response_headers` / `idle_read` bounds |
 | `residency` | `ResidencyPolicy`, `ProviderPolicy`, `ProviderRegistry`, `CachePolicy` | Jurisdictional residency, ZDR, prompt-cache retention/warming, and post-response provider verification |
@@ -460,7 +460,7 @@ All monetary calculations use exact checked integer `MicroUsd` (`$1.00 = 1_000_0
 
 ### Core Contracts
 
-- **`MicroUsd` & `PricingCatalog` (`allen_types::money`):** `checked_add`, `checked_sub`, `checked_mul`, `saturating_add`, `saturating_sub`, `try_from_usd_nearest`, `try_from_usd_floor`, `try_from_usd_ceil`, `format_usd_2`, `format_usd_4`, `ModelPricing::CONSERVATIVE_FALLBACK` (`$15` input / `$75` output per 1M tokens), `SpendCategory::{Inference, SandboxCompute, ExternalTool}`, and `BillingClass::{Billable, InternalNonBillable}`.
+- **`MicroUsd`, `TokenUsage` & `PricingCatalog` (`allen_types::money`):** `checked_add`, `checked_sub`, `checked_mul`, `saturating_add`, `saturating_sub`, `try_from_usd_nearest`, `try_from_usd_floor`, `try_from_usd_ceil`, `format_usd_2`, `format_usd_4`, `TokenUsage::{from_inclusive_prompt, from_exclusive_prompt, uncached_input_tokens, total_prompt_tokens, view}`, `UsageView`, `ModelPricing::{estimate, checked_estimate, CONSERVATIVE_FALLBACK}` (`$15` input / `$75` output per 1M tokens), `SpendCategory::{Inference, SandboxCompute, ExternalTool}`, and `BillingClass::{Billable, InternalNonBillable}`.
 - **`BudgetSnapshot::evaluate` (`allen_policy::spend`):** Evaluates `committed_cost + reserved_in_flight` and `committed_tokens` against `BudgetLimits` (`hard_cost_cap`, `hard_token_cap`, `soft_stop_bps`). Returns `SpendVerdict::{Allow, SoftStopForFinalTurn, DenyHardLimit, FailClosed}` (overflow or `soft_stop_bps > 10_000` fails closed).
 - **Conservative model-family pricing & multi-scope guardrails (`allen_policy::spend`):** `resolve_conservative_model_rates`, `estimate_conservative_cost_micros`, `resolve_effective_worker_cost`, and `evaluate_spend_guardrail_micros` enforce organization, project-window, and campaign caps alongside missing-telemetry, sub-floor bypass (`< $0.0001` reported when conservative estimate `>= $0.01`), and burn-rate anomaly guardrails (broadest blast radius first: `Organization -> ProjectWindow -> Campaign`).
 
@@ -632,7 +632,8 @@ Layer 2 builds model streaming and secret-safe credential resolution on top of [
 
 ## `allen-model`
 
-- **Wire dialects (`WireProtocol`):** Incremental streaming implementations for Anthropic Messages, OpenAI Responses, OpenAI Chat Completions, OpenAI Codex Responses, and Google `generateContent`.
+- **Wire dialects (`WireProtocol`):** Incremental streaming implementations for Anthropic Messages, OpenAI Responses, OpenAI Chat Completions, OpenAI Codex Responses, and Google `generateContent`, including direct OpenAI ZDR (`store: false`), Responses `text.format` JSON Schema translation, `ToolDeclaration::strict` forwarding on Responses wires, reasoning-model temperature handling, inclusive/exclusive cached token normalization, and sanitized structured HTTP error diagnostics (`error.{type,code,param,message}`).
+- **Transient retries & stream collection (`RetryPolicy`, `RetryingModelProvider`, `collect_completion`):** Bounded exponential backoff with `Retry-After` clamping for pre-payload transient `408`/`429`/`5xx` failures, inline SSE `type: "error"` frames, and unexpected live stream EOFs prior to protocol completion (`ProviderError::is_retryable`), never retrying non-transient client `4xx` responses (including `400`/`404`/auth/budget/policy refusals), residency errors, or streams that have already yielded payload deltas.
 - **Residency & zero-data-retention policy:** Enforces explicit `ProviderPolicy`, US residency guarantees, prompt-cache warmup policies (`CachePolicy`), and fail-closed unknown-provider rejection.
 - **Catalog & test doubles (`catalog`, `ScriptedProvider`):** Offline built-in model fallbacks plus `/models` discovery under the default `http` feature; compiling with `--no-default-features` strips async HTTP and compiles cleanly to `wasm32-unknown-unknown`.
 
@@ -651,9 +652,9 @@ Layer 3 separates durable turn orchestration (`allen-runtime`) from reusable cli
 ## `allen-runtime`
 
 - **Unified FSM & command loop (`SessionRuntime`, `turn_fsm`, `decide`):** Drives interactive command streams (`serve_session`, `serve_session_with_outcome`) and batch runs (`run_once`, `resume_from_store`) against any `AgentStore` with optimistic `SessionRevision` CAS, idempotent `CommandId` receipts, crash-safe `Claimed -> Unknown` recovery, and background `LeaseHeartbeat`. Exposes out-of-band typed `decide()` and `SessionRuntime::decide()` (`DecisionQuestion`, `DecisionRequest`, `DecisionResult`, `DecisionOptions`, `DecisionError`, `SharedSpendLedger`) to answer `Bool`, `Enum`, `Number`, and `JsonSchema` questions with zero `AgentStore` reads/writes while enforcing `ProviderPolicy` residency, integer `MicroUsd` `BudgetLimits`, and `UsageMetricsSink` emission.
-- **Live control & bounded safety:** Handles mid-turn `Steer`, `FollowUp`, `PriorityStop`, `/tree` branch switches (`SwitchLeaf`), external soft-stop, `Running -> Waiting -> Running` dialog/approval pauses, bounded transient retries without duplicate spend or turns, non-destructive compaction (`CompactionSummarizer`), and idle cache warmup.
+- **Live control, bounded safety & prefix-cache invariance:** Handles mid-turn `Steer`, `FollowUp`, `PriorityStop`, `/tree` branch switches (`SwitchLeaf`), external soft-stop, one-shot `final_turn_prompt` synthesis when `max_turns` is reached, `Running -> Waiting -> Running` dialog/approval pauses, bounded transient retries without duplicate spend or turns, non-destructive compaction (`CompactionSummarizer`), `prefix_sha256` / `assert_prefix_stable` / `assert_prefix_stable_with_options` prefix-invariance verification, and idle cache warmup.
 - **Tool & hook abstractions (`tools`, `hooks`):** Defines `Tool`, `TypedTool`, `TypedToolAdapter`, `ToolRegistry`, `StaticToolRegistry`, `ExecutionMode`, `RuntimeHook` (four interception points around model and tool steps), `EffectApprovalHook`, `FinalAnswerCheck`, `ChildOrchestrator`, and host telemetry callbacks via `UsageMetricsSink` (`UsageMetricSample`).
-- **Built-in web tools, trajectories & profiling (`web_tools`, `atif`, `profiling`):** Provides SSRF-hardened `WebFetchTool` and `WebSearchTool` on `allen-http`, Harbor ATIF-v1.8 trajectory export with secret redaction (`atif::redact_json_secrets`), structured `tracing` spans (`allen_runtime.*`), and optional `profiling` (`ProfilingConfig`, `ProfilingError`, `init_profiling`) and `tracy` (`frame_mark`, `secondary_frame_mark`, `is_tracy_connected`, `wait_for_tracy_connection`) features.
+- **Built-in web tools, trajectories & profiling (`web_tools`, `atif`, `profiling`):** Provides SSRF-hardened `WebFetchTool` and `WebSearchTool` on `allen-http`, Harbor ATIF-v1.8 trajectory export with secret redaction (`atif::redact_json_secrets`) and `retry_count` / `provider_retry_count` tracking, structured `tracing` spans (`allen_runtime.*`), and optional `profiling` (`ProfilingConfig`, `ProfilingError`, `init_profiling`) and `tracy` (`frame_mark`, `secondary_frame_mark`, `is_tracy_connected`, `wait_for_tracy_connection`) features.
 
 ## `allen-harness` (Layer 3b)
 
@@ -746,13 +747,13 @@ bash scripts/gitleaks-canary.sh
 Each publishable `allen-*` crate includes:
 
 - Dual `MIT OR Apache-2.0` licensing (`license.workspace = true`), `publish = true`, `edition = "2024"`, `rust-version = "1.94"`, `repository.workspace = true`, `readme = "README.md"`, `keywords`, `categories`, and `description`.
-- Semver caret (`^`) dependencies (including `version = "1.6.0"` alongside `path = "../..."` for internal workspace crates, with no `=` exact pins).
+- Semver caret (`^`) dependencies (including `version = "1.7.0"` alongside `path = "../..."` for internal workspace crates, with no `=` exact pins).
 - Crate-level `README.md`, zero-warning rustdoc (`RUSTDOCFLAGS="-D warnings"`), and passing `cargo test --doc` examples.
 - Zero `unsafe` code (`#![forbid(unsafe_code)]`) and zero `clippy` warnings (`-D warnings`).
 
 ---
 
-## SDK & Runtime Primitive Recipes (1.6.0)
+## SDK & Runtime Primitive Recipes (1.7.0)
 
 ### 1. Fluent Layer 4 SDK (`allen-agent`) with `GuardApprovalHook` and `MicroUsd` Caps
 

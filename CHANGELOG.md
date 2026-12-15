@@ -2,6 +2,17 @@
 
 All notable changes to the Allen workspace (`allen-types` through `allen-agent`) are documented in this file.
 
+## [1.7.0] - 2026-12-14
+
+### Added
+- **Separate cached and uncached input token accounting (`allen-types`, `allen-model`, `allen-policy`):** Added `UsageView`, `TokenUsage::from_inclusive_prompt`, `TokenUsage::from_exclusive_prompt`, `TokenUsage::uncached_input_tokens`, `TokenUsage::total_prompt_tokens`, `TokenUsage::view`, and checked integer `ModelPricing::checked_estimate`. OpenAI Chat Completions, OpenAI Responses, Google `generateContent`, Anthropic Messages, and `allen_policy::policy_codec::extract_json_metadata` parsers normalize cached reads via `from_inclusive_prompt` or `from_exclusive_prompt` so cached reads are billed once without double-counting uncached input tokens.
+- **One-shot `max_turns` synthesis turn (`allen-runtime`):** When `RuntimeOptions::final_turn_prompt` is configured and a run reaches `max_turns`, `SessionRuntime` records skipped unresolved tool calls, appends the synthesis prompt once with tool declarations stripped, and exits with `TurnStopReason::MaxTurns`.
+- **Prefix-cache invariance verification (`allen-types`, `allen-runtime`, `allen-harness`):** Added `allen_types::text::sha256_hex` and `allen_runtime::{PrefixStabilityOptions, PrefixStabilitySummary, prefix_sha256, assert_prefix_stable, assert_prefix_stable_with_options}` (re-exported in `allen_runtime::prelude` and `allen_harness::prelude`) to verify immutable `(tools, prefix_messages)` SHA-256 digests across turns with configurable trailing volatile messages and compaction epoch boundaries.
+- **OpenAI Responses `strict` tool schema forwarding & web tool schema parity (`allen-model`, `allen-runtime`):** `OpenAiResponses` and `OpenAiCodexResponses` request bodies forward `ToolDeclaration::strict` when specified, and `WebFetchTool` / `WebSearchTool` set `strict: Some(false)` to match their optional schema fields (`max_bytes`, `max_results`).
+
+### Changed
+- **Transient HTTP and SSE retry hardening (`allen-model`, `allen-runtime`):** `ProviderError::is_retryable` rejects all client `4xx` responses except `408 Request Timeout` and `429 Too Many Requests`; `execute_openai_chat_completion` delegates non-2xx responses to `classify_http_error`; `classify_inline_sse_error` handles generic `type: "error"` SSE frames, string numeric codes, and policy refusal messages across OpenAI Chat Completions and OpenAI Responses streams; `validate_live_stream_completion`, `RetryingModelProvider`, and `SessionRuntime` classify pre-payload live SSE EOF before protocol completion as `ProviderErrorKind::TransientUpstream`; and `SessionRuntime` records `retry_count` in command receipts and `export_entries_to_atif_json` step/final metrics alongside `provider_retry_count`.
+
 ## [1.6.0] - 2026-12-11
 
 ### Added
