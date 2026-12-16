@@ -68,11 +68,11 @@ See [`docs/workspace-layout.md`](docs/workspace-layout.md) for the full 11-crate
 The numbers below measure **local runtime overhead, memory footprint, and cold start** on Allen `1.7.0` using the included [`tools/allen-bench`](tools/allen-bench/README.md) harness (these are runtime systems benchmarks, not end-to-end LLM task evaluations). All runs executed on Apple M2 Max (`macOS 27.2.1`, `rustc 1.100.0`, `--release`, `tikv-jemallocator`): `2,000` measured iterations after `200` warmup iterations for latency, median of `3` runs for RSS, and median of `5` child processes for cold start.
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/National-Compute/allen/main/docs/assets/allen-bench-memory.png" width="1040" alt="Resident memory comparison from tools/allen-bench showing Allen 1.7.0 using 10.20 MiB idle, 17.45 MiB at 100 SQLite WAL sessions, and 44.14 MiB at 1,000 in-memory sessions compared to empty 0-session interpreter floors of 22.34 MiB for Python 3.13 plus asyncio and 41.50 MiB for Node.js v24">
+  <img src="https://raw.githubusercontent.com/National-Compute/allen/main/docs/assets/bench-memory.png" width="1040" alt="Resident memory comparison from tools/allen-bench showing Allen 1.7.0 using 10.20 MiB idle, 17.45 MiB at 100 SQLite WAL sessions, and 44.14 MiB at 1,000 in-memory sessions compared to empty 0-session interpreter floors of 22.34 MiB for Python 3.13 plus asyncio and 41.50 MiB for Node.js v24">
 </p>
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/National-Compute/allen/main/docs/assets/allen-bench-latency.png" width="1040" alt="Log-scale latency chart from tools/allen-bench showing Allen 1.7.0 p50 and p99 overhead from 0.25 microseconds for Layer 0 policy checks and 12.5 microseconds for an in-memory turn loop up to 573.8 microseconds for loopback SSE decode, sitting two to five orders of magnitude below typical 50 to 200 ms LLM first-token latency">
+  <img src="https://raw.githubusercontent.com/National-Compute/allen/main/docs/assets/bench-latency.png" width="1040" alt="Log-scale latency chart from tools/allen-bench showing Allen 1.7.0 p50 and p99 overhead from 0.25 microseconds for Layer 0 policy checks and 12.5 microseconds for an in-memory turn loop up to 573.8 microseconds for loopback SSE decode, sitting two to five orders of magnitude below typical 50 to 200 ms LLM first-token latency">
 </p>
 
 | Benchmark (`tools/allen-bench`, v1.7.0) | p50 / Median | p99 / Range | Throughput / Notes |
