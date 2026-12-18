@@ -67,6 +67,14 @@ tracing-tracy = { version = "0.12", default-features = false, features = ["enabl
 url = "2.5"
 zeroize = "1.9"
 
+# Keep source locations in dev and test backtraces for workspace crates only.
+[profile.dev]
+debug = "line-tables-only"
+incremental = false
+
+[profile.dev.package."*"]
+debug = false
+
 [profile.profiling]
 inherits = "release"
 debug = "line-tables-only"
