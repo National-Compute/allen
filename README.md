@@ -66,7 +66,7 @@ See [`docs/workspace-layout.md`](docs/workspace-layout.md) for the full 11-crate
 
 ### Consuming via Cargo
 
-Add `allen-agent` (`1.7.0` on [crates.io](https://crates.io)) for the batteries-included builder and confined workspace coding tools, or pick lower-layer Allen crates directly in `Cargo.toml`:
+Add `allen-agent` (`1.7.1` on [crates.io](https://crates.io)) for the batteries-included builder and confined workspace coding tools, or pick lower-layer Allen crates directly in `Cargo.toml`:
 
 ```toml
 [dependencies]
