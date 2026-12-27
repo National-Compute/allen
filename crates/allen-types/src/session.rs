@@ -91,7 +91,9 @@ pub enum ThinkingLevel {
 /// One typed element inside a user message or assistant turn.
 ///
 /// Serializes with an internal `"type"` tag (`snake_case`).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+///
+/// `Debug` output names a thinking signature without its text.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ContentBlock {
     /// Plain UTF-8 text segment.
@@ -103,7 +105,7 @@ pub enum ContentBlock {
     Thinking {
         /// Plaintext reasoning content (empty when `redacted` is `true`).
         thinking: String,
-        /// Opaque provider signature preserved across turns for Anthropic and OpenRouter continuity.
+        /// Opaque provider signature that returns the reasoning to the model that wrote it (Anthropic, OpenRouter, OpenAI Responses).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         signature: Option<String>,
         /// `true` when the provider withheld plaintext reasoning and supplied only an opaque signature.
@@ -144,6 +146,62 @@ pub enum ContentBlock {
         /// `true` when the tool failed or returned an error payload.
         is_error: bool,
     },
+}
+
+impl std::fmt::Debug for ContentBlock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Text { text } => f.debug_struct("Text").field("text", text).finish(),
+            Self::Thinking {
+                thinking,
+                signature,
+                redacted,
+            } => f
+                .debug_struct("Thinking")
+                .field("thinking", thinking)
+                .field("signature", &signature.as_ref().map(|_| "[redacted]"))
+                .field("redacted", redacted)
+                .finish(),
+            Self::Image {
+                media_type,
+                data_ref,
+            } => f
+                .debug_struct("Image")
+                .field("media_type", media_type)
+                .field("data_ref", data_ref)
+                .finish(),
+            Self::Attachment {
+                name,
+                media_type,
+                data_ref,
+            } => f
+                .debug_struct("Attachment")
+                .field("name", name)
+                .field("media_type", media_type)
+                .field("data_ref", data_ref)
+                .finish(),
+            Self::ToolCall {
+                id,
+                name,
+                arguments,
+            } => f
+                .debug_struct("ToolCall")
+                .field("id", id)
+                .field("name", name)
+                .field("arguments", arguments)
+                .finish(),
+            Self::ToolResult {
+                call_id,
+                content,
+                is_error,
+            } => f
+                .debug_struct("ToolResult")
+                .field("call_id", call_id)
+                .field("content", content)
+                .field("is_error", is_error)
+                .finish(),
+        }
+    }
 }
 
 impl ContentBlock {
