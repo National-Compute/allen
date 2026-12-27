@@ -42,8 +42,9 @@ use openai_completions::{
 #[cfg(test)]
 use openai_responses::build_openai_responses_body;
 use openai_responses::{
-    build_openai_codex_responses_body, build_openai_responses_body_for_provider,
-    extract_jwt_chatgpt_account_id, parse_openai_responses_sse, stream_openai_responses_live,
+    build_openai_codex_responses_body, build_openai_responses_body_for_provider, carries_reasoning,
+    extract_jwt_chatgpt_account_id, holds_reasoning, parse_openai_responses_sse, reasoning_origin,
+    stream_openai_responses_live, withhold_error_text,
 };
 use rust_fsm::{StateMachine, StateMachineImpl};
 use std::sync::{Arc, Mutex};
@@ -907,6 +908,7 @@ async fn drive_protocol_stream(
         })
     };
 
+    let origin = reasoning_origin(provider_name, base_url.as_str(), request);
     let built: Result<(HttpUrl, Vec<HeaderPair>, Vec<u8>), ProviderError> = match request.protocol {
         WireProtocol::OpenAiCompletions => (|| {
             let payload = build_openai_completions_body_for_provider(provider_name, request, true);
@@ -926,7 +928,8 @@ async fn drive_protocol_stream(
             ))
         })(),
         WireProtocol::OpenAiResponses => (|| {
-            let payload = build_openai_responses_body_for_provider(provider_name, request, true);
+            let payload =
+                build_openai_responses_body_for_provider(provider_name, request, &origin, true);
             let mut hdrs = vec![
                 make_static_header("Content-Type", "application/json")?,
                 make_static_header("Accept", "text/event-stream")?,
@@ -943,7 +946,7 @@ async fn drive_protocol_stream(
             ))
         })(),
         WireProtocol::OpenAiCodexResponses => (|| {
-            let payload = build_openai_codex_responses_body(request);
+            let payload = build_openai_codex_responses_body(request, &origin);
             let mut hdrs = vec![
                 make_static_header("Content-Type", "application/json")?,
                 make_static_header("Accept", "text/event-stream")?,
@@ -1051,7 +1054,16 @@ async fn drive_protocol_stream(
         let status = resp_stream.status;
         let resp_headers = resp_stream.headers.clone();
         let resp_body = resp_stream.read_all().await.unwrap_or_default();
-        let err = classify_http_error(status, &resp_headers, &resp_body);
+        let mut err = classify_http_error(status, &resp_headers, &resp_body);
+        let answer_reasoned = || {
+            matches!(
+                request.protocol,
+                WireProtocol::OpenAiResponses | WireProtocol::OpenAiCodexResponses
+            ) && serde_json::from_slice(&resp_body).is_ok_and(|body| holds_reasoning(&body))
+        };
+        if carries_reasoning(request) || answer_reasoned() {
+            err = withhold_error_text(err);
+        }
         if err.kind.is_residency_refusal() {
             record_residency_halt(residency_halt, &err.safe_message);
         }
@@ -1079,6 +1091,7 @@ async fn drive_protocol_stream(
                 residency_registry,
                 residency_halt,
                 request,
+                &origin,
                 &mut resp_stream,
                 &tx,
             )
@@ -1119,7 +1132,15 @@ async fn drive_protocol_stream(
                     parse_openai_completions_json(&resp_body, &request.model_id)
                 }
                 WireProtocol::OpenAiResponses | WireProtocol::OpenAiCodexResponses => {
-                    parse_openai_responses_sse(&resp_body, &request.model_id)
+                    parse_openai_responses_sse(&resp_body, &request.model_id, &origin).map_err(
+                        |err| {
+                            if carries_reasoning(request) {
+                                withhold_error_text(err)
+                            } else {
+                                err
+                            }
+                        },
+                    )
                 }
                 WireProtocol::AnthropicMessages => {
                     parse_anthropic_sse(&resp_body, &request.model_id)
@@ -1207,6 +1228,14 @@ mod tests {
         content_type: &'static str,
         body: &'static str,
     ) -> (HttpUrl, tokio::task::JoinHandle<()>) {
+        spawn_mock_response("200 OK", content_type, body.to_owned()).await
+    }
+
+    async fn spawn_mock_response(
+        status: &'static str,
+        content_type: &'static str,
+        body: String,
+    ) -> (HttpUrl, tokio::task::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let handle = tokio::spawn(async move {
@@ -1235,7 +1264,7 @@ mod tests {
                     }
                 }
                 let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
                 let _ = s.write_all(resp.as_bytes()).await;
@@ -1865,7 +1894,7 @@ mod tests {
             "data: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-5\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}}\n\n"
         );
         let (_evs, parsed_resp) =
-            parse_openai_responses_sse(responses_sse.as_bytes(), "gpt-5").unwrap();
+            parse_openai_responses_sse(responses_sse.as_bytes(), "gpt-5", "here").unwrap();
         assert_eq!(parsed_resp.stop_reason, StopReason::ToolUse);
         assert!(parsed_resp.content.iter().any(|b| matches!(
             b,
@@ -1983,8 +2012,9 @@ mod tests {
             "event: response.failed\n",
             "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"rate_limit_exceeded\",\"message\":\"Slow down\"}}}\n\n",
         );
-        let parsed_resp_err = parse_openai_responses_sse(resp_rate_limit.as_bytes(), "gpt-5")
-            .expect_err("response.failed must error");
+        let parsed_resp_err =
+            parse_openai_responses_sse(resp_rate_limit.as_bytes(), "gpt-5", "here")
+                .expect_err("response.failed must error");
         assert_eq!(parsed_resp_err.kind, ProviderErrorKind::TransientRateLimit);
 
         let oai_inline_err =
@@ -2107,7 +2137,7 @@ mod tests {
             "data: {\"type\":\"response.incomplete\",\"response\":{\"model\":\"gpt-5\",\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"},\"usage\":{\"input_tokens\":10,\"output_tokens\":256}}}\n\n",
         );
         let (_ievs, iresp) =
-            parse_openai_responses_sse(incomplete_sse.as_bytes(), "gpt-5").unwrap();
+            parse_openai_responses_sse(incomplete_sse.as_bytes(), "gpt-5", "here").unwrap();
         assert_eq!(iresp.stop_reason, StopReason::Length);
         assert_eq!(iresp.usage.output_tokens, 256);
 
@@ -2310,7 +2340,7 @@ mod tests {
             "data: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-5\",\"usage\":{\"input_tokens\":1000,\"output_tokens\":100,\"input_tokens_details\":{\"cached_tokens\":700}}}}\n\n"
         );
         let (_resp_evs, responses_resp) =
-            parse_openai_responses_sse(resp_sse.as_bytes(), "gpt-5").unwrap();
+            parse_openai_responses_sse(resp_sse.as_bytes(), "gpt-5", "here").unwrap();
         assert_eq!(responses_resp.usage, expected);
         assert_eq!(responses_resp.usage.total(), 1_100);
 
@@ -2326,6 +2356,317 @@ mod tests {
         assert_eq!(pricing.estimate(json_resp.usage).as_micros(), 5_700);
         assert_eq!(pricing.estimate(sse_resp.usage).as_micros(), 5_700);
         assert_eq!(pricing.estimate(responses_resp.usage).as_micros(), 5_700);
+    }
+
+    /// Output with two sealed thoughts, two messages with their phase, and optionally a tool call.
+    fn reasoned_output(with_call: bool) -> Vec<serde_json::Value> {
+        let mut items = vec![
+            serde_json::json!({"type": "reasoning", "id": "rs_a", "summary": [], "encrypted_content": "SEALED-A-0123456789"}),
+            serde_json::json!({"type": "message", "id": "msg_a", "role": "assistant", "status": "completed", "phase": "commentary", "content": [{"type": "output_text", "text": "Looking. ", "annotations": []}]}),
+            serde_json::json!({"type": "reasoning", "id": "rs_b", "summary": [], "encrypted_content": "SEALED-B-0123456789"}),
+            serde_json::json!({"type": "message", "id": "msg_b", "role": "assistant", "status": "completed", "phase": "final_answer", "content": [{"type": "output_text", "text": "Found it.", "annotations": []}]}),
+        ];
+        if with_call {
+            items.push(serde_json::json!({"type": "function_call", "id": "fc_c", "call_id": "call_c", "name": "read", "arguments": "{ \"path\" : \"a.rs\" }", "status": "completed"}));
+        }
+        items
+    }
+
+    fn responses_sse(items: &[serde_json::Value], deltas: &[usize]) -> String {
+        let mut events = Vec::new();
+        for (place, item) in items.iter().enumerate() {
+            events.push(serde_json::json!({"type": "response.output_item.added", "output_index": place, "item": item}));
+            if let Some(text) = item
+                .pointer("/content/0/text")
+                .filter(|_| deltas.contains(&place))
+            {
+                events.push(serde_json::json!({"type": "response.output_text.delta", "output_index": place, "delta": text}));
+            }
+            events.push(serde_json::json!({"type": "response.output_item.done", "output_index": place, "item": item}));
+        }
+        let cut = items.iter().any(|item| item["status"] == "incomplete");
+        let ending = if cut {
+            "response.incomplete"
+        } else {
+            "response.completed"
+        };
+        events.push(serde_json::json!({"type": ending, "response": {"model": "gpt-5", "incomplete_details": cut.then_some(serde_json::json!({"reason": "max_output_tokens"})), "usage": {"input_tokens": 1, "output_tokens": 1}}}));
+        events.iter().map(|e| format!("data: {e}\n\n")).collect()
+    }
+
+    /// Sends `request` to a server that answers with `body`, and returns the last event and origin.
+    async fn answer_to(
+        request: &CompletionRequest,
+        status: &'static str,
+        content_type: &'static str,
+        body: String,
+    ) -> (StreamEvent, String) {
+        let (url, server) = spawn_mock_response(status, content_type, body).await;
+        let origin = reasoning_origin("openai", url.as_str(), request);
+        let provider = MultiProtocolHttpProvider::new("openai", url, test_key("sk-test"));
+        let mut events: Vec<_> = provider.stream(request.clone()).collect().await;
+        server.abort();
+        (events.pop().expect("an event"), origin)
+    }
+
+    /// The input of the next question, after the answer that `items` brought.
+    async fn next_input(
+        protocol: WireProtocol,
+        content_type: &'static str,
+        items: &[serde_json::Value],
+        deltas: &[usize],
+    ) -> (crate::provider::CompletionResponse, Vec<serde_json::Value>) {
+        let mut request = base_request(protocol, "gpt-5");
+        let sse = responses_sse(items, deltas);
+        let (last, origin) = answer_to(&request, "200 OK", content_type, sse).await;
+        let StreamEvent::Done(answer) = last else {
+            panic!("the answer ends with Done");
+        };
+        let result = answer.content.iter().find_map(|block| match block {
+            ContentBlock::ToolCall { id, .. } => Some(ContentBlock::ToolResult {
+                call_id: id.clone(),
+                content: "skipped".into(),
+                is_error: true,
+            }),
+            _ => None,
+        });
+        for (role, content) in [
+            (Role::Assistant, answer.content.clone()),
+            (Role::Tool, result.into_iter().collect()),
+            (Role::User, vec![ContentBlock::text("And then?")]),
+        ] {
+            request.messages.push(Message { role, content });
+        }
+        let input = responses_input(&request, &origin);
+        (answer, input)
+    }
+
+    fn responses_input(request: &CompletionRequest, origin: &str) -> Vec<serde_json::Value> {
+        let body = match request.protocol {
+            WireProtocol::OpenAiCodexResponses => {
+                build_openai_codex_responses_body(request, origin)
+            }
+            _ => build_openai_responses_body_for_provider("openai", request, origin, true),
+        };
+        body["input"].as_array().cloned().unwrap_or_default()
+    }
+
+    /// A request whose history holds an answer with sealed thoughts from the origin `here`.
+    fn reasoned_request(protocol: WireProtocol) -> CompletionRequest {
+        let body = responses_sse(&reasoned_output(true), &[1, 3]);
+        let (_, answer) = parse_openai_responses_sse(body.as_bytes(), "gpt-5", "here").unwrap();
+        let mut request = base_request(protocol, "gpt-5");
+        request.messages.push(Message {
+            role: Role::Assistant,
+            content: answer.content,
+        });
+        request
+    }
+
+    #[tokio::test]
+    async fn responses_output_with_reasoning_returns_whole_and_unchanged() {
+        for protocol in [
+            WireProtocol::OpenAiResponses,
+            WireProtocol::OpenAiCodexResponses,
+        ] {
+            for content_type in ["text/event-stream", "application/json"] {
+                for with_call in [false, true] {
+                    for deltas in [&[][..], &[1], &[3], &[1, 3]] {
+                        let items = reasoned_output(with_call);
+                        let (answer, input) =
+                            next_input(protocol, content_type, &items, deltas).await;
+                        assert_eq!(answer.text(), "Looking. Found it.");
+                        assert!(!format!("{answer:?}").contains("SEALED"));
+                        assert_eq!(input[1..=items.len()], items);
+                        assert_eq!(input.len(), items.len() + 2 + usize::from(with_call));
+                    }
+                }
+                let empty = serde_json::json!({"type": "response.output_text.delta", "output_index": 3, "delta": ""});
+                let sse = responses_sse(&reasoned_output(false), &[1]);
+                let body = format!("data: {empty}\n\n{sse}");
+                let request = base_request(protocol, "gpt-5");
+                match answer_to(&request, "200 OK", content_type, body).await.0 {
+                    StreamEvent::Done(answer) => assert_eq!(answer.text(), "Looking. Found it."),
+                    other => panic!("the answer ends with Done, not {other:?}"),
+                }
+                for broken in ["{\"path\": \"a.r", "\"a.r\""] {
+                    let mut cut_off = reasoned_output(true);
+                    cut_off[4]["status"] = "incomplete".into();
+                    cut_off[4]["arguments"] = broken.into();
+                    let (answer, input) =
+                        next_input(protocol, content_type, &cut_off, &[1, 3]).await;
+                    assert_eq!(answer.stop_reason, StopReason::Length);
+                    assert_eq!(input[2]["arguments"], "{}");
+                    assert_eq!(input[3]["call_id"], input[2]["call_id"]);
+                    assert!(!serde_json::to_string(&input).unwrap().contains("a.r"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn responses_reasoning_returns_only_to_the_service_that_wrote_it() {
+        let request = reasoned_request(WireProtocol::OpenAiResponses);
+        let here = reasoning_origin("openai", "https://a.example/v1", &request);
+        let mut other_model = request.clone();
+        other_model.model_id = "gpt-5-mini".into();
+        let mut other_dialect = request.clone();
+        other_dialect.protocol = WireProtocol::OpenAiCodexResponses;
+        for other in [
+            reasoning_origin("azure", "https://a.example/v1", &request),
+            reasoning_origin("openai", "https://b.example/v1", &request),
+            reasoning_origin("openai", "https://a.example/v1", &other_model),
+            reasoning_origin("openai", "https://a.example/v1", &other_dialect),
+        ] {
+            assert_ne!(other, here);
+        }
+
+        let kept = serde_json::to_string(&responses_input(&request, "here")).unwrap();
+        assert!(kept.contains("SEALED-A") && kept.contains("SEALED-B"));
+        for (request, origin) in [(&request, "elsewhere"), (&other_dialect, "elsewhere")] {
+            let input = responses_input(request, origin);
+            assert!(!serde_json::to_string(&input).unwrap().contains("SEALED"));
+            assert!(input[1].to_string().contains("Looking. Found it."));
+            assert_eq!(input[2]["call_id"], "call_c");
+        }
+        let mut redacted = request.clone();
+        if let ContentBlock::Thinking { redacted, .. } = &mut redacted.messages[1].content[0] {
+            *redacted = true;
+        }
+        for body in [
+            build_anthropic_messages_body(&request, true),
+            build_anthropic_messages_body(&redacted, true),
+            build_openai_completions_body_for_provider("openai", &request, true),
+            build_google_genai_body(&request),
+        ] {
+            assert!(!body.to_string().contains("SEALED"));
+        }
+    }
+
+    #[test]
+    fn responses_reasoning_stays_out_of_a_changed_or_unsealed_answer() {
+        let mut changed = Vec::new();
+        for part in 1..=2 {
+            let mut request = reasoned_request(WireProtocol::OpenAiResponses);
+            match &mut request.messages[1].content[part] {
+                ContentBlock::Text { text } => *text = "Shortened.".into(),
+                ContentBlock::ToolCall { arguments, .. } => {
+                    *arguments = serde_json::json!({"path": "b.rs"});
+                }
+                other => panic!("unexpected block {other:?}"),
+            }
+            changed.push(serde_json::to_string(&responses_input(&request, "here")).unwrap());
+        }
+        assert!(changed[0].contains("Shortened.") && changed[1].contains("b.rs"));
+        assert!(changed.iter().all(|input| !input.contains("SEALED")));
+
+        let signature = |items: &[serde_json::Value]| {
+            let body = responses_sse(items, &[1, 3]);
+            let (_, answer) = parse_openai_responses_sse(body.as_bytes(), "gpt-5", "here").unwrap();
+            answer.content.into_iter().find_map(|block| match block {
+                ContentBlock::Thinking { signature, .. } => signature,
+                _ => None,
+            })
+        };
+        let mut unsealed = reasoned_output(false);
+        unsealed[0]["encrypted_content"] = serde_json::Value::Null;
+        unsealed[2]["encrypted_content"] = "".into();
+        assert_eq!(signature(&unsealed), None);
+        // A thought that no message or call follows is refused by the service.
+        let last = signature(&reasoned_output(false)[..3]).expect("the first thought is kept");
+        assert!(last.contains("SEALED-A") && !last.contains("SEALED-B"));
+        assert_eq!(signature(&reasoned_output(false)[..1]), None);
+    }
+
+    #[tokio::test]
+    async fn responses_errors_withhold_provider_text_that_may_echo_reasoning() {
+        let told = |last: StreamEvent| match last {
+            StreamEvent::Error(error) => error,
+            other => panic!("an error ends the stream, not {other:?}"),
+        };
+        for protocol in [
+            WireProtocol::OpenAiResponses,
+            WireProtocol::OpenAiCodexResponses,
+        ] {
+            let plain = base_request(protocol, "gpt-5");
+            let reasoned = reasoned_request(protocol);
+            for echo in ["SEALED-A-0123456789", "SEALED-A..."] {
+                let error = serde_json::json!({"type": "invalid_request_error", "code": "invalid_encrypted_content", "message": format!("Cannot read {echo}")});
+                let refusal = serde_json::json!({ "error": error }).to_string();
+                let failed = [
+                    serde_json::json!({ "type": "error", "error": error }),
+                    serde_json::json!({ "type": "response.failed", "response": { "error": error } }),
+                ];
+                let mut answers = vec![("400 Bad Request", "application/json", refusal)];
+                for event in &failed {
+                    for content_type in ["text/event-stream", "application/json"] {
+                        answers.push(("200 OK", content_type, format!("data: {event}\n\n")));
+                    }
+                }
+                for (status, content_type, body) in answers {
+                    let shown = told(
+                        answer_to(&plain, status, content_type, body.clone())
+                            .await
+                            .0,
+                    );
+                    assert!(shown.safe_message.contains(echo));
+                    let hidden = told(answer_to(&reasoned, status, content_type, body).await.0);
+                    assert!(!format!("{hidden:?}").contains("SEALED"));
+                    assert_eq!(hidden.kind, shown.kind);
+                    assert_eq!(hidden.http_status, shown.http_status);
+                    assert!(hidden.safe_message.contains(&format!("{:?}", shown.kind)));
+                }
+                let thought = &reasoned_output(false)[0];
+                let mut whole = failed[1].clone();
+                whole["response"]["output"] = serde_json::json!([thought]);
+                let refused = [
+                    serde_json::json!({ "output": [{ "type": "reasoning", "id": "rs_a" }], "error": error }),
+                    serde_json::json!({ "response": { "output": [thought] }, "error": error }),
+                    serde_json::json!({ "output": [{ "encrypted_content": thought["encrypted_content"] }], "error": error }),
+                    serde_json::json!({ "type": "response.reasoning_summary_text.done", "error": error }),
+                    serde_json::json!({ "events": [{ "type": "response.reasoning_text.delta" }], "error": error }),
+                ];
+                for body in refused {
+                    let answer = answer_to(
+                        &plain,
+                        "400 Bad Request",
+                        "application/json",
+                        body.to_string(),
+                    );
+                    let hidden = told(answer.await.0);
+                    assert!(!format!("{hidden:?}").contains("SEALED"));
+                    assert_eq!(hidden.kind, ProviderErrorKind::MalformedResponse);
+                    assert_eq!(hidden.http_status, Some(400));
+                }
+                let delta = serde_json::json!({"type": "response.reasoning_summary_text.delta", "output_index": 0, "delta": "Hm"});
+                let begun = [
+                    format!("event: message\ndata: {delta}\n\ndata: {}\n\n", failed[0]),
+                    format!(
+                        "event: response.reasoning_text.delta\ndata: {{\"delta\": \"Hm\"}}\n\ndata: {}\n\n",
+                        failed[0]
+                    ),
+                    format!(
+                        "data: {}\n\ndata: {}\n\n",
+                        serde_json::json!({"type": "response.output_item.added", "output_index": 0, "item": thought}),
+                        failed[1]
+                    ),
+                    format!(
+                        "data: {}\n\ndata: {}\n\n",
+                        serde_json::json!({"type": "response.output_item.done", "output_index": 0, "item": thought}),
+                        failed[1]
+                    ),
+                    format!("data: {}\n\ndata: {}\n\n", delta, failed[0]),
+                    format!("data: {whole}\n\n"),
+                ];
+                for body in begun {
+                    for content_type in ["text/event-stream", "application/json"] {
+                        let answer = answer_to(&plain, "200 OK", content_type, body.clone());
+                        let hidden = told(answer.await.0);
+                        assert!(!format!("{hidden:?}").contains("SEALED"));
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -2375,7 +2716,7 @@ mod tests {
             strict: None,
         }];
 
-        let body = build_openai_codex_responses_body(&req);
+        let body = build_openai_codex_responses_body(&req, "here");
         assert_eq!(body["model"], "gpt-6.2-sol");
         assert_eq!(body["instructions"], "You are a Rust specialist.");
         assert_eq!(body["store"], false);
@@ -2383,6 +2724,10 @@ mod tests {
         assert_eq!(body["prompt_cache_key"], "sess-codex-1");
         assert_eq!(body["reasoning"]["effort"], "medium");
         assert_eq!(body["reasoning"]["summary"], "auto");
+        assert_eq!(
+            body["include"],
+            serde_json::json!(["reasoning.encrypted_content"])
+        );
         assert_eq!(body["tool_choice"], "auto");
         assert_eq!(body["parallel_tool_calls"], true);
         assert!(body.get("max_output_tokens").is_none());
@@ -2535,7 +2880,7 @@ mod tests {
                 "schema": { "type": "object", "properties": { "ok": { "type": "boolean" } } }
             }
         }));
-        let body = build_openai_responses_body_for_provider("openai", &resp_req, true);
+        let body = build_openai_responses_body_for_provider("openai", &resp_req, "here", true);
         assert_eq!(body["model"], "gpt-6.1-terra");
         assert_eq!(body["store"], serde_json::json!(false));
         assert!(body.get("temperature").is_none());
@@ -2546,18 +2891,19 @@ mod tests {
 
         // ThinkingLevel::Off on gpt-6.1-terra keeps custom temperature.
         resp_req.thinking_level = ThinkingLevel::Off;
-        let off_body = build_openai_responses_body_for_provider("openai", &resp_req, true);
+        let off_body = build_openai_responses_body_for_provider("openai", &resp_req, "here", true);
         assert!((off_body["temperature"].as_f64().unwrap() - 0.2).abs() < 1e-5);
 
         // Reasoning-only models (o3, gpt-6.2-sol) omit custom temperature even with ThinkingLevel::Off.
         resp_req.model_id = "openai/o3-mini".to_owned();
-        let o3_body = build_openai_responses_body_for_provider("openai", &resp_req, true);
+        let o3_body = build_openai_responses_body_for_provider("openai", &resp_req, "here", true);
         assert_eq!(o3_body["model"], "o3-mini");
         assert!(o3_body.get("temperature").is_none());
 
         // Temperature 1.0 is preserved on reasoning models.
         resp_req.temperature = Some(Temperature::try_new(1.0).unwrap());
-        let o3_default_temp = build_openai_responses_body_for_provider("openai", &resp_req, true);
+        let o3_default_temp =
+            build_openai_responses_body_for_provider("openai", &resp_req, "here", true);
         assert_eq!(o3_default_temp["temperature"], serde_json::json!(1.0));
 
         // 2. Direct OpenAI Chat Completions strips OpenRouter-only keys and translates fields.
@@ -2903,7 +3249,7 @@ mod tests {
 
         let mut codex_req = base_request(WireProtocol::OpenAiCodexResponses, "gpt-6.1-terra");
         codex_req.tools = tools;
-        let codex_body = build_openai_codex_responses_body(&codex_req);
+        let codex_body = build_openai_codex_responses_body(&codex_req, "here");
         let codex_tools = codex_body["tools"].as_array().unwrap();
         assert_eq!(codex_tools[0]["strict"], serde_json::json!(false));
         assert_eq!(codex_tools[1]["strict"], serde_json::json!(true));

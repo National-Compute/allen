@@ -9,14 +9,14 @@ use super::{
 };
 use crate::provider::{
     CompletionRequest, CompletionResponse, ProviderError, ProviderErrorKind, ProviderRegistry,
-    Role, StopReason, StreamEvent,
+    Role, StopReason, StreamEvent, WireProtocol,
 };
 use allen_http::HttpResponseStream;
 use allen_types::money::TokenUsage;
 use allen_types::session::{ContentBlock, ThinkingLevel};
 use base64::Engine as _;
 use rust_fsm::StateMachine;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 use tokio::sync::mpsc;
 
@@ -58,6 +58,7 @@ pub(super) async fn stream_openai_responses_live(
     residency_registry: &ProviderRegistry,
     residency_halt: &Mutex<Option<String>>,
     request: &CompletionRequest,
+    origin: &str,
     resp_stream: &mut HttpResponseStream,
     tx: &mpsc::Sender<StreamEvent>,
 ) {
@@ -78,11 +79,13 @@ pub(super) async fn stream_openai_responses_live(
     let mut decoder = SseFrameDecoder::new();
     let mut text_acc = String::new();
     let mut thinking_acc = String::new();
+    let mut output = Output::default();
     let mut tool_calls: BTreeMap<u32, (String, String, String)> = BTreeMap::new();
     let mut usage = TokenUsage::default();
     let mut model_id = request.model_id.clone();
     let mut stop_reason_override: Option<StopReason> = None;
     let mut done_seen = false;
+    let sent_reasoning = carries_reasoning(request);
 
     while !done_seen {
         let Some(chunk_res) = next_chunk_or_closed(resp_stream, tx).await else {
@@ -129,16 +132,14 @@ pub(super) async fn stream_openai_responses_live(
                     return;
                 }
             };
+            output.note_reasoning(ev_name.as_deref(), &val);
             if let Some(err_obj) = val
                 .pointer("/response/error")
                 .or_else(|| val.get("error"))
                 .filter(|v| !v.is_null())
             {
                 let _ = tx
-                    .send(StreamEvent::Error(classify_inline_sse_error(
-                        "OpenAI Responses",
-                        err_obj,
-                    )))
+                    .send(StreamEvent::Error(output.error(sent_reasoning, err_obj)))
                     .await;
                 return;
             }
@@ -150,6 +151,9 @@ pub(super) async fn stream_openai_responses_live(
                 "response.output_text.delta" => {
                     let _ = fsm.consume(&ProviderStreamEvent::Chunk);
                     if let Some(d) = val.get("delta").and_then(|v| v.as_str()) {
+                        if !d.is_empty() {
+                            output.streamed.insert(output_place(&val));
+                        }
                         text_acc.push_str(d);
                         if tx.send(StreamEvent::TextDelta(d.to_owned())).await.is_err() {
                             return;
@@ -221,6 +225,7 @@ pub(super) async fn stream_openai_responses_live(
                 }
                 "response.output_item.done" => {
                     let _ = fsm.consume(&ProviderStreamEvent::Chunk);
+                    output.keep(&val);
                     match val.pointer("/item/type").and_then(|v| v.as_str()) {
                         Some("function_call") => {
                             let idx = val
@@ -249,7 +254,7 @@ pub(super) async fn stream_openai_responses_live(
                             }
                         }
                         Some("message") => {
-                            if text_acc.is_empty()
+                            if !output.text_streamed(&val)
                                 && let Some(parts) =
                                     val.pointer("/item/content").and_then(|v| v.as_array())
                             {
@@ -288,10 +293,7 @@ pub(super) async fn stream_openai_responses_live(
                         .filter(|v| !v.is_null())
                         .unwrap_or(&val);
                     let _ = tx
-                        .send(StreamEvent::Error(classify_inline_sse_error(
-                            "OpenAI Responses",
-                            err_obj,
-                        )))
+                        .send(StreamEvent::Error(output.error(sent_reasoning, err_obj)))
                         .await;
                     return;
                 }
@@ -335,10 +337,11 @@ pub(super) async fn stream_openai_responses_live(
         return;
     }
     let mut content = Vec::new();
-    if !thinking_acc.is_empty() {
+    let signature = output.sign(origin);
+    if !thinking_acc.is_empty() || signature.is_some() {
         content.push(ContentBlock::Thinking {
             thinking: thinking_acc,
-            signature: None,
+            signature,
             redacted: false,
         });
     }
@@ -376,6 +379,198 @@ pub(super) async fn stream_openai_responses_live(
         .await;
 }
 
+/// Start of the names of all events that bring reasoning.
+const REASONING_EVENT: &str = "response.reasoning";
+
+/// Output items of one response as the provider sent them, by their place in it.
+#[derive(Default)]
+struct Output {
+    items: BTreeMap<u32, serde_json::Value>,
+    streamed: BTreeSet<Option<u32>>,
+    reasoned: bool,
+}
+
+impl Output {
+    fn keep(&mut self, event: &serde_json::Value) {
+        let next = u32::try_from(self.items.len()).unwrap_or(u32::MAX);
+        if let Some(item) = event.get("item") {
+            self.items
+                .insert(output_place(event).unwrap_or(next), item.clone());
+        }
+    }
+
+    /// Whether deltas already brought the text of the message in this event.
+    fn text_streamed(&self, event: &serde_json::Value) -> bool {
+        match output_place(event) {
+            None => !self.streamed.is_empty(),
+            place => self.streamed.contains(&place) || self.streamed.contains(&None),
+        }
+    }
+
+    fn note_reasoning(&mut self, name: Option<&str>, event: &serde_json::Value) {
+        self.reasoned |=
+            name.is_some_and(|n| n.starts_with(REASONING_EVENT)) || holds_reasoning(event);
+    }
+
+    /// Signature with which the whole output returns to `origin`, if it holds encrypted reasoning.
+    ///
+    /// Reasoning that no other item follows is left out, because the provider refuses it.
+    fn sign(self, origin: &str) -> Option<String> {
+        let mut items: Vec<serde_json::Value> = self.items.into_values().collect();
+        items.retain(|item| !is_reasoning(item) || is_encrypted(item));
+        while items.last().is_some_and(is_reasoning) {
+            items.pop();
+        }
+        items
+            .iter()
+            .any(is_reasoning)
+            .then(|| serde_json::json!({ "origin": origin, "openai_output": items }).to_string())
+    }
+
+    /// Classifies an error event, without its text once encrypted reasoning could be echoed in it.
+    fn error(&self, sent_reasoning: bool, err_obj: &serde_json::Value) -> ProviderError {
+        let error = classify_inline_sse_error("OpenAI Responses", err_obj);
+        if sent_reasoning || self.reasoned {
+            withhold_error_text(error)
+        } else {
+            error
+        }
+    }
+}
+
+fn output_place(event: &serde_json::Value) -> Option<u32> {
+    let index = event.get("output_index")?.as_u64()?;
+    u32::try_from(index).ok()
+}
+
+fn is_reasoning(item: &serde_json::Value) -> bool {
+    item.get("type").and_then(|v| v.as_str()) == Some("reasoning")
+}
+
+/// Whether a reasoning event, a reasoning item or encrypted content stands anywhere in a provider's JSON.
+pub(super) fn holds_reasoning(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Object(fields) => {
+            let kind = fields.get("type").and_then(|v| v.as_str());
+            kind.is_some_and(|k| k == "reasoning" || k.starts_with(REASONING_EVENT))
+                || fields.contains_key("encrypted_content")
+                || fields.values().any(holds_reasoning)
+        }
+        serde_json::Value::Array(items) => items.iter().any(holds_reasoning),
+        _ => false,
+    }
+}
+
+fn is_encrypted(item: &serde_json::Value) -> bool {
+    item.get("encrypted_content")
+        .and_then(|v| v.as_str())
+        .is_some_and(|content| !content.is_empty())
+}
+
+/// Reads a signature written by [`Output::sign`]: the origin and the output items.
+fn signed_output(signature: &str) -> Option<(String, Vec<serde_json::Value>)> {
+    let mut signed: serde_json::Value = serde_json::from_str(signature).ok()?;
+    let origin = signed.get("origin")?.as_str()?.to_owned();
+    match signed.get_mut("openai_output")?.take() {
+        serde_json::Value::Array(items) => Some((origin, items)),
+        _ => None,
+    }
+}
+
+/// Whether a thinking signature holds the output of an OpenAI response, which only OpenAI reads.
+pub(super) fn is_openai_output(signature: &str) -> bool {
+    signed_output(signature).is_some()
+}
+
+/// Whether a request over OpenAI Responses or Codex may carry encrypted reasoning.
+pub(super) fn carries_reasoning(request: &CompletionRequest) -> bool {
+    matches!(
+        request.protocol,
+        WireProtocol::OpenAiResponses | WireProtocol::OpenAiCodexResponses
+    ) && request.messages.iter().flat_map(|m| &m.content).any(
+        |b| matches!(b, ContentBlock::Thinking { signature: Some(s), .. } if is_openai_output(s)),
+    )
+}
+
+/// Replaces the provider's words, which may echo encrypted reasoning, with the status and kind.
+pub(super) fn withhold_error_text(error: ProviderError) -> ProviderError {
+    let status = error
+        .http_status
+        .map_or_else(String::new, |status| format!(" with HTTP {status}"));
+    ProviderError {
+        safe_message: format!(
+            "upstream request failed{status} ({:?}); provider text withheld because it may repeat encrypted reasoning",
+            error.kind
+        ),
+        ..error
+    }
+}
+
+/// Names the provider, endpoint, dialect and model that may read the reasoning of a response.
+pub(super) fn reasoning_origin(
+    provider_name: &str,
+    base_url: &str,
+    request: &CompletionRequest,
+) -> String {
+    let protocol = format!("{:?}", request.protocol);
+    allen_types::text::sha256_hex(
+        serde_json::json!([provider_name, base_url, protocol, request.model_id])
+            .to_string()
+            .as_bytes(),
+    )
+}
+
+/// Returns the original output items of an assistant message for replay to `origin`.
+///
+/// An answer that was changed since, or whose tool arguments broke off, is written from its blocks.
+fn replayed_output(blocks: &[ContentBlock], origin: &str) -> Option<Vec<serde_json::Value>> {
+    let items = blocks.iter().find_map(|block| match block {
+        ContentBlock::Thinking {
+            signature: Some(signature),
+            ..
+        } => signed_output(signature)
+            .filter(|(from, _)| from == origin)
+            .map(|(_, items)| items),
+        _ => None,
+    })?;
+    let field = |value: &serde_json::Value, name: &str| {
+        value.get(name).and_then(|v| v.as_str()).map(str::to_owned)
+    };
+    let (mut said, mut called) = (String::new(), Vec::new());
+    for item in &items {
+        match item.get("type").and_then(|v| v.as_str()) {
+            Some("message") => {
+                let parts = item.get("content").and_then(|v| v.as_array());
+                for part in parts.into_iter().flatten() {
+                    let text = field(part, "text");
+                    said.push_str(&text.unwrap_or_default());
+                }
+            }
+            Some("function_call") => called.push((
+                field(item, "call_id")?,
+                field(item, "name")?,
+                serde_json::from_str(&field(item, "arguments")?)
+                    .ok()
+                    .filter(serde_json::Value::is_object)?,
+            )),
+            _ => {}
+        }
+    }
+    let (mut text, mut calls) = (String::new(), Vec::new());
+    for block in blocks {
+        match block {
+            ContentBlock::Text { text: part } => text.push_str(part),
+            ContentBlock::ToolCall {
+                id,
+                name,
+                arguments,
+            } => calls.push((id.clone(), name.clone(), arguments.clone())),
+            _ => {}
+        }
+    }
+    (said == text && called == calls).then_some(items)
+}
+
 fn normalize_responses_text_format(response_format: &serde_json::Value) -> serde_json::Value {
     let Some(obj) = response_format.as_object() else {
         return response_format.clone();
@@ -405,12 +600,13 @@ pub(super) fn build_openai_responses_body(
     request: &CompletionRequest,
     stream: bool,
 ) -> serde_json::Value {
-    build_openai_responses_body_for_provider("", request, stream)
+    build_openai_responses_body_for_provider("", request, "", stream)
 }
 
 pub(super) fn build_openai_responses_body_for_provider(
     provider_name: &str,
     request: &CompletionRequest,
+    origin: &str,
     stream: bool,
 ) -> serde_json::Value {
     let mut input: Vec<serde_json::Value> = Vec::new();
@@ -443,6 +639,10 @@ pub(super) fn build_openai_responses_body_for_provider(
                 input.push(serde_json::json!({ "role": "user", "content": text }));
             }
             Role::Assistant => {
+                if let Some(items) = replayed_output(&m.content, origin) {
+                    input.extend(items);
+                    continue;
+                }
                 let text = m
                     .content
                     .iter()
@@ -564,7 +764,10 @@ pub(super) fn extract_jwt_chatgpt_account_id(token: &str) -> Option<String> {
 /// `instructions` derived from system messages, structured `input` items, no unsupported
 /// `max_output_tokens` or `temperature` fields, and `reasoning: { effort, summary }` when
 /// thinking is enabled.
-pub(super) fn build_openai_codex_responses_body(request: &CompletionRequest) -> serde_json::Value {
+pub(super) fn build_openai_codex_responses_body(
+    request: &CompletionRequest,
+    origin: &str,
+) -> serde_json::Value {
     let mut system_parts: Vec<String> = Vec::new();
     let mut input: Vec<serde_json::Value> = Vec::new();
 
@@ -628,6 +831,10 @@ pub(super) fn build_openai_codex_responses_body(request: &CompletionRequest) -> 
                 }));
             }
             Role::Assistant => {
+                if let Some(items) = replayed_output(&m.content, origin) {
+                    input.extend(items);
+                    continue;
+                }
                 let text = m
                     .content
                     .iter()
@@ -716,6 +923,7 @@ pub(super) fn build_openai_codex_responses_body(request: &CompletionRequest) -> 
             "effort": effort,
             "summary": "auto",
         });
+        payload["include"] = serde_json::json!(["reasoning.encrypted_content"]);
     }
 
     if !request.tools.is_empty() {
@@ -730,12 +938,14 @@ pub(super) fn build_openai_codex_responses_body(request: &CompletionRequest) -> 
 pub(crate) fn parse_openai_responses_sse(
     body: &[u8],
     fallback_model: &str,
+    origin: &str,
 ) -> Result<(Vec<StreamEvent>, CompletionResponse), ProviderError> {
     let mut fsm = StateMachine::<ProviderStreamMachine>::new();
     let _ = fsm.consume(&ProviderStreamEvent::Begin);
     let mut events = vec![StreamEvent::Start];
     let mut text_acc = String::new();
     let mut thinking_acc = String::new();
+    let mut output = Output::default();
     let mut tool_calls: BTreeMap<u32, (String, String, String)> = BTreeMap::new();
     let mut usage = TokenUsage::default();
     let mut model_id = fallback_model.to_owned();
@@ -752,12 +962,13 @@ pub(crate) fn parse_openai_responses_sse(
             retry_after: None,
             safe_message: format!("invalid OpenAI Responses SSE chunk: {e}"),
         })?;
+        output.note_reasoning(ev_name.as_deref(), &val);
         if let Some(err_obj) = val
             .pointer("/response/error")
             .or_else(|| val.get("error"))
             .filter(|v| !v.is_null())
         {
-            return Err(classify_inline_sse_error("OpenAI Responses", err_obj));
+            return Err(output.error(false, err_obj));
         }
         let event_type = ev_name
             .as_deref()
@@ -767,6 +978,9 @@ pub(crate) fn parse_openai_responses_sse(
             "response.output_text.delta" => {
                 let _ = fsm.consume(&ProviderStreamEvent::Chunk);
                 if let Some(d) = val.get("delta").and_then(|v| v.as_str()) {
+                    if !d.is_empty() {
+                        output.streamed.insert(output_place(&val));
+                    }
                     text_acc.push_str(d);
                     events.push(StreamEvent::TextDelta(d.to_owned()));
                 }
@@ -824,6 +1038,7 @@ pub(crate) fn parse_openai_responses_sse(
             }
             "response.output_item.done" => {
                 let _ = fsm.consume(&ProviderStreamEvent::Chunk);
+                output.keep(&val);
                 match val.pointer("/item/type").and_then(|v| v.as_str()) {
                     Some("function_call") => {
                         let idx = val
@@ -852,7 +1067,7 @@ pub(crate) fn parse_openai_responses_sse(
                         }
                     }
                     Some("message") => {
-                        if text_acc.is_empty()
+                        if !output.text_streamed(&val)
                             && let Some(parts) =
                                 val.pointer("/item/content").and_then(|v| v.as_array())
                         {
@@ -889,7 +1104,7 @@ pub(crate) fn parse_openai_responses_sse(
                     .or_else(|| val.get("error"))
                     .filter(|v| !v.is_null())
                     .unwrap_or(&val);
-                return Err(classify_inline_sse_error("OpenAI Responses", err_obj));
+                return Err(output.error(false, err_obj));
             }
             "response.completed" | "response.done" | "response.incomplete" => {
                 if let Some(m) = val.pointer("/response/model").and_then(|v| v.as_str()) {
@@ -916,10 +1131,11 @@ pub(crate) fn parse_openai_responses_sse(
 
     validate_stream_completion(&fsm)?;
     let mut content = Vec::new();
-    if !thinking_acc.is_empty() {
+    let signature = output.sign(origin);
+    if !thinking_acc.is_empty() || signature.is_some() {
         content.push(ContentBlock::Thinking {
             thinking: thinking_acc,
-            signature: None,
+            signature,
             redacted: false,
         });
     }

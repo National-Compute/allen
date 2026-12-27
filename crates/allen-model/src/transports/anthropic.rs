@@ -1,5 +1,6 @@
 //! Anthropic Messages API request builder and SSE/JSON response parsers.
 
+use super::openai_responses::is_openai_output;
 use super::{
     ProviderStreamEvent, ProviderStreamMachine, SseFrameDecoder, classify_inline_sse_error,
     next_chunk_or_closed, parse_sse_frames, parse_tool_arguments_json, record_residency_halt,
@@ -362,17 +363,20 @@ pub(super) fn build_anthropic_messages_body(
                     signature,
                     redacted,
                 } => {
+                    let signature = signature
+                        .as_deref()
+                        .filter(|s| !s.is_empty() && !is_openai_output(s));
                     // Anthropic requires either `redacted_thinking` with opaque `data`, or
                     // `thinking` with a valid cryptographic `signature`. Unsigned thinking blocks
                     // (e.g. from another provider) must be omitted to avoid HTTP 400 on replay.
                     if *redacted {
-                        if let Some(data) = signature.as_deref().filter(|s| !s.is_empty()) {
+                        if let Some(data) = signature {
                             content.push(serde_json::json!({
                                 "type": "redacted_thinking",
                                 "data": data,
                             }));
                         }
-                    } else if let Some(sig) = signature.as_deref().filter(|s| !s.is_empty()) {
+                    } else if let Some(sig) = signature {
                         content.push(serde_json::json!({
                             "type": "thinking",
                             "thinking": thinking,
