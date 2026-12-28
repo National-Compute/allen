@@ -4,6 +4,8 @@ All notable changes to the Allen workspace (`allen-types` through `allen-agent`)
 
 ## [Unreleased]
 
+## [1.7.1] - 2026-12-27
+
 ### Fixed
 - **Reasoning kept between turns over OpenAI Responses (`allen-model`, `allen-types`):** An answer with encrypted reasoning, whose events carry their output index and whose messages finish in that order, returns to the model as the items it arrived in: every reasoning item, message and tool call unchanged. An answer whose messages finish out of order may return without its reasoning. Codex requests with reasoning ask for the encrypted content. Only the provider, endpoint, dialect and model that wrote an answer receive its reasoning. An answer that was changed since, or whose tool arguments broke off, returns without it. Earlier versions dropped every reasoning item, so a model saw its tool calls without the reasoning behind them.
 - **Error text beside reasoning (`allen-model`):** When a request over OpenAI Responses carries encrypted reasoning, or the failed answer holds a reasoning event, a reasoning item or encrypted content, the error holds the HTTP status and the kind of the error in place of the provider's words, which may repeat the encrypted content. `Debug` output of a `ContentBlock` shows `[redacted]` in place of a thinking signature.

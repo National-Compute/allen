@@ -3,7 +3,7 @@
 Self-contained technical context for the Allen open-source Rust agent harness (`MIT OR Apache-2.0`, Rust edition `2024`, MSRV `1.94`, `#![forbid(unsafe_code)]`).
 Aggregates the repository overview, workspace layout, Layered Standard Specification (`docs/standard/*.md`), and compiling SDK recipes for `allen-agent`, `CredentialGrant`, and `decide()`.
 
-> **Crate Versions (`1.7.0`):** Published `1.7.0` crates across Layers 0–4 (`allen-types` through `allen-agent`) include `Agent` (confined `read`/`write`/`edit`/`bash`/`ls`/`find`/`grep`, `JsonOutputCheck`, full `ProviderPolicy`/retry/pricing/sampling controls, and multi-session `SharedSpendLedger`), `SessionRuntime` (with transient HTTP/SSE EOF retry hardening, one-shot `final_turn_prompt` synthesis at `max_turns`, and `prefix_sha256`/`assert_prefix_stable`), `GuardApprovalHook`, `MicroUsd` with disjoint `UsageView` / `checked_estimate`, `allen_http::grants::CredentialGrant`, `allen_credentials::grants::load_grant_store_from_file`, out-of-band `decide()` with `SharedSpendLedger::try_reserve` / `SpendReservation`, and `RetryingModelProvider` / `RetryPolicy` with OpenAI Direct ZDR and `ToolDeclaration::strict` wire parity.
+> **Crate Versions (`1.7.1`):** Published `1.7.1` crates across Layers 0–4 (`allen-types` through `allen-agent`) include `Agent` (confined `read`/`write`/`edit`/`bash`/`ls`/`find`/`grep`, `JsonOutputCheck`, full `ProviderPolicy`/retry/pricing/sampling controls, and multi-session `SharedSpendLedger`), `SessionRuntime` (with transient HTTP/SSE EOF retry hardening, one-shot `final_turn_prompt` synthesis at `max_turns`, and `prefix_sha256`/`assert_prefix_stable`), `GuardApprovalHook`, `MicroUsd` with disjoint `UsageView` / `checked_estimate`, `allen_http::grants::CredentialGrant`, `allen_credentials::grants::load_grant_store_from_file`, out-of-band `decide()` with `SharedSpendLedger::try_reserve` / `SpendReservation`, and `RetryingModelProvider` / `RetryPolicy` with OpenAI Direct ZDR and `ToolDeclaration::strict` wire parity.
 
 ---
 
@@ -78,7 +78,7 @@ See [`docs/workspace-layout.md`](docs/workspace-layout.md) for the full 11-crate
 
 ### Consuming via Cargo
 
-Add `allen-agent` (`1.7.0` on [crates.io](https://crates.io)) for the batteries-included builder and confined workspace coding tools, or pick lower-layer Allen crates directly in `Cargo.toml`:
+Add `allen-agent` (`1.7.1` on [crates.io](https://crates.io)) for the batteries-included builder and confined workspace coding tools, or pick lower-layer Allen crates directly in `Cargo.toml`:
 
 ```toml
 [dependencies]
@@ -747,13 +747,13 @@ bash scripts/gitleaks-canary.sh
 Each publishable `allen-*` crate includes:
 
 - Dual `MIT OR Apache-2.0` licensing (`license.workspace = true`), `publish = true`, `edition = "2024"`, `rust-version = "1.94"`, `repository.workspace = true`, `readme = "README.md"`, `keywords`, `categories`, and `description`.
-- Semver caret (`^`) dependencies (including `version = "1.7.0"` alongside `path = "../..."` for internal workspace crates, with no `=` exact pins).
+- Semver caret (`^`) dependencies (including `version = "1.7.1"` alongside `path = "../..."` for internal workspace crates, with no `=` exact pins).
 - Crate-level `README.md`, zero-warning rustdoc (`RUSTDOCFLAGS="-D warnings"`), and passing `cargo test --doc` examples.
 - Zero `unsafe` code (`#![forbid(unsafe_code)]`) and zero `clippy` warnings (`-D warnings`).
 
 ---
 
-## SDK & Runtime Primitive Recipes (1.7.0)
+## SDK & Runtime Primitive Recipes (1.7.1)
 
 ### 1. Fluent Layer 4 SDK (`allen-agent`) with `GuardApprovalHook` and `MicroUsd` Caps
 
