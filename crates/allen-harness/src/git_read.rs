@@ -2099,23 +2099,22 @@ fn validate_blame_range(
     }
 }
 
-/// Strips embedded `userinfo@` credentials from any `http://` or `https://` URLs in `text`.
+/// Strips embedded `userinfo@` credentials from URLs (`http://`, `https://`, `ssh://`, `git://`,
+/// matched ASCII case-insensitively) in `text`.
 #[must_use]
 pub fn sanitize_embedded_credentials(text: &str) -> String {
+    const SCHEMES: &[&str] = &["http://", "https://", "ssh://", "git://"];
+    let lower = text.to_ascii_lowercase();
     let mut out = String::with_capacity(text.len());
     let mut cursor = 0;
     while cursor < text.len() {
-        let rest = &text[cursor..];
-        let next_http = rest.find("http://").map(|i| (i, 7));
-        let next_https = rest.find("https://").map(|i| (i, 8));
-        let next = match (next_http, next_https) {
-            (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        };
+        let rest_lower = &lower[cursor..];
+        let next = SCHEMES
+            .iter()
+            .filter_map(|scheme| rest_lower.find(scheme).map(|idx| (idx, scheme.len())))
+            .min_by_key(|&(idx, _)| idx);
         let Some((rel_idx, scheme_len)) = next else {
-            out.push_str(rest);
+            out.push_str(&text[cursor..]);
             break;
         };
         let scheme_start = cursor + rel_idx;
@@ -3110,5 +3109,17 @@ mod tests {
             write_multi_props.contains_key("repo"),
             "multi-repo github_write should advertise `repo` in schema"
         );
+    }
+
+    #[test]
+    fn sanitize_embedded_credentials_handles_case_insensitive_and_ssh_git_schemes() {
+        let raw = "fetch HTTPS://alice:secret1@git.example.com/a.git HTTP://u:p2@host/b SSH://git:pw3@box/r GIT://x:pw4@h/z";
+        let scrubbed = sanitize_embedded_credentials(raw);
+        for leaked in ["secret1", "p2", "pw3", "pw4"] {
+            assert!(!scrubbed.contains(leaked), "leaked {leaked}: {scrubbed}");
+        }
+        assert!(scrubbed.contains("HTTPS://[redacted]@git.example.com/a.git"));
+        assert!(scrubbed.contains("SSH://[redacted]@box/r"));
+        assert!(scrubbed.contains("GIT://[redacted]@h/z"));
     }
 }

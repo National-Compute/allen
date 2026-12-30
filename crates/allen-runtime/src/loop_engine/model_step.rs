@@ -900,7 +900,7 @@ impl<S: AgentStore + 'static> SessionRuntime<S> {
                 let threshold = (u128::from(compaction.context_window_tokens.get())
                     .saturating_mul(u128::from(compaction.threshold_bps.as_u16()))
                     / BPS_SCALE) as u64;
-                prompt_tokens >= threshold
+                prompt_tokens > 0 && prompt_tokens >= threshold
             });
 
             // Collect tool calls from assistant response.
@@ -1059,6 +1059,17 @@ impl<S: AgentStore + 'static> SessionRuntime<S> {
                         };
                         self.commit_unresolved_tool_results(lease, state, &tool_calls, reason)
                             .await?;
+                        if has_tool_calls && should_auto_compact {
+                            let _ = self
+                                .compact_branch(
+                                    lease,
+                                    state,
+                                    options,
+                                    CompactionMode::Automatic,
+                                    None,
+                                )
+                                .await?;
+                        }
                     }
                     self.flush_pending_steers(lease, state, &mut live.pending_steers)
                         .await?;
@@ -1099,6 +1110,17 @@ impl<S: AgentStore + 'static> SessionRuntime<S> {
                                 "tool skipped: max_turns limit reached; proceeding to final synthesis turn",
                             )
                             .await?;
+                            if has_tool_calls && should_auto_compact {
+                                let _ = self
+                                    .compact_branch(
+                                        lease,
+                                        state,
+                                        options,
+                                        CompactionMode::Automatic,
+                                        None,
+                                    )
+                                    .await?;
+                            }
                         }
                         self.flush_pending_steers(lease, state, &mut live.pending_steers)
                             .await?;

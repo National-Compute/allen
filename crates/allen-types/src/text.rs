@@ -29,6 +29,17 @@ pub fn truncate_utf8_prefix(input: &str, max_bytes: usize) -> (&str, bool) {
     (&input[..input.floor_char_boundary(max_bytes)], true)
 }
 
+/// Returns the largest UTF-8 char-boundary suffix of `input` whose byte length is at most
+/// `max_bytes`, together with a flag indicating whether truncation occurred.
+#[must_use]
+pub fn truncate_utf8_suffix(input: &str, max_bytes: usize) -> (&str, bool) {
+    if input.len() <= max_bytes {
+        return (input, false);
+    }
+    let start = input.ceil_char_boundary(input.len() - max_bytes);
+    (&input[start..], true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -66,5 +77,24 @@ mod tests {
         assert_eq!(truncate_utf8_prefix(s, 7), ("a🚀", true));
         assert_eq!(truncate_utf8_prefix(s, 8), ("a🚀日", true));
         assert_eq!(truncate_utf8_prefix(s, s.len()), (s, false));
+    }
+
+    #[test]
+    fn truncate_utf8_suffix_respects_boundaries() {
+        assert_eq!(truncate_utf8_suffix("", 10), ("", false));
+        assert_eq!(truncate_utf8_suffix("hello", 5), ("hello", false));
+        assert_eq!(truncate_utf8_suffix("hello", 10), ("hello", false));
+        assert_eq!(truncate_utf8_suffix("hello", 0), ("", true));
+
+        // 'a' (1) + '🚀' (4) + '日' (3) + '本' (3) + 'é' (2) = 13 bytes.
+        let s = "a🚀日本é";
+        assert_eq!(truncate_utf8_suffix(s, 1), ("", true));
+        assert_eq!(truncate_utf8_suffix(s, 2), ("é", true));
+        assert_eq!(truncate_utf8_suffix(s, 4), ("é", true));
+        assert_eq!(truncate_utf8_suffix(s, 5), ("本é", true));
+        assert_eq!(truncate_utf8_suffix(s, 8), ("日本é", true));
+        assert_eq!(truncate_utf8_suffix(s, 11), ("日本é", true));
+        assert_eq!(truncate_utf8_suffix(s, 12), ("🚀日本é", true));
+        assert_eq!(truncate_utf8_suffix(s, s.len()), (s, false));
     }
 }

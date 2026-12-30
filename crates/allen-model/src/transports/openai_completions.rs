@@ -82,7 +82,14 @@ pub(super) async fn stream_openai_completions_live(
             return;
         };
         let frames = match chunk_res {
-            Ok(Some(bytes)) => decoder.push_bytes(&bytes),
+            Ok(Some(bytes)) => match decoder.push_bytes(&bytes) {
+                Ok(frames) => frames,
+                Err(err) => {
+                    buffered_events.clear();
+                    let _ = tx.send(StreamEvent::Error(err)).await;
+                    return;
+                }
+            },
             Ok(None) => {
                 let tail = decoder.finish();
                 if tail.is_empty() {
@@ -374,6 +381,11 @@ pub(super) fn build_openai_completions_body_for_provider(
         if request.policy.zero_data_retention || request.policy.residency.is_enforced() {
             map.insert("store".to_owned(), serde_json::Value::Bool(false));
         }
+    } else if (request.policy.zero_data_retention || request.policy.residency.is_enforced())
+        && let Some(map) = payload.as_object_mut()
+    {
+        // Enforce no-store on any OpenAI-compatible gateway when ZDR or residency is active.
+        map.insert("store".to_owned(), serde_json::Value::Bool(false));
     }
     payload
 }

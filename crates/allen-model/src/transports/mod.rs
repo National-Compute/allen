@@ -193,7 +193,7 @@ fn classify_inline_sse_error(provider: &str, err_obj: &serde_json::Value) -> Pro
             }
         },
     };
-    let clipped_msg: String = raw_msg.chars().take(400).collect();
+    let clipped_msg = sanitize_http_error_fragment(raw_msg);
     let safe_message = if !err_type.is_empty() {
         format!("{provider} stream error ({err_type}): {clipped_msg}")
     } else if let Some(code) = numeric_code {
@@ -301,10 +301,14 @@ pub(super) fn normalize_direct_openai_model_id<'a>(
     if !provider_name.eq_ignore_ascii_case("openai") {
         return model_id;
     }
-    if model_id.len() > "openai/".len()
-        && model_id[.."openai/".len()].eq_ignore_ascii_case("openai/")
+    const PREFIX: &str = "openai/";
+    if model_id
+        .get(..PREFIX.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(PREFIX))
+        && let Some(rest) = model_id.get(PREFIX.len()..)
+        && !rest.is_empty()
     {
-        &model_id["openai/".len()..]
+        rest
     } else {
         model_id
     }
@@ -338,56 +342,152 @@ pub(super) fn openai_model_disallows_custom_temperature(
 
 const MAX_SAFE_HTTP_ERROR_BYTES: usize = 240;
 
-fn looks_like_secret_token(token: &str) -> bool {
-    let trimmed = token.trim_matches(|c: char| {
-        matches!(
-            c,
-            '"' | '\'' | ',' | ';' | '.' | ':' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>'
-        )
-    });
-    if trimmed.len() < 10 {
-        return false;
-    }
-    const PREFIXES: &[&str] = &[
-        "sk-", "or-", "gsk_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "xoxb-", "xoxp-", "xoxa-",
-        "xoxr-", "AIza", "AKIA", "ASIA",
-    ];
-    PREFIXES.iter().any(|p| trimmed.starts_with(p))
-}
-
 fn sanitize_http_error_fragment(raw: &str) -> String {
     let collapsed: String = raw
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect();
-    let mut out = Vec::new();
-    let mut redact_next = false;
-    for word in collapsed.split_whitespace() {
-        if redact_next {
-            out.push("[REDACTED]");
-            redact_next = false;
-            continue;
+    const SECRET_PREFIXES: &[&str] = &[
+        "sk-or-v1-",
+        "sk-ant-",
+        "sk-proj-",
+        "sk-",
+        "or-",
+        "gsk_",
+        "github_pat_",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "glpat-",
+        "rt_",
+        "xoxb-",
+        "xoxp-",
+        "xoxa-",
+        "xoxr-",
+        "AIza",
+        "AKIA",
+        "ASIA",
+    ];
+    const URL_SCHEMES: &[&str] = &["https://", "http://", "ssh://", "git://"];
+
+    // Pass 1: character-boundary scanner scrubbing secret tokens, JWTs, embedded URL credentials,
+    // and Bearer/Basic auth tokens even inside compact JSON or multi-parameter URLs.
+    let mut scrubbed = String::with_capacity(collapsed.len());
+    let mut i = 0;
+    while i < collapsed.len() {
+        let rest = &collapsed[i..];
+        let mut matched = false;
+
+        for scheme in URL_SCHEMES {
+            if rest
+                .get(..scheme.len())
+                .is_some_and(|p| p.eq_ignore_ascii_case(scheme))
+            {
+                let after = &rest[scheme.len()..];
+                let auth_end = after
+                    .find(|c: char| {
+                        c.is_whitespace()
+                            || matches!(c, '/' | '?' | '#' | '"' | '\'' | ')' | '>' | ']')
+                    })
+                    .unwrap_or(after.len());
+                let authority = &after[..auth_end];
+                if let Some(at_pos) = authority.rfind('@')
+                    && at_pos > 0
+                {
+                    scrubbed.push_str(&rest[..scheme.len()]);
+                    scrubbed.push_str("[REDACTED]@");
+                    scrubbed.push_str(&authority[at_pos + 1..]);
+                    i += scheme.len() + auth_end;
+                    matched = true;
+                    break;
+                }
+            }
         }
-        if word.eq_ignore_ascii_case("bearer") {
-            out.push("Bearer");
-            redact_next = true;
-            continue;
+        if !matched {
+            for (scheme, canonical) in [("bearer", "Bearer"), ("basic", "Basic")] {
+                if rest
+                    .get(..scheme.len())
+                    .is_some_and(|p| p.eq_ignore_ascii_case(scheme))
+                {
+                    let prev_ok = i == 0
+                        || collapsed[..i]
+                            .chars()
+                            .next_back()
+                            .is_some_and(|c| !c.is_ascii_alphanumeric() && c != '_' && c != '-');
+                    if prev_ok {
+                        let after_scheme = &rest[scheme.len()..];
+                        let ws_len = after_scheme
+                            .bytes()
+                            .take_while(|b| *b == b' ' || *b == b'\t')
+                            .count();
+                        if ws_len > 0 {
+                            let tail = &after_scheme[ws_len..];
+                            let tok_len = tail
+                                .bytes()
+                                .take_while(|b| {
+                                    !b.is_ascii_whitespace()
+                                        && !matches!(
+                                            *b,
+                                            b'"' | b'\'' | b',' | b';' | b'}' | b']' | b')'
+                                        )
+                                })
+                                .count();
+                            if tok_len >= 6 {
+                                scrubbed.push_str(canonical);
+                                scrubbed.push_str(" [REDACTED]");
+                                i += scheme.len() + ws_len + tok_len;
+                                matched = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
         }
-        if let Some((k, v)) = word.split_once('=')
-            && looks_like_secret_token(v)
-        {
-            // Avoid leaking secret values attached to query/header fragments.
-            let _ = k;
-            out.push("[REDACTED]");
-            continue;
+        if !matched {
+            for prefix in SECRET_PREFIXES {
+                if let Some(tail) = rest.strip_prefix(prefix) {
+                    let tok_len = tail
+                        .bytes()
+                        .take_while(|b| {
+                            b.is_ascii_alphanumeric()
+                                || matches!(*b, b'-' | b'_' | b'/' | b'+' | b'=')
+                        })
+                        .count();
+                    if prefix.len() + tok_len >= 10 {
+                        scrubbed.push_str("[REDACTED]");
+                        i += prefix.len() + tok_len;
+                        matched = true;
+                        break;
+                    }
+                }
+            }
         }
-        if looks_like_secret_token(word) {
-            out.push("[REDACTED]");
-        } else {
-            out.push(word);
+        if !matched && rest.starts_with("eyJ") {
+            let tok_len = rest
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || matches!(*b, b'-' | b'_' | b'.'))
+                .count();
+            let candidate = &rest[..tok_len];
+            if tok_len >= 30 && candidate.bytes().filter(|&b| b == b'.').count() == 2 {
+                scrubbed.push_str("[REDACTED]");
+                i += tok_len;
+                matched = true;
+            }
+        }
+        if !matched {
+            let Some(ch) = rest.chars().next() else {
+                break;
+            };
+            scrubbed.push(ch);
+            i += ch.len_utf8();
         }
     }
-    let joined = out.join(" ");
+
+    // Pass 2: collapse runs of whitespace cleanly.
+    let joined = scrubbed.split_whitespace().collect::<Vec<_>>().join(" ");
     let (prefix, truncated) = truncate_utf8_prefix(&joined, MAX_SAFE_HTTP_ERROR_BYTES);
     if truncated {
         format!("{prefix}...")
@@ -757,6 +857,10 @@ impl ModelProvider for MultiProtocolHttpProvider {
     }
 }
 
+/// Maximum bytes buffered inside one incomplete SSE frame (pending line plus accumulated
+/// `data:` lines before `\n\n`) to prevent unbounded memory growth on malformed streams.
+const MAX_SSE_FRAME_BYTES: usize = 16 * 1024 * 1024;
+
 /// Incremental SSE frame decoder that buffers partial TCP chunks and yields complete
 /// `(Option<event_name>, data)` frames as soon as a blank line (`\n\n` / `\r\n\r\n`) arrives.
 struct SseFrameDecoder {
@@ -765,6 +869,7 @@ struct SseFrameDecoder {
     pending: Vec<u8>,
     cur_event: Option<String>,
     cur_data: Vec<String>,
+    cur_data_bytes: usize,
 }
 
 impl SseFrameDecoder {
@@ -773,30 +878,91 @@ impl SseFrameDecoder {
             pending: Vec::new(),
             cur_event: None,
             cur_data: Vec::new(),
+            cur_data_bytes: 0,
         }
     }
 
-    fn push_bytes(&mut self, bytes: &[u8]) -> Vec<(Option<String>, String)> {
-        self.pending.extend_from_slice(bytes);
+    fn push_bytes(&mut self, bytes: &[u8]) -> Result<Vec<(Option<String>, String)>, ProviderError> {
         let mut frames = Vec::new();
-        while let Some(nl) = self.pending.iter().position(|&b| b == b'\n') {
-            let raw_bytes: Vec<u8> = self.pending.drain(..=nl).collect();
-            let raw_line = String::from_utf8_lossy(&raw_bytes);
-            let line = raw_line.trim_end_matches(['\r', '\n']);
-            if line.is_empty() {
-                if !self.cur_data.is_empty() {
-                    frames.push((self.cur_event.take(), self.cur_data.join("\n")));
+        let mut rest = bytes;
+        while !rest.is_empty() {
+            if let Some(nl) = rest.iter().position(|&b| b == b'\n') {
+                let line_slice = &rest[..=nl];
+                rest = &rest[nl + 1..];
+                if self.pending.len().saturating_add(line_slice.len()) > MAX_SSE_FRAME_BYTES {
+                    self.pending.clear();
                     self.cur_data.clear();
-                } else {
-                    self.cur_event = None;
+                    self.cur_data_bytes = 0;
+                    return Err(ProviderError {
+                        kind: ProviderErrorKind::MalformedResponse,
+                        http_status: None,
+                        retry_after: None,
+                        safe_message: format!(
+                            "SSE line exceeded maximum frame size ({MAX_SSE_FRAME_BYTES} bytes)"
+                        ),
+                    });
                 }
-            } else if let Some(ev) = line.strip_prefix("event:") {
-                self.cur_event = Some(ev.trim().to_owned());
-            } else if let Some(d) = line.strip_prefix("data:") {
-                self.cur_data.push(d.trim().to_owned());
+                let raw_line_owned;
+                let raw_bytes: &[u8] = if self.pending.is_empty() {
+                    line_slice
+                } else {
+                    self.pending.extend_from_slice(line_slice);
+                    raw_line_owned = std::mem::take(&mut self.pending);
+                    &raw_line_owned
+                };
+                let raw_line = String::from_utf8_lossy(raw_bytes);
+                let line = raw_line.trim_end_matches(['\r', '\n']);
+                if line.is_empty() {
+                    if !self.cur_data.is_empty() {
+                        frames.push((self.cur_event.take(), self.cur_data.join("\n")));
+                        self.cur_data.clear();
+                        self.cur_data_bytes = 0;
+                    } else {
+                        self.cur_event = None;
+                    }
+                } else if let Some(ev) = line.strip_prefix("event:") {
+                    self.cur_event = Some(ev.trim().to_owned());
+                } else if let Some(d) = line.strip_prefix("data:") {
+                    let trimmed = d.trim();
+                    // Charge +1 per data line so repeated empty `data:\n` lines cannot grow
+                    // `cur_data` without bound.
+                    self.cur_data_bytes = self
+                        .cur_data_bytes
+                        .saturating_add(trimmed.len().saturating_add(1));
+                    if self.cur_data_bytes > MAX_SSE_FRAME_BYTES {
+                        self.pending.clear();
+                        self.cur_data.clear();
+                        self.cur_data_bytes = 0;
+                        return Err(ProviderError {
+                            kind: ProviderErrorKind::MalformedResponse,
+                            http_status: None,
+                            retry_after: None,
+                            safe_message: format!(
+                                "SSE event exceeded maximum frame size ({MAX_SSE_FRAME_BYTES} bytes)"
+                            ),
+                        });
+                    }
+                    self.cur_data.push(trimmed.to_owned());
+                }
+            } else {
+                if self.pending.len().saturating_add(rest.len()) > MAX_SSE_FRAME_BYTES {
+                    self.pending.clear();
+                    self.cur_data.clear();
+                    self.cur_data_bytes = 0;
+                    return Err(ProviderError {
+                        kind: ProviderErrorKind::MalformedResponse,
+                        http_status: None,
+                        retry_after: None,
+                        safe_message: format!(
+                            "unterminated SSE line exceeded maximum frame size ({MAX_SSE_FRAME_BYTES} bytes)"
+                        ),
+                    });
+                }
+                self.pending.extend_from_slice(rest);
+                break;
             }
         }
-        frames
+        Ok(frames)
     }
 
     fn finish(&mut self) -> Vec<(Option<String>, String)> {
@@ -812,6 +978,7 @@ impl SseFrameDecoder {
         if !self.cur_data.is_empty() {
             frames.push((self.cur_event.take(), self.cur_data.join("\n")));
             self.cur_data.clear();
+            self.cur_data_bytes = 0;
         }
         frames
     }
@@ -3254,5 +3421,82 @@ mod tests {
         assert_eq!(codex_tools[0]["strict"], serde_json::json!(false));
         assert_eq!(codex_tools[1]["strict"], serde_json::json!(true));
         assert!(codex_tools[2].get("strict").is_none());
+    }
+
+    #[test]
+    fn direct_model_normalization_zdr_store_include_sse_redaction_and_frame_caps() {
+        // 1. Multi-byte UTF-8 model IDs spanning byte 7 never panic.
+        assert_eq!(normalize_direct_openai_model_id("openai", "éééé"), "éééé");
+        assert_eq!(
+            normalize_direct_openai_model_id("openai", "🚀openai/gpt-5"),
+            "🚀openai/gpt-5"
+        );
+        assert_eq!(
+            normalize_direct_openai_model_id("openai", "OPENAI/gpt-5"),
+            "gpt-5"
+        );
+        assert_eq!(
+            normalize_direct_openai_model_id("openai", "openai/"),
+            "openai/"
+        );
+
+        // 2. Non-OpenRouter OpenAI-compatible gateways honor ZDR/residency with `store: false`.
+        let mut zdr_chat = base_request(WireProtocol::OpenAiCompletions, "local/glimmer-30b");
+        zdr_chat.policy.zero_data_retention = true;
+        let gateway_body =
+            build_openai_completions_body_for_provider("local-gateway", &zdr_chat, true);
+        assert_eq!(gateway_body["store"], serde_json::json!(false));
+
+        // 3. OpenAI Responses with thinking + ZDR requests `include: ["reasoning.encrypted_content"]`.
+        let mut zdr_resp = base_request(WireProtocol::OpenAiResponses, "openai/gpt-6.1-terra");
+        zdr_resp.thinking_level = ThinkingLevel::High;
+        zdr_resp.policy.zero_data_retention = true;
+        let resp_body = build_openai_responses_body_for_provider("openai", &zdr_resp, "here", true);
+        assert_eq!(resp_body["store"], serde_json::json!(false));
+        assert_eq!(
+            resp_body["include"],
+            serde_json::json!(["reasoning.encrypted_content"])
+        );
+
+        // 4. Inline SSE error messages scrub secrets even inside compact JSON and multi-param URLs.
+        let inline_err = classify_inline_sse_error(
+            "openai",
+            &serde_json::json!({
+                "type": "invalid_request_error",
+                "message": "{\"error\":\"bad\",\"api_key\":\"sk-ant-1234567890abcdef\"} Authorization:Bearer supersecretbearertoken12345 https://api.example.com/v1?model=gpt&key=sk-proj-abcdefghijklmnop https://alice:topsecret@proxy.internal/v1"
+            }),
+        );
+        for secret in [
+            "sk-ant-1234567890abcdef",
+            "supersecretbearertoken12345",
+            "sk-proj-abcdefghijklmnop",
+            "topsecret",
+        ] {
+            assert!(
+                !inline_err.safe_message.contains(secret),
+                "leaked '{secret}' in {}",
+                inline_err.safe_message
+            );
+        }
+        assert!(inline_err.safe_message.contains("[REDACTED]"));
+
+        // 5. SseFrameDecoder rejects oversized unterminated lines AND empty `data:\n` floods.
+        let mut dec = SseFrameDecoder::new();
+        let huge = vec![b'a'; MAX_SSE_FRAME_BYTES + 1];
+        let err = dec
+            .push_bytes(&huge)
+            .expect_err("oversized unterminated SSE line must fail closed");
+        assert_eq!(err.kind, ProviderErrorKind::MalformedResponse);
+
+        let mut empty_dec = SseFrameDecoder::new();
+        let empty_chunk = "data:\n".repeat(16_384);
+        let mut hit_cap = false;
+        for _ in 0..=MAX_SSE_FRAME_BYTES / 16_384 {
+            if empty_dec.push_bytes(empty_chunk.as_bytes()).is_err() {
+                hit_cap = true;
+                break;
+            }
+        }
+        assert!(hit_cap, "empty `data:\\n` flood must hit frame byte cap");
     }
 }

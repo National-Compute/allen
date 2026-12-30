@@ -5,14 +5,16 @@
 
 pub use crate::atif::{AtifExportOptions, export_entries_to_atif_json};
 pub use crate::compaction::{
-    PrefixStabilityOptions, PrefixStabilitySummary, assert_prefix_stable,
-    assert_prefix_stable_with_options, prefix_sha256,
+    MAX_COMPACTION_BASE_SUMMARY_CHARS, MAX_PRIOR_COMPACTION_SUMMARY_CHARS, PrefixStabilityOptions,
+    PrefixStabilitySummary, assert_prefix_stable, assert_prefix_stable_with_options,
+    fold_compaction_summary, prefix_sha256,
 };
 pub use crate::decide::{
     DecisionAnswer, DecisionError, DecisionOptions, DecisionQuestion, DecisionRequest,
     DecisionResult, SharedSpendLedger, SpendReservation, SpendReservationError, decide,
 };
 pub use crate::events::{CollectingEventSink, EventSink, NoopEventSink, RunOutcome, RuntimeEvent};
+pub use crate::history_tool::{SESSION_HISTORY_TOOL_NAME, SessionHistoryTool};
 pub use crate::hooks::{
     AfterModelCallContext, AnswerCheckVerdict, CacheWarmHook, ChildOrchestrator,
     CompactionSummarizer, DeterministicCompactionSummarizer, EffectApprovalHook, FinalAnswerCheck,

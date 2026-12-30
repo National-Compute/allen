@@ -7037,3 +7037,904 @@ async fn prefix_cache_invariance_with_tail_turn_meter_hook_and_compaction_epochs
         .is_err()
     );
 }
+
+#[tokio::test]
+async fn repeated_compaction_preserves_latest_corrections_tool_payloads_and_never_stacks_headers() {
+    use allen_policy::policy::{Permit, ToolIdentity};
+    use allen_types::tool::ToolDeclaration;
+
+    struct PaddedSupersessionSummarizer;
+    impl CompactionSummarizer for PaddedSupersessionSummarizer {
+        fn summarize<'a>(
+            &'a self,
+            entries: &'a [SessionEntry],
+        ) -> futures_util::future::BoxFuture<'a, String> {
+            let base = DeterministicCompactionSummarizer.summarize(entries);
+            Box::pin(async move {
+                let s = base.await;
+                if s.contains("LATEST-GREEN-872") {
+                    format!(
+                        "Original decision code OLD-RED-121\n{}\n{s}",
+                        "x".repeat(16_100)
+                    )
+                } else {
+                    s
+                }
+            })
+        }
+    }
+
+    // 1. Direct fold_compaction_summary invariants across 10 consecutive compactions:
+    //    latest tail survives, nested headers never stack, and custom instructions appear once.
+    let mut folded = format!(
+        "Original decision code OLD-RED-121\n{}\nCorrection: LATEST-GREEN-872",
+        "x".repeat(16_100)
+    );
+    for round in 1..=10 {
+        folded = crate::compaction::fold_compaction_summary(
+            Some(&folded),
+            &format!("[compacted 2 earlier entries]\nuser [entry:e{round}]: round-{round}"),
+            Some("preserve authoritative decisions\ndrop obsolete debug noise"),
+        );
+        assert!(
+            folded.contains("LATEST-GREEN-872"),
+            "round {round} dropped LATEST-GREEN-872"
+        );
+        assert!(
+            !folded.contains("OLD-RED-121"),
+            "round {round} pinned superseded head OLD-RED-121 instead of evicting oldest head"
+        );
+        assert_eq!(
+            folded.matches("[prior compacted history]").count(),
+            1,
+            "round {round} stacked nested [prior compacted history] headers"
+        );
+        assert_eq!(
+            folded.matches("[compaction instructions:").count(),
+            1,
+            "round {round} stacked nested [compaction instructions:] headers"
+        );
+    }
+
+    // 2. End-to-end SessionRuntime multi-compaction with custom summarizer + tool-only marker.
+    let store = Arc::new(InMemoryStore::new());
+    let tenant = tid("org:repeat-compact");
+    let session = sid("sess:repeat-compact");
+    let owner = OwnerId::try_new("worker-1").unwrap();
+    store.create_session(&tenant, &session, None).await.unwrap();
+    let lease = store
+        .acquire_session_lease(&tenant, &session, &owner, Duration::from_secs(30))
+        .await
+        .unwrap();
+
+    struct MarkerReadTool;
+    impl Tool for MarkerReadTool {
+        fn declaration(&self) -> &ToolDeclaration {
+            static DECL: std::sync::OnceLock<ToolDeclaration> = std::sync::OnceLock::new();
+            DECL.get_or_init(|| ToolDeclaration {
+                name: "read".to_owned(),
+                description: "read marker".to_owned(),
+                parameters: serde_json::json!({"type": "object", "properties": {"path": {"type": "string"}}}),
+                strict: None,
+            })
+        }
+        fn identity(&self) -> &ToolIdentity {
+            static IDENT: std::sync::OnceLock<ToolIdentity> = std::sync::OnceLock::new();
+            IDENT.get_or_init(|| ToolIdentity {
+                name: "read".to_owned(),
+                implementation_id: "test::read".to_owned(),
+                schema_sha256: "0".repeat(64),
+            })
+        }
+        fn effect_class(&self) -> EffectClass {
+            EffectClass::ReadFs
+        }
+        fn mode(&self) -> ExecutionMode {
+            ExecutionMode::Parallel
+        }
+        fn describe(
+            &self,
+            args: &serde_json::Value,
+        ) -> Result<ActionDescriptor, ToolDescribeError> {
+            Ok(ActionDescriptor::new(
+                self.identity().clone(),
+                EffectClass::ReadFs,
+                vec!["marker".to_owned()],
+                args,
+            ))
+        }
+        fn execute(
+            &self,
+            args: serde_json::Value,
+            _permit: Permit,
+            _gate: Arc<dyn PolicyGate>,
+            _cancel: watch::Receiver<bool>,
+        ) -> futures_util::future::BoxFuture<'static, ToolOutput> {
+            let p = args["path"].as_str().unwrap_or("").to_owned();
+            Box::pin(async move {
+                if p == "input.txt" {
+                    ToolOutput::ok("TOOL-ONLY-MARKER-211", false)
+                } else {
+                    ToolOutput::ok("SECOND-TOOL-442", false)
+                }
+            })
+        }
+    }
+
+    let provider = Arc::new(ScriptedProvider::new());
+    let resp_with = |block: ContentBlock, stop: StopReason, in_tok: u64| CompletionResponse {
+        content: vec![block],
+        stop_reason: stop,
+        usage: TokenUsage {
+            input_tokens: in_tok,
+            output_tokens: 20,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+        },
+        reported_cost: None,
+        answering_provider: None,
+        model_id: "scripted".into(),
+    };
+    for i in 0..4 {
+        provider.push_response(resp_with(
+            ContentBlock::text(format!("ack {i}")),
+            StopReason::Stop,
+            100,
+        ));
+    }
+    for j in 0..2 {
+        provider.push_response(resp_with(
+            ContentBlock::ToolCall {
+                id: format!("read-{j}"),
+                name: "read".into(),
+                arguments: serde_json::json!({
+                    "path": if j == 0 { "input.txt" } else { "input2.txt" }
+                }),
+            },
+            StopReason::ToolUse,
+            910,
+        ));
+        provider.push_response(resp_with(
+            ContentBlock::text(format!("cycle {j} done")),
+            StopReason::Stop,
+            100,
+        ));
+        for k in 0..3 {
+            provider.push_response(resp_with(
+                ContentBlock::text(format!("filler {j} {k}")),
+                StopReason::Stop,
+                100,
+            ));
+        }
+    }
+
+    let ceiling = PolicyCeiling::try_new(
+        ExecutionRole::Worker,
+        vec![EffectClass::ReadFs],
+        Allowlist::Only(vec!["read".to_owned()]),
+        Allowlist::Any,
+        Allowlist::deny_all(),
+        None,
+        0,
+    )
+    .unwrap();
+    let gate = Arc::new(StaticPolicyGate::new(ceiling, 1));
+    let tools = Arc::new(StaticToolRegistry::try_new(vec![Arc::new(MarkerReadTool)]).unwrap());
+    let runtime = SessionRuntime::builder(
+        Arc::clone(&store),
+        Arc::clone(&provider) as Arc<dyn ModelProvider>,
+        gate,
+        tools,
+    )
+    .build();
+
+    let (cmd_tx, cmd_rx) = mpsc::channel(32);
+    let (_cancel_tx, cancel_rx) = watch::channel(false);
+    let opts = RuntimeOptions::new("scripted", WireProtocol::AnthropicMessages).with_compaction(
+        CompactionConfig::new(NonZeroU64::new(1_000).unwrap())
+            .with_threshold_bps(BasisPoints::try_new(8_500).unwrap())
+            .with_keep_recent_entries(4)
+            .with_summarizer(Arc::new(PaddedSupersessionSummarizer)),
+    );
+
+    let handle = tokio::spawn(async move {
+        runtime
+            .serve_session_with_outcome(
+                lease,
+                PromptPrefix::stable_only("system"),
+                opts,
+                cmd_rx,
+                cancel_rx,
+            )
+            .await
+    });
+
+    cmd_tx
+        .send(SessionCommand {
+            command_id: CommandId::try_new("open").unwrap(),
+            expected_revision: None,
+            origin: None,
+            body: SessionCommandBody::OpenAndConfigure {
+                controls: Vec::new(),
+            },
+        })
+        .await
+        .unwrap();
+
+    for (idx, text) in [
+        "Decision code: OLD-RED-121",
+        "Correction: decision code LATEST-GREEN-872 supersedes OLD-RED-121",
+        "Filler A",
+        "Filler B",
+        "Read fixture",
+        "Filler C",
+        "Filler D",
+        "Filler E",
+        "Read fixture again",
+        "Filler F",
+        "Filler G",
+        "Filler H",
+    ]
+    .iter()
+    .enumerate()
+    {
+        cmd_tx
+            .send(SessionCommand {
+                command_id: CommandId::try_new(format!("sub-{idx}")).unwrap(),
+                expected_revision: None,
+                origin: None,
+                body: SessionCommandBody::Submit {
+                    blocks: vec![ContentBlock::text(*text)],
+                    behavior: InputBehavior::FollowUp,
+                },
+            })
+            .await
+            .unwrap();
+    }
+    cmd_tx
+        .send(SessionCommand {
+            command_id: CommandId::try_new("close").unwrap(),
+            expected_revision: None,
+            origin: None,
+            body: SessionCommandBody::Close,
+        })
+        .await
+        .unwrap();
+    let _ = handle.await.unwrap().unwrap();
+
+    let reqs = provider.recorded_requests();
+    assert!(reqs.len() >= 14);
+    let after_first = serde_json::to_string(&reqs[5].messages).unwrap();
+    assert!(after_first.contains("[compacted "));
+    assert!(after_first.contains("LATEST-GREEN-872"));
+    assert!(after_first.contains("TOOL-ONLY-MARKER-211"));
+
+    // After the second compaction (request 10+), LATEST-GREEN-872 and TOOL-ONLY-MARKER-211
+    // MUST BOTH still be present alongside durable recovery pointers, while superseded OLD-RED-121
+    // before the 16,100-char padding is evicted.
+    let after_second = serde_json::to_string(&reqs[10].messages).unwrap();
+    assert!(after_second.contains("[prior compacted history]"));
+    assert!(after_second.contains("LATEST-GREEN-872"));
+    assert!(after_second.contains("TOOL-ONLY-MARKER-211"));
+    assert!(after_second.contains("tool(read): ok"));
+    assert!(after_second.contains("call:read-0"));
+    assert!(!after_second.contains("Original decision code OLD-RED-121"));
+}
+
+#[tokio::test]
+async fn compaction_edge_cases_allowed_tools_aborted_turn_switch_leaf_and_empty_prefix() {
+    use allen_model::provider::{Message, ProviderPolicy};
+
+    let store = Arc::new(InMemoryStore::new());
+    let tenant = tid("org:edge-compact");
+    let session = sid("sess:edge-compact");
+    let owner = OwnerId::try_new("worker-1").unwrap();
+    store.create_session(&tenant, &session, None).await.unwrap();
+    let lease = store
+        .acquire_session_lease(&tenant, &session, &owner, Duration::from_secs(30))
+        .await
+        .unwrap();
+
+    // 1. project_branch_messages preserves latest `allen:allowed_tools:v1` across compaction AND
+    //    skips emitting bogus interrupted tool results for Aborted/Length AssistantTurns.
+    let e1 = EntryId::try_new("e1").unwrap();
+    let e2 = EntryId::try_new("e2").unwrap();
+    let e3 = EntryId::try_new("e3").unwrap();
+    let e4 = EntryId::try_new("e4").unwrap();
+    let e5 = EntryId::try_new("e5").unwrap();
+    let branch = vec![
+        SessionEntry {
+            tenant_id: tenant.clone(),
+            session_id: session.clone(),
+            entry_id: e1.clone(),
+            parent_entry_id: None,
+            run_id: Some(lease.run_id().clone()),
+            created_at_ms: 1,
+            payload: SessionEntryPayload::Custom {
+                custom_type: "allen:allowed_tools:v1".to_owned(),
+                payload: serde_json::json!({"tools": ["read"]}),
+            },
+        },
+        SessionEntry {
+            tenant_id: tenant.clone(),
+            session_id: session.clone(),
+            entry_id: e2.clone(),
+            parent_entry_id: Some(e1),
+            run_id: Some(lease.run_id().clone()),
+            created_at_ms: 2,
+            payload: SessionEntryPayload::UserMessage {
+                blocks: vec![ContentBlock::text("early")],
+                origin: None,
+                delivery: None,
+            },
+        },
+        SessionEntry {
+            tenant_id: tenant.clone(),
+            session_id: session.clone(),
+            entry_id: e3.clone(),
+            parent_entry_id: Some(e2.clone()),
+            run_id: Some(lease.run_id().clone()),
+            created_at_ms: 3,
+            payload: SessionEntryPayload::CompactionSummary {
+                summarizes_up_to: e2,
+                summary_text: "[compacted 2 earlier entries]\nuser: early".to_owned(),
+            },
+        },
+        SessionEntry {
+            tenant_id: tenant.clone(),
+            session_id: session.clone(),
+            entry_id: e4.clone(),
+            parent_entry_id: Some(e3),
+            run_id: Some(lease.run_id().clone()),
+            created_at_ms: 4,
+            payload: SessionEntryPayload::AssistantTurn {
+                model_id: "m".to_owned(),
+                provider: None,
+                blocks: vec![ContentBlock::ToolCall {
+                    id: "partial_call".to_owned(),
+                    name: "read".to_owned(),
+                    arguments: serde_json::json!({}),
+                }],
+                stop_reason: "Length".to_owned(),
+                usage: TokenUsage::default(),
+                cost: MicroUsd::ZERO,
+                cost_basis: CostBasis::ProviderReported,
+            },
+        },
+        SessionEntry {
+            tenant_id: tenant.clone(),
+            session_id: session.clone(),
+            entry_id: e5,
+            parent_entry_id: Some(e4),
+            run_id: Some(lease.run_id().clone()),
+            created_at_ms: 5,
+            payload: SessionEntryPayload::UserMessage {
+                blocks: vec![ContentBlock::text("continue")],
+                origin: None,
+                delivery: None,
+            },
+        },
+    ];
+    let projected =
+        crate::compaction::project_branch_messages(&branch, &PromptPrefix::stable_only("sys"));
+    assert!(projected.iter().any(|m| {
+        m.role == Role::System
+            && m.content.iter().any(|b| match b {
+                ContentBlock::Text { text } => text.contains("Enabled tools currently available"),
+                _ => false,
+            })
+    }));
+    assert!(
+        !projected.iter().any(|m| m.role == Role::Tool),
+        "Length-truncated AssistantTurn must not generate fake interrupted ToolResult: {projected:?}"
+    );
+
+    // 2. assert_prefix_stable_with_options accepts compaction with empty base PromptPrefix.
+    let req0 = CompletionRequest {
+        request_id: "r0".into(),
+        session_id: None,
+        model_id: "m".into(),
+        protocol: WireProtocol::AnthropicMessages,
+        messages: vec![Message {
+            role: Role::User,
+            content: vec![ContentBlock::text("turn 1")],
+        }],
+        tools: Vec::new(),
+        thinking_level: ThinkingLevel::Off,
+        max_output_tokens: None,
+        temperature: None,
+        policy: ProviderPolicy::default(),
+        response_format: None,
+    };
+    let req1 = CompletionRequest {
+        messages: vec![
+            Message {
+                role: Role::System,
+                content: vec![ContentBlock::text(
+                    "[compacted 1 earlier entries]\nuser: turn 1",
+                )],
+            },
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::text("turn 2")],
+            },
+        ],
+        ..req0.clone()
+    };
+    let summary = assert_prefix_stable_with_options(
+        &[req0, req1],
+        PrefixStabilityOptions {
+            trailing_volatile_messages: 0,
+            allow_compaction_epochs: true,
+        },
+    );
+    assert_eq!(summary.epoch_count, 2);
+
+    // 3. SwitchLeaf restores model_id, thinking_level, and allowed_tools from target branch.
+    let s2 = sid("sess:switch-leaf-replay");
+    store.create_session(&tenant, &s2, None).await.unwrap();
+    let lease2 = store
+        .acquire_session_lease(&tenant, &s2, &owner, Duration::from_secs(30))
+        .await
+        .unwrap();
+    let provider = Arc::new(ScriptedProvider::new());
+    provider.push_response(simple_resp("branch A answer"));
+    provider.push_response(simple_resp("branch B answer"));
+    let ceiling = PolicyCeiling::try_new(
+        ExecutionRole::Worker,
+        vec![EffectClass::ReadFs],
+        Allowlist::Any,
+        Allowlist::Any,
+        Allowlist::deny_all(),
+        None,
+        0,
+    )
+    .unwrap();
+    let rt = SessionRuntime::builder(
+        Arc::clone(&store),
+        Arc::clone(&provider) as Arc<dyn ModelProvider>,
+        Arc::new(StaticPolicyGate::new(ceiling, 1)),
+        Arc::new(StaticToolRegistry::try_new(vec![]).unwrap()),
+    )
+    .build();
+    let (cmd_tx, cmd_rx) = mpsc::channel(16);
+    let (_ctx, crx) = watch::channel(false);
+    let opts = RuntimeOptions::new("default-model", WireProtocol::AnthropicMessages)
+        .with_thinking(ThinkingLevel::Low);
+    let handle = tokio::spawn(async move {
+        rt.serve_session_with_outcome(lease2, PromptPrefix::stable_only("sys"), opts, cmd_rx, crx)
+            .await
+    });
+
+    cmd_tx
+        .send(SessionCommand {
+            command_id: CommandId::try_new("open-sl").unwrap(),
+            expected_revision: None,
+            origin: None,
+            body: SessionCommandBody::OpenAndConfigure { controls: vec![] },
+        })
+        .await
+        .unwrap();
+    cmd_tx
+        .send(SessionCommand {
+            command_id: CommandId::try_new("sub-root").unwrap(),
+            expected_revision: None,
+            origin: None,
+            body: SessionCommandBody::Submit {
+                blocks: vec![ContentBlock::text("root turn")],
+                behavior: InputBehavior::FollowUp,
+            },
+        })
+        .await
+        .unwrap();
+    // Wait until root turn commits so we know its leaf entry ID.
+    let root_leaf = loop {
+        let loaded = store.load_branch(&tenant, &s2, None).await.unwrap();
+        if loaded.entries.len() >= 2 {
+            break loaded.entries.last().unwrap().entry_id.clone();
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
+    // Mutate model & thinking on Branch A, then SwitchLeaf back to root_leaf!
+    cmd_tx
+        .send(SessionCommand {
+            command_id: CommandId::try_new("ctl-model").unwrap(),
+            expected_revision: None,
+            origin: None,
+            body: SessionCommandBody::ApplyControl {
+                control: ControlAction::SetModel {
+                    provider: "anthropic".into(),
+                    model_id: "branch-a-only-model".into(),
+                },
+            },
+        })
+        .await
+        .unwrap();
+    cmd_tx
+        .send(SessionCommand {
+            command_id: CommandId::try_new("ctl-think").unwrap(),
+            expected_revision: None,
+            origin: None,
+            body: SessionCommandBody::ApplyControl {
+                control: ControlAction::SetThinking {
+                    level: ThinkingLevel::High,
+                },
+            },
+        })
+        .await
+        .unwrap();
+    cmd_tx
+        .send(SessionCommand {
+            command_id: CommandId::try_new("switch-back").unwrap(),
+            expected_revision: None,
+            origin: None,
+            body: SessionCommandBody::SwitchLeaf {
+                target_entry_id: root_leaf,
+            },
+        })
+        .await
+        .unwrap();
+    cmd_tx
+        .send(SessionCommand {
+            command_id: CommandId::try_new("sub-branch-b").unwrap(),
+            expected_revision: None,
+            origin: None,
+            body: SessionCommandBody::Submit {
+                blocks: vec![ContentBlock::text("branch B turn")],
+                behavior: InputBehavior::FollowUp,
+            },
+        })
+        .await
+        .unwrap();
+    cmd_tx
+        .send(SessionCommand {
+            command_id: CommandId::try_new("close-sl").unwrap(),
+            expected_revision: None,
+            origin: None,
+            body: SessionCommandBody::Close,
+        })
+        .await
+        .unwrap();
+    let _ = handle.await.unwrap().unwrap();
+
+    let recorded = provider.recorded_requests();
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(recorded[1].model_id, "default-model");
+    assert_eq!(recorded[1].thinking_level, ThinkingLevel::Low);
+}
+
+#[tokio::test]
+async fn session_history_tool_enforces_active_branch_order_session_isolation_and_no_thinking_leak()
+{
+    let store = Arc::new(InMemoryStore::new());
+    let tenant = tid("org:hist");
+    let sess_a = sid("sess:hist-a");
+    let sess_b = sid("sess:hist-b");
+    let owner = OwnerId::try_new("worker-1").unwrap();
+    store.create_session(&tenant, &sess_a, None).await.unwrap();
+    store.create_session(&tenant, &sess_b, None).await.unwrap();
+    let lease_a = store
+        .acquire_session_lease(&tenant, &sess_a, &owner, Duration::from_secs(30))
+        .await
+        .unwrap();
+    let lease_b = store
+        .acquire_session_lease(&tenant, &sess_b, &owner, Duration::from_secs(30))
+        .await
+        .unwrap();
+
+    let e1 = EntryId::try_new("ha-1").unwrap();
+    let e_abandoned = EntryId::try_new("ha-abandoned").unwrap();
+    let e2 = EntryId::try_new("ha-2").unwrap();
+    let e3 = EntryId::try_new("ha-3").unwrap();
+    let e4 = EntryId::try_new("ha-4").unwrap();
+    let eb1 = EntryId::try_new("hb-secret").unwrap();
+
+    // Commit session B secret entry.
+    let mut sb = StepCommit::empty(SessionRevision::INITIAL);
+    sb.entries.push(SessionEntry {
+        tenant_id: tenant.clone(),
+        session_id: sess_b.clone(),
+        entry_id: eb1.clone(),
+        parent_entry_id: None,
+        run_id: Some(lease_b.run_id().clone()),
+        created_at_ms: 1_000,
+        payload: SessionEntryPayload::UserMessage {
+            blocks: vec![ContentBlock::text("OTHER-SESSION-CONFIDENTIAL")],
+            origin: None,
+            delivery: None,
+        },
+    });
+    store.commit_step(&lease_b, sb).await.unwrap();
+
+    // Commit session A with an abandoned fork, same-millisecond tie, hidden thinking, and tool output.
+    let mut sa1 = StepCommit::empty(SessionRevision::INITIAL);
+    sa1.entries.push(SessionEntry {
+        tenant_id: tenant.clone(),
+        session_id: sess_a.clone(),
+        entry_id: e1.clone(),
+        parent_entry_id: None,
+        run_id: Some(lease_a.run_id().clone()),
+        created_at_ms: 1_000,
+        payload: SessionEntryPayload::UserMessage {
+            blocks: vec![ContentBlock::text("Decision: OLD-RED-121")],
+            origin: None,
+            delivery: None,
+        },
+    });
+    sa1.entries.push(SessionEntry {
+        tenant_id: tenant.clone(),
+        session_id: sess_a.clone(),
+        entry_id: e_abandoned.clone(),
+        parent_entry_id: Some(e1.clone()),
+        run_id: Some(lease_a.run_id().clone()),
+        created_at_ms: 1_000,
+        payload: SessionEntryPayload::UserMessage {
+            blocks: vec![ContentBlock::text("Decision: ABANDONED-BRANCH-999")],
+            origin: None,
+            delivery: None,
+        },
+    });
+    let r1 = store.commit_step(&lease_a, sa1).await.unwrap();
+
+    let mut sa2 = StepCommit::empty(r1.new_revision);
+    sa2.entries.push(SessionEntry {
+        tenant_id: tenant.clone(),
+        session_id: sess_a.clone(),
+        entry_id: e2.clone(),
+        parent_entry_id: Some(e1),
+        run_id: Some(lease_a.run_id().clone()),
+        created_at_ms: 1_000, // Exact same millisecond tie
+        payload: SessionEntryPayload::UserMessage {
+            blocks: vec![ContentBlock::text("Decision: LATEST-GREEN-872")],
+            origin: None,
+            delivery: None,
+        },
+    });
+    sa2.entries.push(SessionEntry {
+        tenant_id: tenant.clone(),
+        session_id: sess_a.clone(),
+        entry_id: e3.clone(),
+        parent_entry_id: Some(e2.clone()),
+        run_id: Some(lease_a.run_id().clone()),
+        created_at_ms: 1_000,
+        payload: SessionEntryPayload::AssistantTurn {
+            model_id: "m".into(),
+            provider: None,
+            blocks: vec![
+                ContentBlock::Thinking {
+                    thinking: "PRIVATE-HIDDEN-REASONING-SECRET".into(),
+                    signature: None,
+                    redacted: false,
+                },
+                ContentBlock::text("Public reply"),
+            ],
+            stop_reason: "Stop".into(),
+            usage: TokenUsage::default(),
+            cost: MicroUsd::ZERO,
+            cost_basis: CostBasis::ProviderReported,
+        },
+    });
+    sa2.entries.push(SessionEntry {
+        tenant_id: tenant.clone(),
+        session_id: sess_a.clone(),
+        entry_id: e4.clone(),
+        parent_entry_id: Some(e3.clone()),
+        run_id: Some(lease_a.run_id().clone()),
+        created_at_ms: 1_000,
+        payload: SessionEntryPayload::ToolResult {
+            call_id: "call_tool_211".into(),
+            tool_name: "read".into(),
+            output_text: "TOOL-ONLY-MARKER-211".into(),
+            is_error: false,
+            truncated: false,
+        },
+    });
+    sa2.new_leaf = Some(e4);
+    store.commit_step(&lease_a, sa2).await.unwrap();
+
+    let tool = crate::SessionHistoryTool::new(Arc::clone(&store), tenant, sess_a);
+    let ceiling = PolicyCeiling::try_new(
+        ExecutionRole::Auditor,
+        vec![EffectClass::ReadFs],
+        Allowlist::Only(vec![crate::SESSION_HISTORY_TOOL_NAME.to_owned()]),
+        Allowlist::Any,
+        Allowlist::deny_all(),
+        None,
+        0,
+    )
+    .unwrap();
+    let gate: Arc<dyn PolicyGate> = Arc::new(StaticPolicyGate::new(ceiling, 1));
+    let (_tx, cancel) = watch::channel(false);
+
+    // 1. Search returns latest correction FIRST on same-millisecond tie and omits abandoned branch.
+    let search_args = serde_json::json!({"action": "search", "query": "Decision:"});
+    let permit = gate
+        .authorize(&tool.describe(&search_args).unwrap())
+        .unwrap();
+    let search_out = tool
+        .execute(search_args, permit, Arc::clone(&gate), cancel.clone())
+        .await;
+    assert!(!search_out.is_error());
+    let pos_latest = search_out.text().find("LATEST-GREEN-872").unwrap();
+    let pos_old = search_out.text().find("OLD-RED-121").unwrap();
+    assert!(
+        pos_latest < pos_old,
+        "newest active-branch correction must rank first"
+    );
+    assert!(!search_out.text().contains("ABANDONED-BRANCH-999"));
+    assert!(!search_out.text().contains("OTHER-SESSION-CONFIDENTIAL"));
+
+    // 2. Reading other-session entry or abandoned-branch entry fails closed.
+    for denied_id in [eb1.as_str(), e_abandoned.as_str()] {
+        let args = serde_json::json!({"action": "read", "entry_id": denied_id});
+        let permit = gate.authorize(&tool.describe(&args).unwrap()).unwrap();
+        let out = tool
+            .execute(args, permit, Arc::clone(&gate), cancel.clone())
+            .await;
+        assert!(out.is_error(), "entry {denied_id} must be denied");
+    }
+
+    // 3. Reading assistant turn strips ContentBlock::Thinking.
+    let read_asst = serde_json::json!({"action": "read", "entry_id": e3.as_str()});
+    let permit = gate.authorize(&tool.describe(&read_asst).unwrap()).unwrap();
+    let asst_out = tool
+        .execute(read_asst, permit, Arc::clone(&gate), cancel.clone())
+        .await;
+    assert!(!asst_out.is_error());
+    assert!(asst_out.text().contains("Public reply"));
+    assert!(!asst_out.text().contains("PRIVATE-HIDDEN-REASONING-SECRET"));
+
+    // 4. Reading by call_id recovers tool-only payload verbatim, and Unicode case-insensitive search works.
+    let read_call = serde_json::json!({"action": "read", "call_id": "call_tool_211"});
+    let permit = gate.authorize(&tool.describe(&read_call).unwrap()).unwrap();
+    let call_out = tool
+        .execute(read_call, permit, Arc::clone(&gate), cancel.clone())
+        .await;
+    assert!(!call_out.is_error());
+    assert!(call_out.text().contains("TOOL-ONLY-MARKER-211"));
+
+    // 5. Unclosed/mismatched PEM private keys in ATIF redaction are scrubbed without eating later text.
+    let pem_hdr = ["-----BEGIN ", "PRIVATE KEY-----"].concat();
+    let pem_pub_end = ["-----END ", "PUBLIC KEY-----"].concat();
+    let unclosed =
+        format!("prefix {pem_hdr}\nMIIEvQIBADANBgkqhkiG9w0\n\nSafe trailing text {pem_pub_end}");
+    let scrubbed_pem = crate::atif::redact_secret_tokens(&unclosed);
+    assert!(!scrubbed_pem.contains("MIIEvQIBADANBgkqhkiG9w0"));
+    assert!(scrubbed_pem.contains("Safe trailing text"));
+    let _ = (gate, cancel);
+}
+
+#[test]
+fn atif_export_pairs_colliding_call_ids_records_cache_write_and_scrubs_all_secret_forms() {
+    let tenant = tid("org:atif");
+    let session = sid("sess:atif-hardening");
+    let e1 = EntryId::try_new("a1").unwrap();
+    let e2 = EntryId::try_new("a2").unwrap();
+    let e3 = EntryId::try_new("a3").unwrap();
+    let e4 = EntryId::try_new("a4").unwrap();
+    let rsa_pem = format!(
+        "{}\nMIIEowIBAAKCAQEA\n{}",
+        ["-----BEGIN ", "RSA PRIVATE KEY-----"].concat(),
+        ["-----END ", "RSA PRIVATE KEY-----"].concat()
+    );
+    let entries = vec![
+        SessionEntry {
+            tenant_id: tenant.clone(),
+            session_id: session.clone(),
+            entry_id: e1.clone(),
+            parent_entry_id: None,
+            run_id: None,
+            created_at_ms: 1,
+            payload: SessionEntryPayload::AssistantTurn {
+                model_id: "m".into(),
+                provider: None,
+                blocks: vec![ContentBlock::ToolCall {
+                    id: "call_0".into(),
+                    name: "read".into(),
+                    arguments: serde_json::json!({"k": "https://user:secretpass@host.internal/db"}),
+                }],
+                stop_reason: "ToolUse".into(),
+                usage: TokenUsage {
+                    input_tokens: 100,
+                    output_tokens: 10,
+                    cache_read_tokens: 20,
+                    cache_write_tokens: 55,
+                },
+                cost: MicroUsd::ZERO,
+                cost_basis: CostBasis::ProviderReported,
+            },
+        },
+        SessionEntry {
+            tenant_id: tenant.clone(),
+            session_id: session.clone(),
+            entry_id: e2.clone(),
+            parent_entry_id: Some(e1),
+            run_id: None,
+            created_at_ms: 2,
+            payload: SessionEntryPayload::ToolResult {
+                call_id: "call_0".into(),
+                tool_name: "read".into(),
+                output_text:
+                    "first-result bearer lowercaseSecretToken12345 Basic dXNlcjpwYXNzd29yZDEyMw=="
+                        .into(),
+                is_error: false,
+                truncated: false,
+            },
+        },
+        SessionEntry {
+            tenant_id: tenant.clone(),
+            session_id: session.clone(),
+            entry_id: e3.clone(),
+            parent_entry_id: Some(e2),
+            run_id: None,
+            created_at_ms: 3,
+            payload: SessionEntryPayload::AssistantTurn {
+                model_id: "m".into(),
+                provider: None,
+                blocks: vec![ContentBlock::ToolCall {
+                    id: "call_0".into(),
+                    name: "read".into(),
+                    arguments: serde_json::json!({"github_pat_1234567890abcdef": rsa_pem}),
+                }],
+                stop_reason: "ToolUse".into(),
+                usage: TokenUsage::default(),
+                cost: MicroUsd::ZERO,
+                cost_basis: CostBasis::ProviderReported,
+            },
+        },
+        SessionEntry {
+            tenant_id: tenant,
+            session_id: session,
+            entry_id: e4,
+            parent_entry_id: Some(e3),
+            run_id: None,
+            created_at_ms: 4,
+            payload: SessionEntryPayload::ToolResult {
+                call_id: "call_0".into(),
+                tool_name: "read".into(),
+                output_text: "second-result sk-ant-abc+def/ghi=123456".into(),
+                is_error: false,
+                truncated: false,
+            },
+        },
+    ];
+
+    let doc = crate::atif::export_entries_to_atif_json(
+        &entries,
+        &crate::atif::AtifExportOptions {
+            session_id: "sess:atif-hardening",
+            agent_name: "allen",
+            agent_version: "1.7.2",
+            model_name: None,
+            tool_definitions: None,
+            status: "completed",
+        },
+    );
+    let step0_obs = doc["steps"][0]["observation"]["results"][0]["content"]
+        .as_str()
+        .unwrap();
+    let step1_obs = doc["steps"][1]["observation"]["results"][0]["content"]
+        .as_str()
+        .unwrap();
+    assert!(step0_obs.contains("first-result"));
+    assert!(step1_obs.contains("second-result"));
+    assert_eq!(
+        doc["final_metrics"]["extra"]["total_cache_write_tokens"],
+        55
+    );
+
+    let serialized = serde_json::to_string(&doc).unwrap();
+    for secret in [
+        "secretpass",
+        "lowercaseSecretToken12345",
+        "dXNlcjpwYXNzd29yZDEyMw==",
+        "github_pat_1234567890abcdef",
+        "MIIEowIBAAKCAQEA",
+        "sk-ant-abc+def/ghi=123456",
+    ] {
+        assert!(
+            !serialized.contains(secret),
+            "ATIF export leaked secret '{secret}': {serialized}"
+        );
+    }
+}

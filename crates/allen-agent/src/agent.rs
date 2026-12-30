@@ -423,6 +423,7 @@ pub struct AgentBuilder<S: AgentStore = InMemoryStore> {
     skills_dirs: Vec<PathBuf>,
     todo_tool: bool,
     ask_tool: bool,
+    history_tool: bool,
     git_read_repos: Option<GitRepos>,
     mcp_profile: Option<(PathBuf, Option<String>)>,
     allow_unguarded_effects: bool,
@@ -480,6 +481,7 @@ impl AgentBuilder<InMemoryStore> {
             skills_dirs: Vec::new(),
             todo_tool: false,
             ask_tool: false,
+            history_tool: false,
             git_read_repos: None,
             mcp_profile: None,
             allow_unguarded_effects: false,
@@ -660,6 +662,7 @@ impl<S: AgentStore + 'static> AgentBuilder<S> {
             skills_dirs: self.skills_dirs,
             todo_tool: self.todo_tool,
             ask_tool: self.ask_tool,
+            history_tool: self.history_tool,
             git_read_repos: self.git_read_repos,
             mcp_profile: self.mcp_profile,
             allow_unguarded_effects: self.allow_unguarded_effects,
@@ -726,6 +729,7 @@ impl<S: AgentStore + 'static> AgentBuilder<S> {
             skills_dirs: self.skills_dirs,
             todo_tool: self.todo_tool,
             ask_tool: self.ask_tool,
+            history_tool: self.history_tool,
             git_read_repos: self.git_read_repos,
             mcp_profile: self.mcp_profile,
             allow_unguarded_effects: self.allow_unguarded_effects,
@@ -881,6 +885,15 @@ impl<S: AgentStore + 'static> AgentBuilder<S> {
     #[must_use]
     pub const fn with_ask_tool(mut self) -> Self {
         self.ask_tool = true;
+        self
+    }
+
+    /// Registers [`allen_runtime::SessionHistoryTool`] (`session_history`) scoped strictly to
+    /// this session's `(tenant_id, session_id)` active durable branch so earlier turns and tool
+    /// outputs remain retrievable after context compaction.
+    #[must_use]
+    pub const fn with_history_tool(mut self) -> Self {
+        self.history_tool = true;
         self
     }
 
@@ -1079,10 +1092,13 @@ impl<S: AgentStore + 'static> AgentBuilder<S> {
             None => TenantId::try_new("local")?,
         };
 
-        let static_tool_names: Vec<String> = base_tools
+        let mut static_tool_names: Vec<String> = base_tools
             .iter()
             .map(|t| t.declaration().name.clone())
             .collect();
+        if self.history_tool {
+            static_tool_names.push(allen_runtime::SESSION_HISTORY_TOOL_NAME.to_owned());
+        }
         let system_prompt = build_pi_system_prompt(&PiPromptConfig {
             working_dir: &working_dir,
             active_tools: &static_tool_names,
@@ -1095,6 +1111,7 @@ impl<S: AgentStore + 'static> AgentBuilder<S> {
         Ok(Agent {
             working_dir,
             base_tools,
+            history_tool: self.history_tool,
             custom_system_prompt: self.custom_system_prompt,
             prompt_addons: self.prompt_addons,
             project_context,
@@ -1136,6 +1153,7 @@ impl<S: AgentStore + 'static> AgentBuilder<S> {
 pub struct Agent<S: AgentStore = InMemoryStore> {
     working_dir: PathBuf,
     base_tools: Vec<Arc<dyn Tool>>,
+    history_tool: bool,
     custom_system_prompt: Option<String>,
     prompt_addons: Vec<String>,
     project_context: Option<crate::prompt::ProjectContextFile>,
@@ -1267,7 +1285,20 @@ impl<S: AgentStore + 'static> Agent<S> {
     pub async fn start(&self) -> Result<AgentSession<S>, AgentError> {
         let store = self.store.get_or_init().await?;
 
+        let session_id = match self.session_id {
+            Some(ref id) => id.clone(),
+            None => SessionId::try_new(format!("sess:{}", next_unique_suffix()))?,
+        };
+        let owner_id = OwnerId::try_new(format!("allen-agent:{}", next_unique_suffix()))?;
+
         let mut tools = self.base_tools.clone();
+        if self.history_tool {
+            tools.push(Arc::new(allen_runtime::SessionHistoryTool::new(
+                Arc::clone(&store),
+                self.tenant_id.clone(),
+                session_id.clone(),
+            )));
+        }
         if let Some((ref agent_dir, ref user_id)) = self.mcp_profile {
             let loaded = load_profile_mcp_tools(agent_dir, user_id.as_deref()).await;
             for warning in loaded.warnings {
@@ -1299,12 +1330,6 @@ impl<S: AgentStore + 'static> Agent<S> {
             )?),
         };
         let tool_registry = Arc::new(StaticToolRegistry::try_new(tools)?);
-
-        let session_id = match self.session_id {
-            Some(ref id) => id.clone(),
-            None => SessionId::try_new(format!("sess:{}", next_unique_suffix()))?,
-        };
-        let owner_id = OwnerId::try_new(format!("allen-agent:{}", next_unique_suffix()))?;
 
         match store
             .create_session(&self.tenant_id, &session_id, None)
@@ -1455,9 +1480,9 @@ impl<S: AgentStore + 'static> Agent<S> {
     pub async fn run(&self, prompt: impl Into<String>) -> Result<AgentOutput, AgentError> {
         let mut session = self.start().await?;
         let output = session.send(prompt).await?;
-        if !matches!(output.stop_reason, StopReason::AwaitingApproval(_)) {
-            session.close().await?;
-        }
+        // Always close the single-shot session (including after AwaitingApproval pauses) so
+        // store leases are released cleanly rather than stranded until TTL expiry.
+        session.close().await?;
         Ok(output)
     }
 }
@@ -3806,5 +3831,163 @@ mod tests {
             .unwrap();
         assert_eq!(decided.get_bool("ok"), Some(true));
         assert_eq!(p_retry.recorded_requests().len(), 2);
+    }
+
+    #[cfg(all(feature = "coding-tools", feature = "sqlite"))]
+    #[tokio::test]
+    async fn sqlite_agent_run_releases_lease_on_awaiting_approval_and_history_tool_recovers_compacted_data()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("workspace");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("input.txt"), "TOOL-ONLY-MARKER-211").unwrap();
+        let db_path = dir.path().join("session.sqlite");
+        let pinned_session = SessionId::try_new("sess:sqlite-lease-check").unwrap();
+
+        // 1. Agent::run hitting AwaitingApproval releases its SQLite lease cleanly so a second
+        //    Agent pinned to the exact same session_id starts immediately without LeaseHeldByOther.
+        let p1 = Arc::new(ScriptedProvider::new());
+        p1.push_response(CompletionResponse {
+            content: vec![ContentBlock::ToolCall {
+                id: "call_env".into(),
+                name: "write".into(),
+                arguments: serde_json::json!({ "path": ".env", "content": "SECRET=1" }),
+            }],
+            stop_reason: ModelStopReason::ToolUse,
+            usage: TokenUsage::default(),
+            reported_cost: None,
+            answering_provider: None,
+            model_id: "scripted".into(),
+        });
+        let a1 = Agent::builder()
+            .in_dir(&ws)
+            .with_coding_tools()
+            .with_sqlite(&db_path)
+            .with_session_id(pinned_session.clone())
+            .with_provider(Arc::clone(&p1) as Arc<dyn ModelProvider>)
+            .with_model("test/scripted")
+            .build()
+            .unwrap();
+        let out1 = a1.run("write .env").await.unwrap();
+        assert!(matches!(out1.stop_reason, StopReason::AwaitingApproval(_)));
+
+        let p2 = Arc::new(ScriptedProvider::new());
+        p2.push_response(CompletionResponse {
+            content: vec![ContentBlock::text("second run succeeded")],
+            stop_reason: ModelStopReason::Stop,
+            usage: TokenUsage::default(),
+            reported_cost: None,
+            answering_provider: None,
+            model_id: "scripted".into(),
+        });
+        let a2 = Agent::builder()
+            .in_dir(&ws)
+            .with_coding_tools()
+            .with_sqlite(&db_path)
+            .with_session_id(pinned_session)
+            .with_provider(Arc::clone(&p2) as Arc<dyn ModelProvider>)
+            .with_model("test/scripted")
+            .build()
+            .unwrap();
+        let out2 = a2.run("follow up").await.unwrap();
+        assert_eq!(out2.stop_reason, StopReason::Completed);
+        assert_eq!(out2.text, "second run succeeded");
+
+        // 2. End-to-end SQLite Agent with compaction + with_history_tool() recovers compacted
+        //    corrections and tool payloads via `session_history`.
+        let db_hist = dir.path().join("history.sqlite");
+        let ph = Arc::new(ScriptedProvider::new());
+        let mk_resp =
+            |block: ContentBlock, stop: ModelStopReason, tokens: u64| CompletionResponse {
+                content: vec![block],
+                stop_reason: stop,
+                usage: TokenUsage {
+                    input_tokens: tokens,
+                    output_tokens: 10,
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
+                },
+                reported_cost: None,
+                answering_provider: None,
+                model_id: "scripted".into(),
+            };
+        ph.push_response(mk_resp(
+            ContentBlock::text("ack old"),
+            ModelStopReason::Stop,
+            100,
+        ));
+        ph.push_response(mk_resp(
+            ContentBlock::text("ack correction"),
+            ModelStopReason::Stop,
+            100,
+        ));
+        ph.push_response(mk_resp(
+            ContentBlock::ToolCall {
+                id: "read_marker".into(),
+                name: "read".into(),
+                arguments: serde_json::json!({ "path": "input.txt" }),
+            },
+            ModelStopReason::ToolUse,
+            920,
+        ));
+        ph.push_response(mk_resp(
+            ContentBlock::text("read done"),
+            ModelStopReason::Stop,
+            100,
+        ));
+        ph.push_response(mk_resp(
+            ContentBlock::ToolCall {
+                id: "hist_search".into(),
+                name: "session_history".into(),
+                arguments: serde_json::json!({ "action": "search", "query": "LATEST-GREEN-872" }),
+            },
+            ModelStopReason::ToolUse,
+            100,
+        ));
+        ph.push_response(mk_resp(
+            ContentBlock::ToolCall {
+                id: "hist_call".into(),
+                name: "session_history".into(),
+                arguments: serde_json::json!({ "action": "read", "call_id": "read_marker" }),
+            },
+            ModelStopReason::ToolUse,
+            100,
+        ));
+        ph.push_response(mk_resp(
+            ContentBlock::text("verified LATEST-GREEN-872 and TOOL-ONLY-MARKER-211"),
+            ModelStopReason::Stop,
+            100,
+        ));
+
+        let ah = Agent::builder()
+            .in_dir(&ws)
+            .with_project_context(false)
+            .with_read_only_tools()
+            .with_history_tool()
+            .with_sqlite(&db_hist)
+            .with_provider(Arc::clone(&ph) as Arc<dyn ModelProvider>)
+            .with_model("test/scripted")
+            .with_compaction(
+                CompactionConfig::new(std::num::NonZeroU64::new(1_000).unwrap())
+                    .with_threshold_bps(allen_types::money::BasisPoints::try_new(8_500).unwrap())
+                    .with_keep_recent_entries(2),
+            )
+            .build()
+            .unwrap();
+        let mut sess = ah.start().await.unwrap();
+        let _ = sess.send("Decision code: OLD-RED-121").await.unwrap();
+        let _ = sess
+            .send("Correction: LATEST-GREEN-872 supersedes OLD-RED-121")
+            .await
+            .unwrap();
+        let _ = sess.send("Read input.txt").await.unwrap();
+        let final_out = sess.send("Verify decision and marker").await.unwrap();
+        assert_eq!(final_out.stop_reason, StopReason::Completed);
+        sess.close().await.unwrap();
+
+        let recorded = ph.recorded_requests();
+        let last_msgs = serde_json::to_string(&recorded.last().unwrap().messages).unwrap();
+        assert!(last_msgs.contains("LATEST-GREEN-872"));
+        assert!(last_msgs.contains("TOOL-ONLY-MARKER-211"));
     }
 }

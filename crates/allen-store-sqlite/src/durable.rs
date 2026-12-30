@@ -341,9 +341,10 @@ impl ActorSessionStore {
         user_id: Option<String>,
     ) -> Result<Self, String> {
         let now = wall_millis();
-        let tenant_id = TenantId::new("local")?;
-        let core_tenant = CoreTenantId::try_new(org_id.as_deref().unwrap_or("local"))
-            .map_err(|e| format!("invalid tenant id: {e}"))?;
+        let tenant_slug = org_id.as_deref().unwrap_or("local");
+        let tenant_id = TenantId::new(tenant_slug)?;
+        let core_tenant =
+            CoreTenantId::try_new(tenant_slug).map_err(|e| format!("invalid tenant id: {e}"))?;
         let core_session =
             CoreSessionId::try_new(id.as_str()).map_err(|e| format!("invalid session id: {e}"))?;
         dbs.agent_store
@@ -538,18 +539,24 @@ impl ActorSessionStore {
             .map_err(|e| format!("invalid tenant id: {e}"))?;
         let core_session =
             CoreSessionId::try_new(id.as_str()).map_err(|e| format!("invalid session id: {e}"))?;
-        if let Ok(LoadedBranch { entries, .. }) = dbs
+        match dbs
             .agent_store
             .load_branch(&core_tenant, &core_session, None)
             .await
         {
-            let leaf = entries.last().map(|e| e.entry_id.as_str().to_owned());
-            state.native_state.selected_leaf.clone_from(&leaf);
-            state.authority.guard.selected_leaf = leaf.and_then(|id| EntryId::new(id).ok());
-            for entry in entries {
-                if let Some(rec) = project_core_entry(&entry) {
-                    state.facts.insert(rec.id.clone(), rec);
+            Ok(LoadedBranch { entries, .. }) => {
+                let leaf = entries.last().map(|e| e.entry_id.as_str().to_owned());
+                state.native_state.selected_leaf.clone_from(&leaf);
+                state.authority.guard.selected_leaf = leaf.and_then(|id| EntryId::new(id).ok());
+                for entry in entries {
+                    if let Some(rec) = project_core_entry(&entry) {
+                        state.facts.insert(rec.id.clone(), rec);
+                    }
                 }
+            }
+            Err(allen_store::StoreError::NotFound(_)) => {}
+            Err(err) => {
+                return Err(format!("hydrate session branch: {err}"));
             }
         }
 

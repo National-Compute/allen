@@ -205,11 +205,16 @@ pub struct ResponseMetadata {
     pub reported_cost: Option<MicroUsd>,
 }
 
+/// Maximum bytes buffered for a single unterminated SSE line before discarding it to prevent
+/// unbounded memory growth on malformed streams without newlines.
+const MAX_SSE_PENDING_LINE_BYTES: usize = 2 * 1024 * 1024;
+
 /// Incremental byte-safe SSE scanner that extracts answering provider, token usage, cost,
 /// and `[DONE]` completion state across arbitrarily split TCP or stream chunks.
 #[derive(Clone, Debug, Default)]
 pub struct SseMetadataAccumulator {
     pending: Vec<u8>,
+    discarding_oversized_line: bool,
     answering_provider: Option<String>,
     usage: TokenUsage,
     reported_cost: Option<MicroUsd>,
@@ -226,12 +231,45 @@ impl SseMetadataAccumulator {
     /// Feeds raw SSE bytes into the accumulator and returns any newly observed answering
     /// provider strings from complete `data:` lines in this chunk.
     pub fn push_bytes(&mut self, chunk: &[u8]) -> Vec<String> {
-        self.pending.extend_from_slice(chunk);
         let mut observed_providers = Vec::new();
-        while let Some(nl) = self.pending.iter().position(|&b| b == b'\n') {
-            let raw_line: Vec<u8> = self.pending.drain(..=nl).collect();
-            if let Some(prov) = self.process_raw_line(&raw_line) {
-                observed_providers.push(prov);
+        let mut rest = chunk;
+        while !rest.is_empty() {
+            if self.discarding_oversized_line {
+                if let Some(nl) = rest.iter().position(|&b| b == b'\n') {
+                    self.discarding_oversized_line = false;
+                    rest = &rest[nl + 1..];
+                } else {
+                    break;
+                }
+                continue;
+            }
+            if let Some(nl) = rest.iter().position(|&b| b == b'\n') {
+                let line_slice = &rest[..=nl];
+                rest = &rest[nl + 1..];
+                if self.pending.len().saturating_add(line_slice.len()) > MAX_SSE_PENDING_LINE_BYTES
+                {
+                    self.pending.clear();
+                    continue;
+                }
+                if self.pending.is_empty() {
+                    if let Some(prov) = self.process_raw_line(line_slice) {
+                        observed_providers.push(prov);
+                    }
+                } else {
+                    self.pending.extend_from_slice(line_slice);
+                    let raw_line = std::mem::take(&mut self.pending);
+                    if let Some(prov) = self.process_raw_line(&raw_line) {
+                        observed_providers.push(prov);
+                    }
+                }
+            } else {
+                if self.pending.len().saturating_add(rest.len()) > MAX_SSE_PENDING_LINE_BYTES {
+                    self.pending.clear();
+                    self.discarding_oversized_line = true;
+                } else {
+                    self.pending.extend_from_slice(rest);
+                }
+                break;
             }
         }
         observed_providers
@@ -240,6 +278,11 @@ impl SseMetadataAccumulator {
     /// Processes any remaining partial line at end-of-stream and returns any final observed
     /// answering provider string.
     pub fn finish(&mut self) -> Option<String> {
+        if self.discarding_oversized_line {
+            self.discarding_oversized_line = false;
+            self.pending.clear();
+            return None;
+        }
         if self.pending.is_empty() {
             return None;
         }
@@ -1373,5 +1416,23 @@ mod tests {
         let decoded: SettledCallEvent =
             serde_json::from_value(encoded).expect("deserialize settled call event");
         assert_eq!(decoded, event);
+    }
+
+    #[test]
+    fn sse_metadata_accumulator_bounds_oversized_unterminated_lines_and_recovers() {
+        let mut acc = SseMetadataAccumulator::new();
+        let oversized = vec![b'x'; MAX_SSE_PENDING_LINE_BYTES + 128];
+        assert!(acc.push_bytes(&oversized).is_empty());
+        assert!(acc.pending.is_empty());
+
+        // Subsequent newline-terminated valid data line must still parse normally.
+        let valid = b"\ndata: {\"provider\":\"OpenAI\",\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\ndata: [DONE]\n";
+        let providers = acc.push_bytes(valid);
+        assert_eq!(providers, vec!["OpenAI".to_owned()]);
+        assert!(acc.done_seen());
+        let meta = acc.metadata();
+        assert_eq!(meta.answering_provider.as_deref(), Some("OpenAI"));
+        assert_eq!(meta.usage.input_tokens, 10);
+        assert_eq!(meta.usage.output_tokens, 5);
     }
 }

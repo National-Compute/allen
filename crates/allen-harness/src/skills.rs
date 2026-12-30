@@ -736,7 +736,7 @@ pub fn read_trusted_file_capped_utf8(path: &Path, max_bytes: usize) -> Option<St
         return None;
     }
     let mut buf = Vec::with_capacity(max_bytes.min(16 * 1024));
-    file.take((max_bytes + 1) as u64)
+    file.take((max_bytes.saturating_add(1)) as u64)
         .read_to_end(&mut buf)
         .ok()?;
     if buf.is_empty() {
@@ -745,6 +745,7 @@ pub fn read_trusted_file_capped_utf8(path: &Path, max_bytes: usize) -> Option<St
     let truncated = buf.len() > max_bytes;
     if truncated {
         buf.truncate(max_bytes);
+        trim_incomplete_utf8_tail(&mut buf);
     }
     let mut text = String::from_utf8_lossy(&buf).into_owned();
     let trimmed = text.trim();
@@ -759,10 +760,53 @@ pub fn read_trusted_file_capped_utf8(path: &Path, max_bytes: usize) -> Option<St
     Some(text)
 }
 
+fn trim_incomplete_utf8_tail(buf: &mut Vec<u8>) {
+    // Walk back over up to 3 trailing UTF-8 continuation bytes (10xx_xxxx) to find the last
+    // leading byte and truncate it if its multi-byte sequence is incomplete.
+    let len = buf.len();
+    let mut lead_idx = len;
+    let mut cont = 0usize;
+    while lead_idx > 0 && cont < 3 && (buf[lead_idx - 1] & 0b1100_0000) == 0b1000_0000 {
+        lead_idx -= 1;
+        cont += 1;
+    }
+    if lead_idx == 0 {
+        buf.clear();
+        return;
+    }
+    let lead = buf[lead_idx - 1];
+    let expected_len = if lead < 0x80 {
+        1
+    } else if (lead & 0b1110_0000) == 0b1100_0000 {
+        2
+    } else if (lead & 0b1111_0000) == 0b1110_0000 {
+        3
+    } else if (lead & 0b1111_1000) == 0b1111_0000 {
+        4
+    } else {
+        return;
+    };
+    if len - (lead_idx - 1) < expected_len {
+        buf.truncate(lead_idx - 1);
+    }
+}
+
+fn unquote_frontmatter_value(raw: &str) -> &str {
+    let v = raw.trim();
+    if v.len() >= 2
+        && ((v.starts_with('"') && v.ends_with('"')) || (v.starts_with('\'') && v.ends_with('\'')))
+    {
+        v[1..v.len() - 1].trim()
+    } else {
+        v
+    }
+}
+
 /// Parses `name` and `description` from leading YAML frontmatter (`--- ... ---`) in `SKILL.md`.
 ///
 /// Returns `(fallback_name, None)` when `content` has no closed frontmatter block or
-/// omits both fields. Strips surrounding single or double quotes from values.
+/// omits both fields. Strips leading UTF-8 BOM, ignores nested indented keys, supports folded
+/// (`>`) and literal (`|`) multiline `description` scalars, and strips matching outer quotes.
 ///
 /// # Examples
 ///
@@ -778,10 +822,10 @@ pub fn read_trusted_file_capped_utf8(path: &Path, max_bytes: usize) -> Option<St
 pub fn parse_skill_frontmatter(fallback_name: &str, content: &str) -> (String, Option<String>) {
     let mut name = fallback_name.to_owned();
     let mut description: Option<String> = None;
-    let trimmed = content.trim();
-    if let Some(after_open) = trimmed.strip_prefix("---") {
-        let mut lines = after_open.lines();
-        let _ = lines.next();
+    let stripped = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let trimmed = stripped.trim_start();
+    let mut lines = trimmed.lines();
+    if lines.next().map(str::trim) == Some("---") {
         let mut fm_lines = Vec::new();
         let mut closed = false;
         for line in lines {
@@ -792,18 +836,59 @@ pub fn parse_skill_frontmatter(fallback_name: &str, content: &str) -> (String, O
             fm_lines.push(line);
         }
         if closed {
-            for fm in fm_lines {
-                if let Some((k, v)) = fm.split_once(':') {
-                    let key = k.trim();
-                    let val = v.trim().trim_matches('"').trim_matches('\'');
-                    if val.is_empty() {
-                        continue;
+            let mut idx = 0;
+            while idx < fm_lines.len() {
+                let line = fm_lines[idx];
+                idx += 1;
+                // Ignore indented lines (nested YAML maps/lists) and blank/comment lines.
+                if line.starts_with([' ', '\t'])
+                    || line.trim().is_empty()
+                    || line.trim_start().starts_with('#')
+                {
+                    continue;
+                }
+                let Some((k, raw_v)) = line.split_once(':') else {
+                    continue;
+                };
+                let key = k.trim();
+                let val_trimmed = raw_v.trim();
+                if matches!(val_trimmed, ">" | ">-" | ">+" | "|" | "|-" | "|+") {
+                    let fold = val_trimmed.starts_with('>');
+                    let mut block_lines = Vec::new();
+                    while idx < fm_lines.len() {
+                        let next_line = fm_lines[idx];
+                        if next_line.trim().is_empty() {
+                            block_lines.push("");
+                            idx += 1;
+                        } else if next_line.starts_with([' ', '\t']) {
+                            block_lines.push(next_line.trim());
+                            idx += 1;
+                        } else {
+                            break;
+                        }
                     }
-                    if key.eq_ignore_ascii_case("name") {
-                        val.clone_into(&mut name);
-                    } else if key.eq_ignore_ascii_case("description") {
-                        description = Some(val.to_owned());
+                    let joined = if fold {
+                        block_lines
+                            .into_iter()
+                            .filter(|s| !s.is_empty())
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    } else {
+                        block_lines.join("\n").trim().to_owned()
+                    };
+                    if !joined.is_empty() && key.eq_ignore_ascii_case("description") {
+                        description = Some(joined);
                     }
+                    continue;
+                }
+                let val = unquote_frontmatter_value(val_trimmed);
+                if val.is_empty() {
+                    continue;
+                }
+                if key.eq_ignore_ascii_case("name") {
+                    val.clone_into(&mut name);
+                } else if key.eq_ignore_ascii_case("description") {
+                    description = Some(val.to_owned());
                 }
             }
         }
@@ -861,7 +946,7 @@ fn scan_trusted_skill_dir(
     visited: &mut BTreeSet<PathBuf>,
     out: &mut BTreeMap<String, DiscoveredSkill>,
 ) {
-    if depth > MAX_SKILL_SCAN_DEPTH || out.len() >= MAX_DISCOVERED_SKILLS {
+    if depth > MAX_SKILL_SCAN_DEPTH {
         return;
     }
     let Ok(canonical) = std::fs::canonicalize(dir) else {
@@ -883,15 +968,17 @@ fn scan_trusted_skill_dir(
                     .and_then(|s| s.to_str())
                     .unwrap_or("skill");
                 let (name, description) = parse_skill_frontmatter(fallback, &content);
-                out.insert(
-                    name.clone(),
-                    DiscoveredSkill {
-                        name,
-                        description,
-                        root_dir: canonical,
-                        source,
-                    },
-                );
+                if out.len() < MAX_DISCOVERED_SKILLS || out.contains_key(&name) {
+                    out.insert(
+                        name.clone(),
+                        DiscoveredSkill {
+                            name,
+                            description,
+                            root_dir: canonical,
+                            source,
+                        },
+                    );
+                }
             }
             return;
         }
@@ -917,9 +1004,6 @@ fn scan_trusted_skill_dir(
     }
     children.sort();
     for child in children {
-        if out.len() >= MAX_DISCOVERED_SKILLS {
-            break;
-        }
         scan_trusted_skill_dir(&child, source, depth + 1, visited, out);
     }
 }
@@ -953,30 +1037,30 @@ fn read_guarded_skill_entry(
     fallback_name: &str,
     source: &'static str,
     out: &mut BTreeMap<String, DiscoveredSkill>,
-) {
-    if out.len() >= MAX_DISCOVERED_SKILLS {
-        return;
-    }
+) -> bool {
     let Ok(canon) = workspace.resolve_canonical_dir(rel_dir) else {
-        return;
+        return false;
     };
     let Ok(rel_skill) = rel_dir.join_segment("SKILL.md") else {
-        return;
+        return false;
     };
     let Ok((buf, _)) = workspace.read_file_capped(&rel_skill, MAX_SKILL_FRONTMATTER_BYTES) else {
-        return;
+        return false;
     };
     let content = String::from_utf8_lossy(&buf);
     let (name, description) = parse_skill_frontmatter(fallback_name, &content);
-    out.insert(
-        name.clone(),
-        DiscoveredSkill {
-            name,
-            description,
-            root_dir: canon,
-            source,
-        },
-    );
+    if out.len() < MAX_DISCOVERED_SKILLS || out.contains_key(&name) {
+        out.insert(
+            name.clone(),
+            DiscoveredSkill {
+                name,
+                description,
+                root_dir: canon,
+                source,
+            },
+        );
+    }
+    true
 }
 
 fn collect_guarded_skill_children(
@@ -999,18 +1083,15 @@ fn collect_guarded_skill_children(
     }
     names.sort();
     for dir_name in names {
-        if out.len() >= MAX_DISCOVERED_SKILLS {
-            break;
-        }
         let Ok(rel_dir) = rel_root.join_segment(&dir_name) else {
             continue;
         };
-        read_guarded_skill_entry(workspace, &rel_dir, &dir_name, source, out);
+        let _ = read_guarded_skill_entry(workspace, &rel_dir, &dir_name, source, out);
     }
 }
 
-/// Safely collects skills under `rel_root` inside `workspace`, checking both
-/// `<rel_root>/SKILL.md` directly and direct child directories `<rel_root>/<name>/SKILL.md`.
+/// Safely collects skills under `rel_root` inside `workspace`, checking `<rel_root>/SKILL.md`
+/// first and otherwise scanning direct child directories `<rel_root>/<name>/SKILL.md`.
 pub fn collect_guarded_skill_root(
     workspace: &dyn SkillWorkspace,
     rel_root: &SkillRelPath,
@@ -1031,7 +1112,9 @@ pub fn collect_guarded_skill_root(
                 .filter(|s| !s.is_empty())
         })
         .unwrap_or("skill");
-    read_guarded_skill_entry(workspace, rel_root, fallback, source, out);
+    if read_guarded_skill_entry(workspace, rel_root, fallback, source, out) {
+        return;
+    }
     collect_guarded_skill_children(workspace, rel_root, source, out);
 }
 
@@ -1111,7 +1194,7 @@ impl ReadSkillTool {
         };
         let mut builtins = BTreeMap::new();
         for builtin in BUILTIN_SKILLS {
-            if !skills.contains_key(builtin.name) {
+            if !skills.keys().any(|k| k.eq_ignore_ascii_case(builtin.name)) {
                 builtins.insert(builtin.name.to_owned(), builtin);
             }
         }
@@ -1131,7 +1214,12 @@ impl ReadSkillTool {
         if !extra_builtins.is_empty() {
             let mut next_builtins = (*self.builtins).clone();
             for builtin in extra_builtins {
-                if !self.skills.contains_key(builtin.name) && !self.disabled.contains(builtin.name)
+                let lower = builtin.name.to_ascii_lowercase();
+                if !self
+                    .skills
+                    .keys()
+                    .any(|k| k.eq_ignore_ascii_case(builtin.name))
+                    && !self.disabled.contains(&lower)
                 {
                     next_builtins.insert(builtin.name.to_owned(), builtin);
                 }
@@ -1141,16 +1229,22 @@ impl ReadSkillTool {
         self
     }
 
-    /// Filters out any skills (both discovered directories and built-ins) listed in `disabled`.
+    /// Filters out any skills (both discovered directories and built-ins) listed in `disabled`
+    /// using trimmed ASCII case-insensitive matching.
     #[must_use]
     pub fn with_disabled_skills(mut self, disabled: &BTreeSet<String>) -> Self {
         if !disabled.is_empty() {
             let mut next_disabled = (*self.disabled).clone();
-            next_disabled.extend(disabled.iter().cloned());
+            next_disabled.extend(
+                disabled
+                    .iter()
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty()),
+            );
             let mut next_skills = (*self.skills).clone();
-            next_skills.retain(|name, _| !next_disabled.contains(name));
+            next_skills.retain(|name, _| !next_disabled.contains(&name.to_ascii_lowercase()));
             let mut next_builtins = (*self.builtins).clone();
-            next_builtins.retain(|name, _| !next_disabled.contains(name));
+            next_builtins.retain(|name, _| !next_disabled.contains(&name.to_ascii_lowercase()));
             self.disabled = Arc::new(next_disabled);
             self.skills = Arc::new(next_skills);
             self.builtins = Arc::new(next_builtins);
@@ -1207,11 +1301,12 @@ impl Tool for ReadSkillTool {
     }
 
     fn describe(&self, args: &Value) -> Result<ActionDescriptor, ToolDescribeError> {
-        let (name, file, _rel) = parse_read_skill_args(args)?;
+        let (name, _file, rel) = parse_read_skill_args(args)?;
+        let normalized = rel.as_path().to_string_lossy();
         Ok(ActionDescriptor::new(
             self.ident.clone(),
             EffectClass::ReadFs,
-            vec![format!("skill:{name}/{file}")],
+            vec![format!("skill:{name}/{normalized}")],
             args,
         ))
     }
@@ -1237,30 +1332,80 @@ impl Tool for ReadSkillTool {
                 if *cancel.borrow() {
                     return ToolOutput::err("cancelled");
                 }
-                let (name, rel_str, rel) = match parse_read_skill_args(&args) {
+                let (name, _rel_str, rel) = match parse_read_skill_args(&args) {
                     Ok(parsed) => parsed,
                     Err(e) => return ToolOutput::err(e.to_string()),
                 };
-                let Some(skill_dir) = skills.get(&name) else {
-                    if let Some(builtin) = builtins.get(&name) {
-                        if rel_str == "SKILL.md" {
+                let normalized_rel = rel.as_path().to_string_lossy().into_owned();
+
+                enum ResolvedSkill<'a> {
+                    Disk(&'a str, &'a PathBuf),
+                    Builtin(&'a str, &'a BuiltinSkill),
+                }
+
+                let resolved = if let Some(dir) = skills.get(&name) {
+                    Ok(ResolvedSkill::Disk(&name, dir))
+                } else if let Some(builtin) = builtins.get(&name) {
+                    Ok(ResolvedSkill::Builtin(&name, builtin))
+                } else {
+                    // Unambiguous ASCII case-insensitive fallback across disk and built-in skills.
+                    let mut matches: Vec<ResolvedSkill<'_>> = Vec::new();
+                    for (k, dir) in skills.iter() {
+                        if k.eq_ignore_ascii_case(&name) {
+                            matches.push(ResolvedSkill::Disk(k.as_str(), dir));
+                        }
+                    }
+                    for (k, builtin) in builtins.iter() {
+                        if k.eq_ignore_ascii_case(&name)
+                            && !matches.iter().any(|m| match m {
+                                ResolvedSkill::Disk(dk, _) => *dk == k.as_str(),
+                                ResolvedSkill::Builtin(bk, _) => *bk == k.as_str(),
+                            })
+                        {
+                            matches.push(ResolvedSkill::Builtin(k.as_str(), builtin));
+                        }
+                    }
+                    match matches.len() {
+                        1 => Ok(matches.remove(0)),
+                        0 => {
+                            let mut known: Vec<&str> = skills
+                                .keys()
+                                .chain(builtins.keys())
+                                .map(String::as_str)
+                                .collect();
+                            known.sort_unstable();
+                            known.dedup();
+                            Err(format!(
+                                "unknown skill '{name}'. Available skills: {}",
+                                known.join(", ")
+                            ))
+                        }
+                        _ => {
+                            let candidates: Vec<&str> = matches
+                                .iter()
+                                .map(|m| match m {
+                                    ResolvedSkill::Disk(k, _) | ResolvedSkill::Builtin(k, _) => *k,
+                                })
+                                .collect();
+                            Err(format!(
+                                "ambiguous skill name '{name}'; specify exact case: {}",
+                                candidates.join(", ")
+                            ))
+                        }
+                    }
+                };
+
+                let skill_dir = match resolved {
+                    Ok(ResolvedSkill::Disk(_, dir)) => dir,
+                    Ok(ResolvedSkill::Builtin(canonical_name, builtin)) => {
+                        if rel.as_path() == Path::new("SKILL.md") {
                             return ToolOutput::ok(builtin.markdown.to_owned(), false);
                         }
                         return ToolOutput::err(format!(
-                            "could not read '{rel_str}' in skill '{name}': built-in skill only provides SKILL.md"
+                            "could not read '{normalized_rel}' in skill '{canonical_name}': built-in skill only provides SKILL.md"
                         ));
                     }
-                    let mut known: Vec<&str> = skills
-                        .keys()
-                        .chain(builtins.keys())
-                        .map(String::as_str)
-                        .collect();
-                    known.sort_unstable();
-                    known.dedup();
-                    return ToolOutput::err(format!(
-                        "unknown skill '{name}'. Available skills: {}",
-                        known.join(", ")
-                    ));
+                    Err(msg) => return ToolOutput::err(msg),
                 };
                 let workspace = match ConfinedFsWorkspace::open(skill_dir) {
                     Ok(w) => w,
@@ -1270,15 +1415,18 @@ impl Tool for ReadSkillTool {
                         ));
                     }
                 };
-                let (buf, truncated) = match workspace.read_file_capped(&rel, MAX_SKILL_READ_BYTES)
-                {
-                    Ok(data) => data,
-                    Err(e) => {
-                        return ToolOutput::err(format!(
-                            "could not read '{rel_str}' in skill '{name}': {e}"
-                        ));
-                    }
-                };
+                let (mut buf, truncated) =
+                    match workspace.read_file_capped(&rel, MAX_SKILL_READ_BYTES) {
+                        Ok(data) => data,
+                        Err(e) => {
+                            return ToolOutput::err(format!(
+                                "could not read '{normalized_rel}' in skill '{name}': {e}"
+                            ));
+                        }
+                    };
+                if truncated {
+                    trim_incomplete_utf8_tail(&mut buf);
+                }
                 let mut text = String::from_utf8_lossy(&buf).into_owned();
                 if truncated {
                     text.push_str("\n\n[truncated]");
@@ -1705,5 +1853,152 @@ mod tests {
             first.contains("Installed skills in this session (exact names): `python`, `rust`.")
         );
         assert!(first.contains("never call `read_skill` on any unlisted name"));
+    }
+
+    #[tokio::test]
+    async fn skill_lookup_case_insensitive_ambiguity_builtin_dot_slash_and_frontmatter_edge_cases()
+    {
+        // 1. Frontmatter edge cases: BOM, ---- HR rejection, nested keys ignored, quoted inner
+        //    whitespace trimmed, folded & literal multiline descriptions.
+        let bom_doc = "\u{feff}---\nname: \" Spreadsheets \"\nmetadata:\n  name: wrong-nested\ndescription: >\n  Read and build\n  workbooks cleanly.\n---\n# Body\n";
+        let (name, desc) = parse_skill_frontmatter("fallback", bom_doc);
+        assert_eq!(name, "Spreadsheets");
+        assert_eq!(desc.as_deref(), Some("Read and build workbooks cleanly."));
+
+        let hr_doc = "----\nname: fake\n----\n# Not frontmatter\n";
+        let (hr_name, hr_desc) = parse_skill_frontmatter("fallback", hr_doc);
+        assert_eq!(hr_name, "fallback");
+        assert_eq!(hr_desc, None);
+
+        // 2. Unambiguous case-insensitive fallback, case-insensitive disabled filter, and
+        //    ambiguous case collision fail-closed.
+        let dir = scratch("case-insensitive");
+        let sp_dir = dir.path().join("Spreadsheets");
+        std::fs::create_dir_all(&sp_dir).unwrap();
+        std::fs::write(sp_dir.join("SKILL.md"), "# Spreadsheets Guide\n").unwrap();
+
+        let mut map = BTreeMap::new();
+        map.insert("Spreadsheets".to_owned(), sp_dir.clone());
+        let tool = ReadSkillTool::new(map);
+        let gate = make_gate();
+        let (_tx, cancel) = watch::channel(false);
+
+        let args = json!({ "name": "spreadsheets", "file": "./SKILL.md" });
+        let permit = gate.authorize(&tool.describe(&args).unwrap()).unwrap();
+        let out = tool
+            .execute(args, permit, Arc::clone(&gate), cancel.clone())
+            .await;
+        assert!(
+            !out.is_error(),
+            "lowercase lookup must resolve Spreadsheets: {}",
+            out.text()
+        );
+        assert!(out.text().contains("Spreadsheets Guide"));
+
+        // Disabled skills match case-insensitively with surrounding whitespace trimmed.
+        let disabled = BTreeSet::from([" spreadsheets ".to_owned()]);
+        let filtered = tool.with_disabled_skills(&disabled);
+        let args_dis = json!({ "name": "Spreadsheets" });
+        let permit_dis = gate
+            .authorize(&filtered.describe(&args_dis).unwrap())
+            .unwrap();
+        let out_dis = filtered
+            .execute(args_dis, permit_dis, Arc::clone(&gate), cancel.clone())
+            .await;
+        assert!(out_dis.is_error());
+
+        // Ambiguous case collision fails closed and lists exact candidates.
+        let lower_dir = dir.path().join("spreadsheets-lower");
+        std::fs::create_dir_all(&lower_dir).unwrap();
+        std::fs::write(lower_dir.join("SKILL.md"), "# Lower\n").unwrap();
+        let mut ambig_map = BTreeMap::new();
+        ambig_map.insert("Spreadsheets".to_owned(), sp_dir);
+        ambig_map.insert("SPREADSHEETS".to_owned(), lower_dir);
+        let ambig_tool = ReadSkillTool::new(ambig_map);
+        let ambig_args = json!({ "name": "spreadsheets" });
+        let ambig_permit = gate
+            .authorize(&ambig_tool.describe(&ambig_args).unwrap())
+            .unwrap();
+        let ambig_out = ambig_tool
+            .execute(ambig_args, ambig_permit, Arc::clone(&gate), cancel.clone())
+            .await;
+        assert!(ambig_out.is_error());
+        assert!(ambig_out.text().contains("ambiguous skill name"));
+
+        // Built-in skill accepts normalized `./SKILL.md`.
+        static EXTRA: [BuiltinSkill; 1] = [BuiltinSkill {
+            name: "DemoBuiltin",
+            description: "demo",
+            markdown: "# Demo Builtin Body",
+        }];
+        let builtin_tool = ReadSkillTool::new(BTreeMap::new()).with_builtin_skills(&EXTRA);
+        let b_args = json!({ "name": "demobuiltin", "file": "./SKILL.md" });
+        let b_desc = builtin_tool.describe(&b_args).unwrap();
+        assert_eq!(b_desc.targets(), &["skill:demobuiltin/SKILL.md".to_owned()]);
+        let b_permit = gate.authorize(&b_desc).unwrap();
+        let b_out = builtin_tool.execute(b_args, b_permit, gate, cancel).await;
+        assert!(
+            !b_out.is_error(),
+            "built-in ./SKILL.md must succeed: {}",
+            b_out.text()
+        );
+        assert!(b_out.text().contains("Demo Builtin Body"));
+
+        // 3. collect_guarded_skill_root stops descending once root SKILL.md is found.
+        let root_ws = scratch("root-stop");
+        std::fs::create_dir_all(root_ws.path().join("my-skill/examples/nested")).unwrap();
+        std::fs::write(
+            root_ws.path().join("my-skill/SKILL.md"),
+            "---\nname: root-skill\n---\n# Root\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root_ws.path().join("my-skill/examples/SKILL.md"),
+            "---\nname: nested-example\n---\n# Example\n",
+        )
+        .unwrap();
+        let confined = ConfinedFsWorkspace::open(root_ws.path()).unwrap();
+        let mut found = BTreeMap::new();
+        collect_guarded_skill_root(
+            &confined,
+            &SkillRelPath::parse("my-skill").unwrap(),
+            None,
+            "workspace",
+            &mut found,
+        );
+        assert!(found.contains_key("root-skill"));
+        assert!(!found.contains_key("nested-example"));
+
+        // 4. UTF-8 mid-character truncation (including when len-4 lands mid-codepoint) never emits U+FFFD,
+        //    and disk skills override built-in skills case-insensitively without false ambiguity.
+        let utf8_file = dir.path().join("utf8.txt");
+        std::fs::write(&utf8_file, "日本語").unwrap(); // 9 bytes
+        let capped = read_trusted_file_capped_utf8(&utf8_file, 8).unwrap();
+        assert!(capped.starts_with("日本"));
+        assert!(!capped.contains('\u{fffd}'));
+
+        let disk_override_dir = dir.path().join("DemoBuiltinDisk");
+        std::fs::create_dir_all(&disk_override_dir).unwrap();
+        std::fs::write(disk_override_dir.join("SKILL.md"), "# Disk Override Wins").unwrap();
+        let mut override_map = BTreeMap::new();
+        override_map.insert("DEMOBUILTIN".to_owned(), disk_override_dir);
+        let override_tool = ReadSkillTool::new(override_map).with_builtin_skills(&EXTRA);
+        let ov_gate = make_gate();
+        let (_ov_tx, ov_cancel) = watch::channel(false);
+        for query in ["DemoBuiltin", "demobuiltin", "DEMOBUILTIN"] {
+            let ov_args = json!({ "name": query });
+            let ov_permit = ov_gate
+                .authorize(&override_tool.describe(&ov_args).unwrap())
+                .unwrap();
+            let ov_out = override_tool
+                .execute(ov_args, ov_permit, Arc::clone(&ov_gate), ov_cancel.clone())
+                .await;
+            assert!(
+                !ov_out.is_error(),
+                "query {query} failed: {}",
+                ov_out.text()
+            );
+            assert!(ov_out.text().contains("Disk Override Wins"));
+        }
     }
 }

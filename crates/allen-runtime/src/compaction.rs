@@ -23,6 +23,115 @@ use allen_types::tool::ToolDeclaration;
 
 pub(crate) const DEFAULT_KEEP_RECENT_ON_COMPACT: usize = 2;
 
+/// Maximum characters of prior compacted history retained when folding summaries forward across
+/// repeated compactions (tail-biased so newer corrections always survive older superseded text).
+pub const MAX_PRIOR_COMPACTION_SUMMARY_CHARS: usize = 16_000;
+
+/// Maximum characters retained from a single newly generated compaction summary segment.
+pub const MAX_COMPACTION_BASE_SUMMARY_CHARS: usize = 32_000;
+
+/// Hard upper bound on any finalized [`SessionEntryPayload::CompactionSummary`] text.
+const MAX_FINAL_COMPACTION_SUMMARY_CHARS: usize =
+    MAX_PRIOR_COMPACTION_SUMMARY_CHARS + MAX_COMPACTION_BASE_SUMMARY_CHARS + 1_024;
+
+fn strip_nested_compaction_wrappers(mut text: &str) -> &str {
+    loop {
+        let trimmed = text.trim_start();
+        if let Some(rest) = trimmed.strip_prefix("[compaction instructions:") {
+            if let Some(nl) = rest.find('\n') {
+                text = &rest[nl + 1..];
+                continue;
+            }
+            return "";
+        }
+        if let Some(rest) = trimmed.strip_prefix("[prior compacted history]") {
+            text = rest.strip_prefix('\n').unwrap_or(rest);
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("[earlier compacted history truncated]") {
+            text = rest.strip_prefix('\n').unwrap_or(rest);
+            continue;
+        }
+        return trimmed.trim_end();
+    }
+}
+
+fn keep_recent_chars(text: &str, max_chars: usize, truncation_marker: &str) -> String {
+    let total = text.chars().count();
+    if total <= max_chars {
+        return text.to_owned();
+    }
+    let skip = total - max_chars;
+    let tail: String = text.chars().skip(skip).collect();
+    // Advance past a split line when a newline occurs near the front so the preserved tail
+    // starts cleanly on a line boundary without sacrificing recent content.
+    let aligned = tail
+        .find('\n')
+        .filter(|&pos| pos < 160 && pos + 1 < tail.len())
+        .map_or(tail.as_str(), |pos| &tail[pos + 1..]);
+    format!("{truncation_marker}\n{aligned}")
+}
+
+/// Folds `prior_summary` and a newly produced `base_summary` into a single bounded compaction
+/// summary without nesting wrapper headers or dropping recent corrections.
+///
+/// When `prior_summary` exceeds [`MAX_PRIOR_COMPACTION_SUMMARY_CHARS`], the **most recent tail**
+/// is retained (evicting the oldest superseded head) and marked with
+/// `[earlier compacted history truncated]`. Repeated compactions strip redundant outer
+/// `[prior compacted history]` and `[compaction instructions: ...]` wrappers before folding.
+#[must_use]
+pub fn fold_compaction_summary(
+    prior_summary: Option<&str>,
+    base_summary: &str,
+    custom_instructions: Option<&str>,
+) -> String {
+    let clean_base = base_summary.trim();
+    let bounded_base = keep_recent_chars(
+        clean_base,
+        MAX_COMPACTION_BASE_SUMMARY_CHARS,
+        "[earlier summary segment truncated]",
+    );
+    let combined = match prior_summary
+        .map(strip_nested_compaction_wrappers)
+        .filter(|s| !s.is_empty())
+    {
+        Some(prev_clean) => {
+            let bounded_prev = keep_recent_chars(
+                prev_clean,
+                MAX_PRIOR_COMPACTION_SUMMARY_CHARS,
+                "[earlier compacted history truncated]",
+            );
+            if bounded_base.is_empty() {
+                format!("[prior compacted history]\n{bounded_prev}")
+            } else {
+                format!("[prior compacted history]\n{bounded_prev}\n\n{bounded_base}")
+            }
+        }
+        None => bounded_base,
+    };
+    match custom_instructions
+        .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|s| !s.is_empty())
+    {
+        Some(instructions) => format!("[compaction instructions: {instructions}]\n{combined}"),
+        None => combined,
+    }
+}
+
+fn format_allowed_tools_notice(payload: &serde_json::Value) -> Option<String> {
+    let arr = payload.get("tools").and_then(|v| v.as_array())?;
+    let names: Vec<&str> = arr.iter().filter_map(|v| v.as_str()).collect();
+    Some(if names.is_empty() {
+        "Runtime capabilities updated. No runtime tools are currently enabled for this session."
+            .to_owned()
+    } else {
+        format!(
+            "Runtime capabilities updated. Enabled tools currently available for this session: {}.",
+            names.join(", ")
+        )
+    })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CompactionMode {
     /// Automatic threshold-triggered compaction: preserves `keep_recent` entries and skips
@@ -65,10 +174,42 @@ pub(crate) fn project_branch_messages(
             role: Role::System,
             content: vec![ContentBlock::text(summary_text.clone())],
         });
-        branch
+        let next_idx = branch
             .iter()
             .position(|e| &e.entry_id == summarizes_up_to)
-            .map_or(comp_idx + 1, |pos| pos + 1)
+            .map_or(comp_idx + 1, |pos| pos + 1);
+        // Preserve the latest runtime tool-allowlist notice across compaction when no newer
+        // notice appears in the uncompacted suffix.
+        let suffix_has_allowed_tools = branch[next_idx..].iter().any(|e| {
+            matches!(
+                &e.payload,
+                SessionEntryPayload::Custom {
+                    custom_type,
+                    payload,
+                } if custom_type == "allen:allowed_tools:v1"
+                    && format_allowed_tools_notice(payload).is_some()
+            )
+        });
+        if !suffix_has_allowed_tools
+            && let Some(notice) = branch[..next_idx]
+                .iter()
+                .rev()
+                .find_map(|e| match &e.payload {
+                    SessionEntryPayload::Custom {
+                        custom_type,
+                        payload,
+                    } if custom_type == "allen:allowed_tools:v1" => {
+                        format_allowed_tools_notice(payload)
+                    }
+                    _ => None,
+                })
+        {
+            msgs.push(Message {
+                role: Role::System,
+                content: vec![ContentBlock::text(notice)],
+            });
+        }
+        next_idx
     } else {
         0
     };
@@ -95,11 +236,17 @@ pub(crate) fn project_branch_messages(
                     content: blocks.clone(),
                 });
             }
-            SessionEntryPayload::AssistantTurn { blocks, .. } => {
+            SessionEntryPayload::AssistantTurn {
+                blocks,
+                stop_reason,
+                ..
+            } => {
                 flush_missing_results(&mut msgs, &mut pending_call_ids);
-                for b in blocks {
-                    if let ContentBlock::ToolCall { id, .. } = b {
-                        pending_call_ids.push(id.clone());
+                if !matches!(stop_reason.as_str(), "Aborted" | "Length") {
+                    for b in blocks {
+                        if let ContentBlock::ToolCall { id, .. } = b {
+                            pending_call_ids.push(id.clone());
+                        }
                     }
                 }
                 msgs.push(Message {
@@ -132,17 +279,8 @@ pub(crate) fn project_branch_messages(
                 custom_type,
                 payload,
             } if custom_type == "allen:allowed_tools:v1" => {
-                if let Some(arr) = payload.get("tools").and_then(|v| v.as_array()) {
-                    let names: Vec<&str> = arr.iter().filter_map(|v| v.as_str()).collect();
-                    let notice = if names.is_empty() {
-                        "Runtime capabilities updated. No runtime tools are currently enabled for this session."
-                            .to_owned()
-                    } else {
-                        format!(
-                            "Runtime capabilities updated. Enabled tools currently available for this session: {}.",
-                            names.join(", ")
-                        )
-                    };
+                if let Some(notice) = format_allowed_tools_notice(payload) {
+                    flush_missing_results(&mut msgs, &mut pending_call_ids);
                     msgs.push(Message {
                         role: Role::System,
                         content: vec![ContentBlock::text(notice)],
@@ -190,16 +328,23 @@ pub(crate) async fn build_compaction_entry(
     parent_override: Option<EntryId>,
 ) -> Option<SessionEntry> {
     let last_id = branch.last()?.entry_id.clone();
-    let prev_summary = branch.iter().rev().find_map(|e| match &e.payload {
-        SessionEntryPayload::CompactionSummary {
-            summarizes_up_to,
-            summary_text,
-        } => Some((summarizes_up_to, summary_text.as_str())),
-        _ => None,
+    let prev_summary = branch
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(idx, e)| match &e.payload {
+            SessionEntryPayload::CompactionSummary {
+                summarizes_up_to,
+                summary_text,
+            } => Some((idx, summarizes_up_to, summary_text.as_str())),
+            _ => None,
+        });
+    let start_idx = prev_summary.map_or(0, |(comp_idx, id, _)| {
+        branch
+            .iter()
+            .position(|e| &e.entry_id == id)
+            .map_or(comp_idx + 1, |idx| idx + 1)
     });
-    let start_idx = prev_summary
-        .and_then(|(id, _)| branch.iter().position(|e| &e.entry_id == id))
-        .map_or(0, |idx| idx + 1);
     let uncompacted: Vec<SessionEntry> = branch[start_idx..]
         .iter()
         .filter(|e| !matches!(e.payload, SessionEntryPayload::CompactionSummary { .. }))
@@ -224,6 +369,23 @@ pub(crate) async fn build_compaction_entry(
             CompactionMode::Manual | CompactionMode::Overflow => uncompacted.len(),
         }
     };
+    // In Automatic mode with keep_recent == 0, never compact away an active trailing ToolResult
+    // batch before the model gets a turn to inspect those results.
+    if mode == CompactionMode::Automatic
+        && keep_recent == 0
+        && compact_count == uncompacted.len()
+        && matches!(
+            uncompacted.last().map(|e| &e.payload),
+            Some(
+                SessionEntryPayload::ToolResult { .. }
+                    | SessionEntryPayload::HumanApproval { .. }
+                    | SessionEntryPayload::DialogPrompt { .. }
+                    | SessionEntryPayload::DialogAnswer { .. }
+            )
+        )
+    {
+        compact_count = uncompacted.len().saturating_sub(1);
+    }
     // Never slice compaction between an AssistantTurn(ToolCall) and its ToolResult(s),
     // including across intervening HumanApproval / DialogPrompt / DialogAnswer entries.
     if mode != CompactionMode::Overflow && compact_count > 0 && compact_count < uncompacted.len() {
@@ -300,35 +462,30 @@ pub(crate) async fn build_compaction_entry(
         .last()
         .map_or_else(|| last_id.clone(), |e| e.entry_id.clone());
 
-    let base_summary = if let Some(custom) = options
+    let prev_text = prev_summary.map(|(_, _, text)| text);
+    let mut raw_summary = if let Some(custom) = options
         .compaction
         .as_ref()
         .and_then(|c| c.summarizer.as_ref())
     {
-        custom.summarize(to_summarize).await
+        custom
+            .summarize_with_context(to_summarize, prev_text, custom_instructions)
+            .await
     } else {
         DeterministicCompactionSummarizer
-            .summarize(to_summarize)
+            .summarize_with_context(to_summarize, prev_text, custom_instructions)
             .await
     };
-    // Fold any previous compaction summary forward so repeated compactions never erase
-    // facts captured in earlier summaries.
-    let combined_summary = match prev_summary
-        .map(|(_, text)| text.trim())
-        .filter(|s| !s.is_empty())
-    {
-        Some(prev_text) => {
-            let bounded_prev: String = prev_text.chars().take(16_000).collect();
-            format!("[prior compacted history]\n{bounded_prev}\n\n{base_summary}")
-        }
-        None => base_summary,
-    };
-    let summary_text = match custom_instructions.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(instructions) => {
-            format!("[compaction instructions: {instructions}]\n{combined_summary}")
-        }
-        None => combined_summary,
-    };
+    if raw_summary.trim().is_empty() {
+        raw_summary = DeterministicCompactionSummarizer
+            .summarize_with_context(to_summarize, prev_text, custom_instructions)
+            .await;
+    }
+    let summary_text = keep_recent_chars(
+        raw_summary.trim(),
+        MAX_FINAL_COMPACTION_SUMMARY_CHARS,
+        "[earlier compacted history truncated]",
+    );
 
     Some(SessionEntry {
         tenant_id: lease.tenant_id().clone(),
@@ -403,8 +560,28 @@ fn is_valid_compaction_transition(prev_prefix: &[Message], cur_prefix: &[Message
     let Ok(cur_head_bytes) = serde_json::to_vec(cur_head) else {
         return false;
     };
+    // When no base system prompt was present, compaction inserts its Role::System summary at index 0.
+    if prev_head.role != Role::System {
+        return cur_head.role == Role::System;
+    }
     if prev_head_bytes != cur_head_bytes {
-        return false;
+        // Also allow updating an index-0 compaction summary when no base system prompt exists
+        // (prev_head was itself a compaction summary rather than an immutable base system prompt).
+        let is_summary_text = |msg: &Message| {
+            msg.content.iter().any(|b| {
+                matches!(
+                    b,
+                    ContentBlock::Text { text }
+                        if text.starts_with("[compacted ")
+                            || text.starts_with("[prior compacted history]")
+                            || text.starts_with("[compaction instructions:")
+                            || text.starts_with("[earlier compacted history truncated]")
+                )
+            })
+        };
+        return cur_head.role == Role::System
+            && is_summary_text(prev_head)
+            && is_summary_text(cur_head);
     }
     cur_prefix.iter().enumerate().skip(1).any(|(idx, msg)| {
         if msg.role != Role::System {

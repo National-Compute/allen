@@ -92,7 +92,13 @@ pub(super) async fn stream_openai_responses_live(
             return;
         };
         let frames = match chunk_res {
-            Ok(Some(bytes)) => decoder.push_bytes(&bytes),
+            Ok(Some(bytes)) => match decoder.push_bytes(&bytes) {
+                Ok(frames) => frames,
+                Err(err) => {
+                    let _ = tx.send(StreamEvent::Error(err)).await;
+                    return;
+                }
+            },
             Ok(None) => {
                 let tail = decoder.finish();
                 if tail.is_empty() {
@@ -717,6 +723,9 @@ pub(super) fn build_openai_responses_body_for_provider(
     };
     if let Some(effort) = reasoning_effort {
         payload["reasoning"] = serde_json::json!({ "effort": effort });
+        if request.policy.zero_data_retention || request.policy.residency.is_enforced() {
+            payload["include"] = serde_json::json!(["reasoning.encrypted_content"]);
+        }
     }
     if let Some(ref response_format) = request.response_format {
         payload["text"] = serde_json::json!({
