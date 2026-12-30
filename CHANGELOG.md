@@ -4,6 +4,13 @@ All notable changes to the Allen workspace (`allen-types` through `allen-agent`)
 
 ## [Unreleased]
 
+## [1.7.3] - 2026-12-29
+
+### Added
+- **Programmatic, policy-controlled HTTP/SSE MCP discovery (`allen-harness`, `allen-agent`):** Added `McpClientOptions`, `McpToolNaming` (`Prefixed` and `RawValidated`), `McpToolFilter` (`All`, `AllowPrefixes`, `AllowExact`, `DenyPrefixes`), `McpTrustMode` (`UntrustedExternal` and `TrustedHost`), `McpDiscoveryReport`, and `discover_http_mcp_tools` (plus `AgentBuilder::with_http_mcp_server`), with multi-prefix allowlists, explicit `filtered_out` / `rejected_invalid` / `truncated_by_limit` diagnostics, configurable protocol version (`2025-03-26` default), timeouts, response/output limits, and bounded `tools/list` `nextCursor` pagination with cycle detection across both HTTP and stdio MCP clients.
+- **Failure-class-aware tool loop guard (`allen-runtime`, `allen-agent`):** Added `ToolFailureClass` (`PermissionOrBoundary`, `NotFound`, `InvalidInput`, `Other`), `ToolLoopGuardConfig`, `LoopGuardAction` (`HintOnly`, `SoftStopForFinalTurn`, `CancelTurn`), `ToolFailureSnapshot`, `ToolLoopGuardContext`, `RuntimeHook::on_tool_loop_guard`, and `AgentBuilder::with_tool_loop_guard`. Tracks sliding-window permission/sandbox/policy denials and varied-argument same-class failures across interleaved zero-exit probes, emits non-probing boundary guidance instead of encouraging further inspection, records durable `allen:loop_guard_triggered:v1` entries, and defaults to bounded `SoftStopForFinalTurn` synthesis.
+- **Mid-stream steer interruption & concurrent session control handle (`allen-runtime`, `allen-agent`):** Added `SteerInterruptPolicy` (`AtToolBoundary` and `AbortModelStream`) on `RuntimeOptions` and `AgentBuilder::with_steer_interrupt_policy`, enabling immediate cancellation of slow in-flight model streams (and transient retry backoff sleeps) on `InputBehavior::Steer` with `RuntimeEvent::StreamReset` and zero uncommitted partial turns. Added `SessionControlHandle` (`AgentSession::control_handle()`) with `steer()`, `follow_up()`, and `interrupt()` so concurrent tasks can steer or stop an active `AgentSession::send()`.
+
 ## [1.7.2] - 2026-12-29
 
 ### Added

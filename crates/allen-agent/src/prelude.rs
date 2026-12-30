@@ -6,7 +6,7 @@
 
 pub use crate::agent::{
     Agent, AgentBuilder, AgentError, AgentEvent, AgentOutput, AgentSession, ApprovalAction,
-    GitRepos, PendingApproval, StopReason, ToolCallRecord,
+    GitRepos, PendingApproval, SessionControlHandle, StopReason, ToolCallRecord,
 };
 #[cfg(feature = "coding-tools")]
 #[cfg_attr(docsrs, doc(cfg(feature = "coding-tools")))]
@@ -23,6 +23,9 @@ pub use crate::prompt::{
 pub use crate::tools::{
     EditTool, FindTool, GrepTool, LsTool, ReadTool, WriteTool, coding_tools,
     coding_tools_with_line_numbers, read_only_tools, read_only_tools_with_line_numbers,
+};
+pub use allen_harness::mcp::{
+    McpClientOptions, McpDiscoveryReport, McpToolFilter, McpToolNaming, McpTrustMode,
 };
 
 pub use allen_model::provider::{

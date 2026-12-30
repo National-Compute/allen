@@ -101,13 +101,17 @@ pub mod tools;
 
 pub use agent::{
     Agent, AgentBuilder, AgentError, AgentEvent, AgentOutput, AgentSession, ApprovalAction,
-    GitRepos, PendingApproval, StopReason, ToolCallRecord,
+    GitRepos, PendingApproval, SessionControlHandle, StopReason, ToolCallRecord,
+};
+pub use allen_harness::mcp::{
+    McpClientOptions, McpDiscoveryReport, McpToolFilter, McpToolNaming, McpTrustMode,
 };
 pub use allen_model::provider::{ProviderPolicy, RetryPolicy, Temperature};
 pub use allen_runtime::{
     AnswerCheckVerdict, DecisionAnswer, DecisionError, DecisionOptions, DecisionQuestion,
-    DecisionRequest, DecisionResult, FinalAnswerCheck, SharedSpendLedger, SpendReservation,
-    SpendReservationError, UsageMetricsSink,
+    DecisionRequest, DecisionResult, FinalAnswerCheck, LoopGuardAction, SharedSpendLedger,
+    SpendReservation, SpendReservationError, SteerInterruptPolicy, ToolFailureClass,
+    ToolFailureSnapshot, ToolLoopGuardConfig, ToolLoopGuardContext, UsageMetricsSink,
 };
 #[cfg(feature = "coding-tools")]
 #[cfg_attr(docsrs, doc(cfg(feature = "coding-tools")))]

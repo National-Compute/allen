@@ -2,7 +2,10 @@
 
 use crate::compaction::project_branch_messages;
 use crate::events::RunOutcome;
-use crate::options::{PromptPrefix, RuntimeOptions};
+use crate::hooks::ToolFailureSnapshot;
+use crate::options::{
+    LoopGuardAction, PromptPrefix, RuntimeOptions, ToolFailureClass, ToolLoopGuardConfig,
+};
 use crate::turn_fsm::TurnStopReason;
 use allen_model::provider::{CompletionResponse, Message, StopReason};
 use allen_policy::policy::EffectClass;
@@ -260,26 +263,130 @@ impl Drop for AbortOnDrop {
     }
 }
 
+pub(super) const LOOP_GUARD_CUSTOM_TYPE: &str = "allen:loop_guard_triggered:v1";
+
+pub(crate) fn classify_tool_failure(output_text: &str) -> ToolFailureClass {
+    let lower = output_text.to_ascii_lowercase();
+    let is_boundary = lower.contains("operation not permitted")
+        || lower.contains("permission denied")
+        || lower.contains("eperm")
+        || lower.contains("eacces")
+        || lower.contains("policy denied")
+        || lower.contains("approval denied")
+        || lower.contains("not allowed by policy")
+        || lower.contains("outside the workspace")
+        || lower.contains("outside workspace")
+        || lower.contains("escapes root")
+        || lower.contains("escapes workspace")
+        || lower.contains("read-only")
+        || lower.contains("readonly")
+        || lower.contains("access denied")
+        || lower.contains("forbidden")
+        || lower.contains("unauthorized")
+        || (lower.contains("sandbox")
+            && (lower.contains("denied")
+                || lower.contains("blocked")
+                || lower.contains("not permitted")
+                || lower.contains("refused")))
+        || (lower.contains("credential")
+            && (lower.contains("denied")
+                || lower.contains("blocked")
+                || lower.contains("forbidden")
+                || lower.contains("not permitted")));
+    if is_boundary {
+        return ToolFailureClass::PermissionOrBoundary;
+    }
+    if lower.contains("no such file or directory")
+        || lower.contains("enoent")
+        || lower.contains("command not found")
+        || lower.contains("does not exist")
+        || lower.contains("not found")
+    {
+        return ToolFailureClass::NotFound;
+    }
+    if lower.contains("invalid argument")
+        || lower.contains("invalid input")
+        || lower.contains("missing field")
+        || lower.contains("missing required")
+        || lower.contains("failed to parse")
+        || lower.contains("schema")
+    {
+        return ToolFailureClass::InvalidInput;
+    }
+    ToolFailureClass::Other
+}
+
+pub(crate) struct ToolFailureObservation {
+    pub(crate) hint: Option<String>,
+    pub(crate) snapshot: ToolFailureSnapshot,
+    pub(crate) tripped_reason: Option<String>,
+}
+
 #[derive(Default)]
 pub(crate) struct ToolFailureTracker {
     last_failed_signature: Option<(String, String)>,
     consecutive_same_failures: u32,
     consecutive_errors: u32,
+    recent: VecDeque<(String, Option<ToolFailureClass>)>,
 }
 
 impl ToolFailureTracker {
+    pub(crate) fn reset_for_submission(&mut self) {
+        self.last_failed_signature = None;
+        self.consecutive_same_failures = 0;
+        self.consecutive_errors = 0;
+        self.recent.clear();
+    }
+
+    #[cfg(test)]
     pub(crate) fn observe(
         &mut self,
         tool_name: &str,
         args: &serde_json::Value,
         is_error: bool,
     ) -> Option<String> {
+        self.observe_with_guard(
+            tool_name,
+            args,
+            is_error,
+            "",
+            ToolLoopGuardConfig::hint_only(),
+        )
+        .hint
+    }
+
+    pub(crate) fn observe_with_guard(
+        &mut self,
+        tool_name: &str,
+        args: &serde_json::Value,
+        is_error: bool,
+        output_text: &str,
+        guard: ToolLoopGuardConfig,
+    ) -> ToolFailureObservation {
+        let window_cap = guard.window_size.max(1);
+        while self.recent.len() >= window_cap {
+            self.recent.pop_front();
+        }
         if !is_error {
             self.last_failed_signature = None;
             self.consecutive_same_failures = 0;
             self.consecutive_errors = 0;
-            return None;
+            self.recent.push_back((tool_name.to_owned(), None));
+            let window_boundary_denials = self.count_window_boundary_denials();
+            return ToolFailureObservation {
+                hint: None,
+                snapshot: ToolFailureSnapshot {
+                    failure_class: None,
+                    consecutive_errors: 0,
+                    consecutive_same_call: 0,
+                    window_boundary_denials,
+                    window_same_tool_class_failures: 0,
+                },
+                tripped_reason: None,
+            };
         }
+
+        let class = classify_tool_failure(output_text);
         self.consecutive_errors = self.consecutive_errors.saturating_add(1);
         let sig = (
             tool_name.to_owned(),
@@ -291,7 +398,25 @@ impl ToolFailureTracker {
             self.last_failed_signature = Some(sig);
             self.consecutive_same_failures = 1;
         }
-        if self.consecutive_same_failures >= 2 {
+        self.recent.push_back((tool_name.to_owned(), Some(class)));
+
+        let window_boundary_denials = self.count_window_boundary_denials();
+        let window_same_tool_class_failures = self.count_window_tool_class(tool_name, class);
+        let snapshot = ToolFailureSnapshot {
+            failure_class: Some(class),
+            consecutive_errors: self.consecutive_errors,
+            consecutive_same_call: self.consecutive_same_failures,
+            window_boundary_denials,
+            window_same_tool_class_failures,
+        };
+
+        let hint = if class == ToolFailureClass::PermissionOrBoundary
+            && (window_boundary_denials >= 2 || self.consecutive_same_failures >= 2)
+        {
+            Some(format!(
+                "\n[boundary: {window_boundary_denials} permission, sandbox, or policy denials in recent tool calls — do not probe, inspect, or work around restricted paths or credentials; stop retrying this boundary and continue with authorized paths or report the blocker.]"
+            ))
+        } else if self.consecutive_same_failures >= 2 {
             Some(
                 "\n[hint: repeated identical failing tool call detected — do not retry the exact same arguments; inspect the actual file or workspace state with read/ls/grep or try a different approach.]"
                     .to_owned(),
@@ -301,9 +426,69 @@ impl ToolFailureTracker {
                 "\n[hint: {} consecutive tool errors — pause, inspect the workspace state with read/ls/grep, and verify paths and assumptions before retrying.]",
                 self.consecutive_errors
             ))
+        } else if class != ToolFailureClass::Other && window_same_tool_class_failures >= 3 {
+            Some(format!(
+                "\n[hint: {window_same_tool_class_failures} recent {class:?} failures on `{tool_name}` across varied arguments — change approach or report the blocker instead of retrying variations.]"
+            ))
         } else {
             None
+        };
+
+        let tripped_reason = if guard.action == LoopGuardAction::HintOnly {
+            None
+        } else if let Some(max_b) = guard.max_boundary_denials
+            && max_b > 0
+            && window_boundary_denials >= max_b
+        {
+            Some(format!(
+                "{window_boundary_denials} permission/boundary denials within the last {} tool calls (limit {max_b})",
+                self.recent.len()
+            ))
+        } else if let Some(max_tc) = guard.max_same_tool_class_failures
+            && max_tc > 0
+            && window_same_tool_class_failures >= max_tc
+        {
+            Some(format!(
+                "{window_same_tool_class_failures} {class:?} failures on `{tool_name}` within the last {} tool calls (limit {max_tc})",
+                self.recent.len()
+            ))
+        } else if let Some(max_ce) = guard.max_consecutive_errors
+            && max_ce > 0
+            && self.consecutive_errors >= max_ce
+        {
+            Some(format!(
+                "{} consecutive tool errors (limit {max_ce})",
+                self.consecutive_errors
+            ))
+        } else {
+            None
+        };
+
+        ToolFailureObservation {
+            hint,
+            snapshot,
+            tripped_reason,
         }
+    }
+
+    fn count_window_boundary_denials(&self) -> u32 {
+        u32::try_from(
+            self.recent
+                .iter()
+                .filter(|(_, c)| *c == Some(ToolFailureClass::PermissionOrBoundary))
+                .count(),
+        )
+        .unwrap_or(u32::MAX)
+    }
+
+    fn count_window_tool_class(&self, tool_name: &str, class: ToolFailureClass) -> u32 {
+        u32::try_from(
+            self.recent
+                .iter()
+                .filter(|(name, c)| name == tool_name && *c == Some(class))
+                .count(),
+        )
+        .unwrap_or(u32::MAX)
     }
 }
 

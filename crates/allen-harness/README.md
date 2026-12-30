@@ -14,7 +14,7 @@ Reusable, client-agnostic agent harness primitives built on [`allen-runtime`](ht
 - **Interactive checklist & dialog tools (`tools`):** `AskTool` (`"ask"`) for structured 1–6 question human dialogs and `TodoTool` (`"todo"`) backed by `TodoItem` and `TodoStatus`.
 - **Async process management & shell tools (`process`):** `ProcessManager`, `LocalProcessManager`, `BashTool`, `JobsTool`, `BashToolConfig`, and `ProcessManagerConfig` for confined workspace `bash` execution with automatic backgrounding, bounded head/tail capture, and `jobs` inspection/control.
 - **Profile, settings & catalog (`profile`, `settings`, `model_catalog`, `pricing`):** `0700` org/user profile paths without copying `auth.json`, SHA-256 CAS `SettingsService` on `<agent_dir>/settings.json`, unified model catalog sync, and checked `MicroUsd` pricing (`build_profile_pricing_catalog`).
-- **Native MCP discovery & execution (`mcp`):** `McpServerSpec`, `LoadedMcpTools`, `load_profile_mcp_tools`, and `load_profile_mcp_tools_with_config` for SSRF-guarded HTTP (JSON + SSE) and env-isolated stdio MCP servers.
+- **Native MCP discovery & execution (`mcp`):** `McpServerSpec`, `McpClientOptions`, `McpToolNaming`, `McpToolFilter`, `McpTrustMode`, `McpDiscoveryReport`, `LoadedMcpTools`, `discover_http_mcp_tools`, `load_profile_mcp_tools`, and `load_profile_mcp_tools_with_config` for SSRF-guarded HTTP (JSON + SSE) and env-isolated stdio MCP servers with bounded `nextCursor` pagination and cycle detection.
 
 ## Cargo Features
 

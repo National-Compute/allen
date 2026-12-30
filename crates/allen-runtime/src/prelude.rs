@@ -19,12 +19,13 @@ pub use crate::hooks::{
     AfterModelCallContext, AnswerCheckVerdict, CacheWarmHook, ChildOrchestrator,
     CompactionSummarizer, DeterministicCompactionSummarizer, EffectApprovalHook, FinalAnswerCheck,
     ModelCallContext, NoopChildOrchestrator, NoopUsageMetricsSink, OrchestratorError, RuntimeHook,
-    ToolCallContext, ToolResultContext, UsageMetricSample, UsageMetricsSink,
+    ToolCallContext, ToolFailureSnapshot, ToolLoopGuardContext, ToolResultContext,
+    UsageMetricSample, UsageMetricsSink,
 };
 pub use crate::loop_engine::{SessionRuntime, SessionRuntimeBuilder};
 pub use crate::options::{
-    CompactionConfig, IdleCacheWarm, LeaseHeartbeat, LeaseHeartbeatError, PromptPrefix,
-    RuntimeOptions,
+    CompactionConfig, IdleCacheWarm, LeaseHeartbeat, LeaseHeartbeatError, LoopGuardAction,
+    PromptPrefix, RuntimeOptions, SteerInterruptPolicy, ToolFailureClass, ToolLoopGuardConfig,
 };
 pub use crate::tools::{
     ExecutionMode, StaticToolRegistry, Tool, ToolDescribeError, ToolOutput, ToolRegistry,
