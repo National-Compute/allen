@@ -42,11 +42,13 @@ pub struct StepCommit {
 
 ### Required Atomicity & Fencing Guarantees
 
+- `acquire_session_lease` rejects with `StoreError::LeaseHeldByOther { expires_at_ms }` carrying the maximum `expires_at_ms` across all active (`status = Running`, `expires_at_ms > now`) leases held by any other owner on the session. When no competing lease is active, it selects only `Running` rows (never terminal or unclaimed `Queued` rows), preferring caller-owned rows and breaking ties lexicographically by `run_id ASC`, or allocates a new interactive run if none exist.
+
 Inside one transaction (`BEGIN IMMEDIATE` on SQLite):
 
 1. Verify the run belongs to `(lease.tenant_id, lease.session_id)` and `runs.owner_epoch == lease.fence.0`; otherwise fail with `StoreError::TenantMismatch` or `StoreError::StaleFence` and roll back.
 2. Verify `sessions.revision == commit.expected_revision.0`; otherwise fail with `StoreError::RevisionConflict` and roll back **all** entries, effects, spend rows, and receipts.
-3. Enforce tenant ownership on every entry, effect, spend row, and receipt; reject duplicate effect `idempotency_key` or duplicate `command_id` with `StoreError::DuplicateIdempotencyKey`.
+3. Enforce tenant ownership on every entry, effect, spend row, and receipt; reject duplicate store-wide `entry_id`, duplicate effect `idempotency_key`, or duplicate `command_id` with `StoreError::DuplicateIdempotencyKey`.
 4. Validate every `EffectTransition` through `allen_types::journal::transition_effect`; illegal edges fail with `StoreError::IllegalTransition` and roll back.
 5. Advance `sessions.revision`, update `branch_epoch`/`activity_epoch`/`active_leaf`, and commit atomically.
 

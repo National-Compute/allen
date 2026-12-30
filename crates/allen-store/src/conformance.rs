@@ -946,6 +946,537 @@ pub async fn run_all<S: AgentStore>(store: &S) {
             "force_recover_run must refuse {label} run"
         );
     }
+
+    // Interactive lease acquisition must still fail closed with LeaseHeldByOther when another
+    // owner holds a live claimed queued run on the same session alongside the caller's own row.
+    let multi_sess = must_ok(
+        SessionId::try_new("sess:multi-run-lease"),
+        "conformance assertion",
+    );
+    let multi_pool = must_ok(
+        PoolName::try_new("pool:multi-run-lease"),
+        "conformance assertion",
+    );
+    let multi_run = must_ok(
+        RunId::try_new("run:multi-run-lease"),
+        "conformance assertion",
+    );
+    must_ok(
+        store.create_session(&tenant_a, &multi_sess, None).await,
+        "create multi-run lease session",
+    );
+    let interactive = must_ok(
+        store
+            .acquire_session_lease(&tenant_a, &multi_sess, &owner_1, Duration::from_secs(30))
+            .await,
+        "acquire interactive lease",
+    );
+    must_ok(
+        store
+            .enqueue_run(&tenant_a, &multi_sess, &multi_run, &multi_pool)
+            .await,
+        "enqueue concurrent run",
+    );
+    let claimed = must_some(
+        must_ok(
+            store
+                .claim_queued_run(&owner_2, &multi_pool, Duration::from_secs(30))
+                .await,
+            "claim concurrent run",
+        ),
+        "expected claimed run",
+    );
+    assert!(matches!(
+        must_err(
+            store
+                .acquire_session_lease(&tenant_a, &multi_sess, &owner_1, Duration::from_secs(30))
+                .await,
+            "acquire_session_lease must reject while another owner holds an active running lease"
+        ),
+        StoreError::LeaseHeldByOther { .. }
+    ));
+    must_ok(
+        store
+            .finish_run(&claimed, TerminalRunStatus::Completed, None)
+            .await,
+        "finish concurrent run",
+    );
+    let after_finish = must_ok(
+        store
+            .acquire_session_lease(&tenant_a, &multi_sess, &owner_1, Duration::from_secs(30))
+            .await,
+        "re-acquire interactive lease once other run finishes",
+    );
+    assert_eq!(after_finish.owner_id(), &owner_1);
+    assert_eq!(after_finish.run_id(), interactive.run_id());
+    assert_eq!(
+        after_finish.fence(),
+        must_some(OwnerFence::try_new(2), "fence 2")
+    );
+
+    // When an expired run owned by owner_2 has a lower run_id than a running run owned by
+    // owner_1 on the same session, interactive acquire must still prefer owner_1's own run.
+    let pref_sess = must_ok(
+        SessionId::try_new("sess:prefer-own-run"),
+        "conformance assertion",
+    );
+    let pref_pool = must_ok(
+        PoolName::try_new("pool:prefer-own-run"),
+        "conformance assertion",
+    );
+    let earlier_run = must_ok(
+        RunId::try_new("run:a-earlier-expired"),
+        "conformance assertion",
+    );
+    let later_own_run = must_ok(RunId::try_new("run:z-later-own"), "conformance assertion");
+    must_ok(
+        store.create_session(&tenant_a, &pref_sess, None).await,
+        "create prefer-own session",
+    );
+    must_ok(
+        store
+            .enqueue_run(&tenant_a, &pref_sess, &earlier_run, &pref_pool)
+            .await,
+        "enqueue earlier run",
+    );
+    let _expired_other = must_some(
+        must_ok(
+            store
+                .claim_queued_run(&owner_2, &pref_pool, Duration::ZERO)
+                .await,
+            "claim earlier expired run",
+        ),
+        "expected claimed earlier run",
+    );
+    must_ok(
+        store
+            .enqueue_run(&tenant_a, &pref_sess, &later_own_run, &pref_pool)
+            .await,
+        "enqueue later own run",
+    );
+    let _own_live = must_some(
+        must_ok(
+            store
+                .claim_queued_run(&owner_1, &pref_pool, Duration::from_secs(30))
+                .await,
+            "claim later own run",
+        ),
+        "expected claimed own run",
+    );
+    let preferred = must_ok(
+        store
+            .acquire_session_lease(&tenant_a, &pref_sess, &owner_1, Duration::from_secs(30))
+            .await,
+        "prefer caller's own running run over earlier expired run",
+    );
+    assert_eq!(preferred.run_id(), &later_own_run);
+    assert_eq!(
+        preferred.fence(),
+        must_some(OwnerFence::try_new(2), "fence 2")
+    );
+
+    // Interactive acquire must only reuse Running rows: never resurrect terminal runs
+    // (whether owned by the caller or another owner) or hijack unclaimed queued runs.
+    let non_run_sess = must_ok(
+        SessionId::try_new("sess:skip-non-running"),
+        "conformance assertion",
+    );
+    let non_run_pool = must_ok(
+        PoolName::try_new("pool:skip-non-running"),
+        "conformance assertion",
+    );
+    let queued_on_non_run = must_ok(
+        RunId::try_new("run:queued-non-running"),
+        "conformance assertion",
+    );
+    must_ok(
+        store.create_session(&tenant_a, &non_run_sess, None).await,
+        "create skip-non-running session",
+    );
+    let first_own = must_ok(
+        store
+            .acquire_session_lease(&tenant_a, &non_run_sess, &owner_1, Duration::from_secs(30))
+            .await,
+        "acquire first run for owner_1",
+    );
+    must_ok(
+        store
+            .finish_run(&first_own, TerminalRunStatus::Completed, None)
+            .await,
+        "finish first run",
+    );
+    let second_own = must_ok(
+        store
+            .acquire_session_lease(&tenant_a, &non_run_sess, &owner_1, Duration::from_secs(30))
+            .await,
+        "acquire fresh run after caller finished prior run",
+    );
+    assert_ne!(
+        second_own.run_id(),
+        first_own.run_id(),
+        "acquire_session_lease must not resurrect caller's finished run"
+    );
+    assert_eq!(second_own.fence(), OwnerFence::INITIAL);
+    must_ok(
+        store
+            .finish_run(&second_own, TerminalRunStatus::Completed, None)
+            .await,
+        "finish second run",
+    );
+    must_ok(
+        store
+            .enqueue_run(&tenant_a, &non_run_sess, &queued_on_non_run, &non_run_pool)
+            .await,
+        "enqueue queued run alongside finished runs",
+    );
+    let other_fresh = must_ok(
+        store
+            .acquire_session_lease(&tenant_a, &non_run_sess, &owner_2, Duration::from_secs(30))
+            .await,
+        "acquire fresh run for other owner alongside finished and queued runs",
+    );
+    assert_ne!(other_fresh.run_id(), first_own.run_id());
+    assert_ne!(other_fresh.run_id(), second_own.run_id());
+    assert_ne!(other_fresh.run_id(), &queued_on_non_run);
+    assert_eq!(other_fresh.fence(), OwnerFence::INITIAL);
+    let still_queued = must_some(
+        must_ok(
+            store
+                .claim_queued_run(&owner_1, &non_run_pool, Duration::from_secs(30))
+                .await,
+            "claim queued run that interactive acquire must leave queued",
+        ),
+        "queued run must remain claimable",
+    );
+    assert_eq!(still_queued.run_id(), &queued_on_non_run);
+
+    // Multiple competing live owners with distinct TTLs must report the maximum expires_at_ms,
+    // and deterministic tie-breaking across equally eligible runs must pick run_id ASC.
+    let tie_sess = must_ok(
+        SessionId::try_new("sess:lease-tie-break"),
+        "conformance assertion",
+    );
+    let tie_pool = must_ok(
+        PoolName::try_new("pool:lease-tie-break"),
+        "conformance assertion",
+    );
+    let owner_3 = must_ok(OwnerId::try_new("owner-3"), "conformance assertion");
+    must_ok(
+        store.create_session(&tenant_a, &tie_sess, None).await,
+        "create tie-break session",
+    );
+    let r_short = must_ok(RunId::try_new("run:a-short-live"), "conformance assertion");
+    let r_long = must_ok(RunId::try_new("run:z-long-live"), "conformance assertion");
+    must_ok(
+        store
+            .enqueue_run(&tenant_a, &tie_sess, &r_short, &tie_pool)
+            .await,
+        "enqueue short live run",
+    );
+    let short_lease = must_some(
+        must_ok(
+            store
+                .claim_queued_run(&owner_2, &tie_pool, Duration::from_secs(30))
+                .await,
+            "claim short live run",
+        ),
+        "short live lease",
+    );
+    must_ok(
+        store
+            .enqueue_run(&tenant_a, &tie_sess, &r_long, &tie_pool)
+            .await,
+        "enqueue long live run",
+    );
+    let long_lease = must_some(
+        must_ok(
+            store
+                .claim_queued_run(&owner_3, &tie_pool, Duration::from_secs(120))
+                .await,
+            "claim long live run",
+        ),
+        "long live lease",
+    );
+    assert!(long_lease.expires_at_ms() > short_lease.expires_at_ms());
+    match must_err(
+        store
+            .acquire_session_lease(&tenant_a, &tie_sess, &owner_1, Duration::from_secs(30))
+            .await,
+        "competing live leases must reject with maximum expires_at_ms",
+    ) {
+        StoreError::LeaseHeldByOther { expires_at_ms } => {
+            assert_eq!(expires_at_ms, long_lease.expires_at_ms());
+        }
+        other => panic!("expected LeaseHeldByOther, got {other:?}"),
+    }
+    must_ok(
+        store
+            .finish_run(&short_lease, TerminalRunStatus::Completed, None)
+            .await,
+        "finish short live run",
+    );
+    must_ok(
+        store
+            .finish_run(&long_lease, TerminalRunStatus::Completed, None)
+            .await,
+        "finish long live run",
+    );
+
+    // Two caller-owned running runs inserted in reverse lexicographic order -> run_id ASC wins.
+    let own_z = must_ok(RunId::try_new("run:z-own-first"), "conformance assertion");
+    let own_a = must_ok(RunId::try_new("run:a-own-second"), "conformance assertion");
+    must_ok(
+        store
+            .enqueue_run(&tenant_a, &tie_sess, &own_z, &tie_pool)
+            .await,
+        "enqueue own_z",
+    );
+    let own_z_lease = must_some(
+        must_ok(
+            store
+                .claim_queued_run(&owner_1, &tie_pool, Duration::from_secs(30))
+                .await,
+            "claim own_z",
+        ),
+        "own_z lease",
+    );
+    must_ok(
+        store
+            .enqueue_run(&tenant_a, &tie_sess, &own_a, &tie_pool)
+            .await,
+        "enqueue own_a",
+    );
+    let own_a_lease = must_some(
+        must_ok(
+            store
+                .claim_queued_run(&owner_1, &tie_pool, Duration::from_secs(30))
+                .await,
+            "claim own_a",
+        ),
+        "own_a lease",
+    );
+    let picked_own = must_ok(
+        store
+            .acquire_session_lease(&tenant_a, &tie_sess, &owner_1, Duration::from_secs(30))
+            .await,
+        "acquire among two caller-owned runs",
+    );
+    assert_eq!(picked_own.run_id(), &own_a);
+    assert_eq!(
+        picked_own.fence(),
+        must_some(OwnerFence::try_new(2), "fence 2")
+    );
+    must_ok(
+        store
+            .finish_run(&own_z_lease, TerminalRunStatus::Completed, None)
+            .await,
+        "finish own_z",
+    );
+    must_ok(
+        store
+            .finish_run(&picked_own, TerminalRunStatus::Completed, None)
+            .await,
+        "finish own_a",
+    );
+    let _ = own_a_lease;
+
+    // Two expired competing runs with no caller-owned run -> run_id ASC is superseded.
+    let exp_z = must_ok(RunId::try_new("run:z-exp-first"), "conformance assertion");
+    let exp_a = must_ok(RunId::try_new("run:a-exp-second"), "conformance assertion");
+    must_ok(
+        store
+            .enqueue_run(&tenant_a, &tie_sess, &exp_z, &tie_pool)
+            .await,
+        "enqueue exp_z",
+    );
+    let _ = must_some(
+        must_ok(
+            store
+                .claim_queued_run(&owner_2, &tie_pool, Duration::ZERO)
+                .await,
+            "claim exp_z",
+        ),
+        "exp_z lease",
+    );
+    must_ok(
+        store
+            .enqueue_run(&tenant_a, &tie_sess, &exp_a, &tie_pool)
+            .await,
+        "enqueue exp_a",
+    );
+    let _ = must_some(
+        must_ok(
+            store
+                .claim_queued_run(&owner_3, &tie_pool, Duration::ZERO)
+                .await,
+            "claim exp_a",
+        ),
+        "exp_a lease",
+    );
+    let superseded_tie = must_ok(
+        store
+            .acquire_session_lease(&tenant_a, &tie_sess, &owner_1, Duration::from_secs(30))
+            .await,
+        "supersede lowest run_id among expired runs",
+    );
+    assert_eq!(superseded_tie.run_id(), &exp_a);
+    assert_eq!(
+        superseded_tie.fence(),
+        must_some(OwnerFence::try_new(2), "fence 2")
+    );
+
+    // Pre-enqueued run:interactive:* IDs must remain claimable and not collide with interactive acquire.
+    let col_sess = must_ok(
+        SessionId::try_new("sess:interactive-id-collision"),
+        "conformance assertion",
+    );
+    let col_pool = must_ok(
+        PoolName::try_new("pool:interactive-id-collision"),
+        "conformance assertion",
+    );
+    must_ok(
+        store.create_session(&tenant_a, &col_sess, None).await,
+        "create collision session",
+    );
+    let reserved = must_ok(
+        RunId::try_new("run:interactive:999"),
+        "conformance assertion",
+    );
+    must_ok(
+        store
+            .enqueue_run(&tenant_a, &col_sess, &reserved, &col_pool)
+            .await,
+        "enqueue reserved interactive run id",
+    );
+    let fresh_non_colliding = must_ok(
+        store
+            .acquire_session_lease(&tenant_a, &col_sess, &owner_1, Duration::from_secs(30))
+            .await,
+        "interactive acquire must leave queued run intact",
+    );
+    assert_eq!(fresh_non_colliding.fence(), OwnerFence::INITIAL);
+    assert_ne!(fresh_non_colliding.run_id(), &reserved);
+    let claimed_reserved = must_some(
+        must_ok(
+            store
+                .claim_queued_run(&owner_2, &col_pool, Duration::from_secs(30))
+                .await,
+            "claim reserved queued run",
+        ),
+        "reserved queued run must stay claimable",
+    );
+    assert_eq!(claimed_reserved.run_id(), &reserved);
+    assert_eq!(claimed_reserved.session_id(), &col_sess);
+
+    // Cross-session and cross-tenant duplicate entry_id must fail with DuplicateIdempotencyKey
+    // and roll back any fresh entry in the same StepCommit batch.
+    let fresh_entry = must_ok(
+        EntryId::try_new("entry:rollback-on-cross-dup"),
+        "conformance assertion",
+    );
+    let mut dup_cross = StepCommit::empty(SessionRevision::INITIAL);
+    dup_cross.entries.push(SessionEntry {
+        tenant_id: tenant_a.clone(),
+        session_id: multi_sess.clone(),
+        entry_id: fresh_entry.clone(),
+        parent_entry_id: None,
+        run_id: Some(after_finish.run_id().clone()),
+        created_at_ms: 8_999,
+        payload: SessionEntryPayload::UserMessage {
+            blocks: vec![ContentBlock::text("must roll back")],
+            origin: None,
+            delivery: None,
+        },
+    });
+    dup_cross.entries.push(SessionEntry {
+        tenant_id: tenant_a.clone(),
+        session_id: multi_sess.clone(),
+        entry_id: e1.clone(),
+        parent_entry_id: Some(fresh_entry.clone()),
+        run_id: Some(after_finish.run_id().clone()),
+        created_at_ms: 9_000,
+        payload: SessionEntryPayload::UserMessage {
+            blocks: vec![ContentBlock::text("cross-session duplicate")],
+            origin: None,
+            delivery: None,
+        },
+    });
+    assert!(matches!(
+        must_err(
+            store.commit_step(&after_finish, dup_cross).await,
+            "cross-session duplicate entry_id must fail with DuplicateIdempotencyKey"
+        ),
+        StoreError::DuplicateIdempotencyKey(_)
+    ));
+    let multi_branch = must_ok(
+        store.load_branch(&tenant_a, &multi_sess, None).await,
+        "load multi_sess after rollback",
+    );
+    assert_eq!(
+        multi_branch.revision,
+        SessionRevision::INITIAL,
+        "failed batch must preserve original session revision"
+    );
+    assert!(
+        multi_branch.entries.is_empty(),
+        "failed batch must not leave fresh entry persisted"
+    );
+
+    // Reusing the rolled-back fresh_entry at SessionRevision::INITIAL must succeed.
+    let mut reuse_after_rollback = StepCommit::empty(SessionRevision::INITIAL);
+    reuse_after_rollback.entries.push(SessionEntry {
+        tenant_id: tenant_a.clone(),
+        session_id: multi_sess.clone(),
+        entry_id: fresh_entry.clone(),
+        parent_entry_id: None,
+        run_id: Some(after_finish.run_id().clone()),
+        created_at_ms: 9_001,
+        payload: SessionEntryPayload::UserMessage {
+            blocks: vec![ContentBlock::text("reused after rollback")],
+            origin: None,
+            delivery: None,
+        },
+    });
+    must_ok(
+        store.commit_step(&after_finish, reuse_after_rollback).await,
+        "fresh_entry rolled back from failed batch must remain available",
+    );
+
+    let tenant_b_sess = must_ok(
+        SessionId::try_new("sess:cross-tenant-dup"),
+        "conformance assertion",
+    );
+    must_ok(
+        store.create_session(&tenant_b, &tenant_b_sess, None).await,
+        "create tenant_b session",
+    );
+    let tenant_b_lease = must_ok(
+        store
+            .acquire_session_lease(&tenant_b, &tenant_b_sess, &owner_2, Duration::from_secs(30))
+            .await,
+        "acquire tenant_b lease",
+    );
+    let mut dup_tenant = StepCommit::empty(SessionRevision::INITIAL);
+    dup_tenant.entries.push(SessionEntry {
+        tenant_id: tenant_b.clone(),
+        session_id: tenant_b_sess.clone(),
+        entry_id: e1.clone(),
+        parent_entry_id: None,
+        run_id: Some(tenant_b_lease.run_id().clone()),
+        created_at_ms: 9_100,
+        payload: SessionEntryPayload::UserMessage {
+            blocks: vec![ContentBlock::text("cross-tenant duplicate")],
+            origin: None,
+            delivery: None,
+        },
+    });
+    assert!(matches!(
+        must_err(
+            store.commit_step(&tenant_b_lease, dup_tenant).await,
+            "cross-tenant duplicate entry_id must fail with DuplicateIdempotencyKey"
+        ),
+        StoreError::DuplicateIdempotencyKey(_)
+    ));
 }
 
 /// Runs the concurrent contention conformance suite against `store`.
