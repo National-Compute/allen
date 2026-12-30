@@ -215,6 +215,12 @@ pub fn build_pi_system_prompt(cfg: &PiPromptConfig<'_>) -> String {
                         .to_owned(),
                 );
             }
+            if active.contains("session_history") {
+                tool_lines.push(
+                    "- `session_history`: Search or read earlier entries and tool outputs from this session's durable active branch after compaction."
+                        .to_owned(),
+                );
+            }
         }
         sections.push(format!("## Tools\n{}", tool_lines.join("\n")));
 

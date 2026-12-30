@@ -68,7 +68,13 @@ pub(super) async fn stream_anthropic_live(
             return;
         };
         let frames = match chunk_res {
-            Ok(Some(bytes)) => decoder.push_bytes(&bytes),
+            Ok(Some(bytes)) => match decoder.push_bytes(&bytes) {
+                Ok(frames) => frames,
+                Err(err) => {
+                    let _ = tx.send(StreamEvent::Error(err)).await;
+                    return;
+                }
+            },
             Ok(None) => {
                 let tail = decoder.finish();
                 if tail.is_empty() {

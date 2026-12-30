@@ -96,7 +96,7 @@ cargo run --manifest-path tools/allen-bench/Cargo.toml --release -- --scenario a
 
 ### Consuming via Cargo
 
-Add `allen-agent` (`1.7.1` on [crates.io](https://crates.io/crates/allen-agent)) for the batteries-included builder and confined workspace tools, or pick lower-layer crates directly in `Cargo.toml`:
+Add `allen-agent` (`1.7.2` on [crates.io](https://crates.io/crates/allen-agent)) for the batteries-included builder and confined workspace tools, or pick lower-layer crates directly in `Cargo.toml`:
 
 ```toml
 [dependencies]

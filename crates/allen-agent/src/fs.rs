@@ -836,7 +836,35 @@ impl WorkspaceFs {
             });
         }
 
-        let mut matches = read.text.match_indices(old_text);
+        let (effective_old, effective_new): (std::borrow::Cow<'_, str>, std::borrow::Cow<'_, str>) =
+            if read.text.contains(old_text) {
+                (
+                    std::borrow::Cow::Borrowed(old_text),
+                    std::borrow::Cow::Borrowed(new_text),
+                )
+            } else if read.text.contains("\r\n")
+                && !old_text.contains("\r\n")
+                && old_text.contains('\n')
+            {
+                // Preserve CRLF line endings when callers copy LF-normalized snippets from `read`.
+                let crlf_old = old_text.replace('\n', "\r\n");
+                let crlf_new = if new_text.contains("\r\n") {
+                    new_text.to_owned()
+                } else {
+                    new_text.replace('\n', "\r\n")
+                };
+                (
+                    std::borrow::Cow::Owned(crlf_old),
+                    std::borrow::Cow::Owned(crlf_new),
+                )
+            } else {
+                (
+                    std::borrow::Cow::Borrowed(old_text),
+                    std::borrow::Cow::Borrowed(new_text),
+                )
+            };
+
+        let mut matches = read.text.match_indices(effective_old.as_ref());
         let Some((first_idx, _)) = matches.next() else {
             return Err(WorkspaceFsError::EditNoMatch {
                 path: read.rel_path.as_path().display().to_string(),
@@ -855,18 +883,19 @@ impl WorkspaceFs {
             .filter(|&b| b == b'\n')
             .count()
             + 1;
-        let old_newlines = old_text.bytes().filter(|&b| b == b'\n').count();
+        let old_newlines = effective_old.bytes().filter(|&b| b == b'\n').count();
         let old_end_line = start_line + old_newlines;
-        let new_line_count = if new_text.is_empty() {
+        let new_line_count = if effective_new.is_empty() {
             0
         } else {
-            new_text.lines().count().max(1)
+            effective_new.lines().count().max(1)
         };
 
-        let mut updated = String::with_capacity(read.text.len() - old_text.len() + new_text.len());
+        let mut updated =
+            String::with_capacity(read.text.len() - effective_old.len() + effective_new.len());
         updated.push_str(&read.text[..first_idx]);
-        updated.push_str(new_text);
-        updated.push_str(&read.text[first_idx + old_text.len()..]);
+        updated.push_str(effective_new.as_ref());
+        updated.push_str(&read.text[first_idx + effective_old.len()..]);
 
         self.write_rel_atomic(&read.rel_path, updated.as_bytes())?;
 

@@ -221,6 +221,7 @@ pub mod atif;
 pub mod compaction;
 pub mod decide;
 pub mod events;
+pub mod history_tool;
 pub mod hooks;
 pub mod loop_engine;
 pub mod options;
@@ -231,14 +232,16 @@ pub mod turn_fsm;
 pub mod web_tools;
 
 pub use compaction::{
-    PrefixStabilityOptions, PrefixStabilitySummary, assert_prefix_stable,
-    assert_prefix_stable_with_options, prefix_sha256,
+    MAX_COMPACTION_BASE_SUMMARY_CHARS, MAX_PRIOR_COMPACTION_SUMMARY_CHARS, PrefixStabilityOptions,
+    PrefixStabilitySummary, assert_prefix_stable, assert_prefix_stable_with_options,
+    fold_compaction_summary, prefix_sha256,
 };
 pub use decide::{
     DecisionAnswer, DecisionError, DecisionOptions, DecisionQuestion, DecisionRequest,
     DecisionResult, SharedSpendLedger, SpendReservation, SpendReservationError, decide,
 };
 pub use events::{CollectingEventSink, EventSink, NoopEventSink, RunOutcome, RuntimeEvent};
+pub use history_tool::{SESSION_HISTORY_TOOL_NAME, SessionHistoryTool};
 pub use hooks::{
     AfterModelCallContext, AnswerCheckVerdict, CacheWarmHook, ChildOrchestrator,
     CompactionSummarizer, DeterministicCompactionSummarizer, EffectApprovalHook, FinalAnswerCheck,

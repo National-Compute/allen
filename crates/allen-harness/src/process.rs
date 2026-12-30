@@ -549,6 +549,45 @@ async fn terminate_process_group(
     }
 }
 
+fn trim_incomplete_utf8_end(bytes: &[u8]) -> &[u8] {
+    let len = bytes.len();
+    let mut lead_idx = len;
+    let mut cont = 0usize;
+    while lead_idx > 0 && cont < 3 && (bytes[lead_idx - 1] & 0b1100_0000) == 0b1000_0000 {
+        lead_idx -= 1;
+        cont += 1;
+    }
+    if lead_idx == 0 {
+        return &bytes[..0];
+    }
+    let lead = bytes[lead_idx - 1];
+    let expected_len = if lead < 0x80 {
+        1
+    } else if (lead & 0b1110_0000) == 0b1100_0000 {
+        2
+    } else if (lead & 0b1111_0000) == 0b1110_0000 {
+        3
+    } else if (lead & 0b1111_1000) == 0b1111_0000 {
+        4
+    } else {
+        return bytes;
+    };
+    if len - (lead_idx - 1) < expected_len {
+        &bytes[..lead_idx - 1]
+    } else {
+        bytes
+    }
+}
+
+fn trim_incomplete_utf8_start(bytes: &[u8]) -> &[u8] {
+    // Skip up to 3 leading UTF-8 continuation bytes (0b10xx_xxxx) left after cutting a prefix.
+    let mut skip = 0;
+    while skip < bytes.len() && skip < 3 && (bytes[skip] & 0b1100_0000) == 0b1000_0000 {
+        skip += 1;
+    }
+    &bytes[skip..]
+}
+
 #[derive(Debug)]
 struct StreamBuffer {
     max_bytes: usize,
@@ -581,12 +620,16 @@ impl StreamBuffer {
             return;
         }
         let max_bytes = self.max_bytes;
-        let head_cap = max_bytes / 4;
         let marker_reserve = 96usize;
-        let tail_cap = max_bytes
-            .saturating_sub(head_cap)
-            .saturating_sub(marker_reserve);
-        let preserve_tail = max_bytes >= 512 && tail_cap >= 128;
+        let head_cap = if max_bytes >= 512 { max_bytes / 4 } else { 0 };
+        let tail_cap = if max_bytes >= 512 {
+            max_bytes
+                .saturating_sub(head_cap)
+                .saturating_sub(marker_reserve)
+        } else {
+            max_bytes
+        };
+        let preserve_tail = (max_bytes >= 512 && tail_cap >= 128) || (64..512).contains(&max_bytes);
 
         if !self.truncated {
             if self.kept.len().saturating_add(slice.len()) <= max_bytes {
@@ -638,22 +681,36 @@ impl StreamBuffer {
             return (String::from_utf8_lossy(&self.kept).into_owned(), false);
         }
         let max_bytes = self.max_bytes;
-        let head_cap = max_bytes / 4;
-        let tail_cap = max_bytes.saturating_sub(head_cap).saturating_sub(96);
-        let preserve_tail = max_bytes >= 512 && tail_cap >= 128;
+        let head_cap = if max_bytes >= 512 { max_bytes / 4 } else { 0 };
+        let tail_cap = if max_bytes >= 512 {
+            max_bytes.saturating_sub(head_cap).saturating_sub(96)
+        } else {
+            max_bytes
+        };
+        let preserve_tail = (max_bytes >= 512 && tail_cap >= 128) || (64..512).contains(&max_bytes);
         if !preserve_tail {
-            return (String::from_utf8_lossy(&self.kept).into_owned(), true);
+            return (
+                String::from_utf8_lossy(trim_incomplete_utf8_end(&self.kept)).into_owned(),
+                true,
+            );
+        }
+        let head_slice = trim_incomplete_utf8_end(&self.head);
+        let (a, b) = self.tail.as_slices();
+        let mut tail_vec = Vec::with_capacity(a.len() + b.len());
+        tail_vec.extend_from_slice(a);
+        tail_vec.extend_from_slice(b);
+        let tail_slice = trim_incomplete_utf8_start(&tail_vec);
+        if head_slice.is_empty() {
+            return (String::from_utf8_lossy(tail_slice).into_owned(), true);
         }
         let marker = format!(
             "\n... [{} bytes omitted from command stream; showing head and tail] ...\n",
             self.omitted_bytes
         );
-        let mut combined = Vec::with_capacity(self.head.len() + marker.len() + self.tail.len());
-        combined.extend_from_slice(&self.head);
+        let mut combined = Vec::with_capacity(head_slice.len() + marker.len() + tail_slice.len());
+        combined.extend_from_slice(head_slice);
         combined.extend_from_slice(marker.as_bytes());
-        let (a, b) = self.tail.as_slices();
-        combined.extend_from_slice(a);
-        combined.extend_from_slice(b);
+        combined.extend_from_slice(tail_slice);
         (String::from_utf8_lossy(&combined).into_owned(), true)
     }
 
@@ -805,6 +862,7 @@ impl JobEntry {
 struct ManagerState {
     next_job_num: u64,
     backoff_idx: usize,
+    pending_spawns: usize,
     log_dir: Option<PathBuf>,
     owned_log_dir: Option<tempfile::TempDir>,
     jobs: BTreeMap<String, JobEntry>,
@@ -815,6 +873,7 @@ impl ManagerState {
         Self {
             next_job_num: 1,
             backoff_idx: 0,
+            pending_spawns: 0,
             log_dir,
             owned_log_dir: None,
             jobs: BTreeMap::new(),
@@ -826,6 +885,7 @@ impl ManagerState {
             .values()
             .filter(|j| j.state == JobState::Running)
             .count()
+            .saturating_add(self.pending_spawns)
     }
 
     fn active_non_daemon_count(&self) -> usize {
@@ -1064,10 +1124,48 @@ impl Drop for LocalProcessManager {
                 handle.abort();
             }
         }
-        if guard.owned_log_dir.take().is_none()
-            && let Some(ref dir) = guard.log_dir
-        {
-            let _ = std::fs::remove_dir_all(dir);
+        // Drop only the manager-owned TempDir; never delete a caller-supplied temp_log_dir.
+        let _ = guard.owned_log_dir.take();
+    }
+}
+
+struct PendingSpawnGuard {
+    shared: Arc<SharedState>,
+    active: bool,
+}
+
+impl PendingSpawnGuard {
+    fn acquire(shared: &Arc<SharedState>) -> Result<Self, ProcessManagerError> {
+        let mut st = shared
+            .state
+            .lock()
+            .map_err(|_| ProcessManagerError::Io("process manager lock poisoned".to_owned()))?;
+        if st.active_running_count() >= shared.config.max_concurrent_jobs {
+            return Err(ProcessManagerError::ConcurrencyLimitReached {
+                limit: shared.config.max_concurrent_jobs,
+            });
+        }
+        st.pending_spawns = st.pending_spawns.saturating_add(1);
+        Ok(Self {
+            shared: Arc::clone(shared),
+            active: true,
+        })
+    }
+
+    fn disarm_under_lock(&mut self, st: &mut ManagerState) {
+        if self.active {
+            st.pending_spawns = st.pending_spawns.saturating_sub(1);
+            self.active = false;
+        }
+    }
+}
+
+impl Drop for PendingSpawnGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.pending_spawns = st.pending_spawns.saturating_sub(1);
+            self.active = false;
         }
     }
 }
@@ -1147,17 +1245,7 @@ impl ProcessManager for LocalProcessManager {
         );
         Box::pin(tracing::Instrument::instrument(
             async move {
-                {
-                    let st = shared.state.lock().map_err(|_| {
-                        ProcessManagerError::Io("process manager lock poisoned".to_owned())
-                    })?;
-                    let active = st.active_running_count();
-                    if active >= shared.config.max_concurrent_jobs {
-                        return Err(ProcessManagerError::ConcurrencyLimitReached {
-                            limit: shared.config.max_concurrent_jobs,
-                        });
-                    }
-                }
+                let mut spawn_guard = PendingSpawnGuard::acquire(&shared)?;
 
                 let cwd = workspace
                     .resolve_canonical_dir(&req.cwd_rel)
@@ -1349,6 +1437,7 @@ impl ProcessManager for LocalProcessManager {
                                 ProcessManagerError::Io("process lock poisoned".to_owned())
                             })?;
                             st.backoff_idx = 0;
+                            spawn_guard.disarm_under_lock(&mut st);
                             st.jobs.insert(
                                 job_id.clone(),
                                 JobEntry {
@@ -2772,5 +2861,75 @@ mod tests {
 
         let stopped = pm.shutdown_all().await;
         assert_eq!(stopped, 2);
+    }
+
+    #[test]
+    fn drop_preserves_caller_supplied_temp_log_dir_and_stream_buffer_keeps_tail_utf8_safe() {
+        // 1. Caller-supplied temp_log_dir MUST survive LocalProcessManager::drop intact.
+        let ws = tempfile::tempdir().unwrap();
+        let caller_logs = tempfile::tempdir().unwrap();
+        let sentinel = caller_logs.path().join("important-caller-file.txt");
+        std::fs::write(&sentinel, "do not delete").unwrap();
+        {
+            let cfg = ProcessManagerConfig {
+                temp_log_dir: Some(caller_logs.path().to_path_buf()),
+                ..ProcessManagerConfig::default()
+            };
+            let _pm = LocalProcessManager::open(ws.path(), cfg).unwrap();
+        }
+        assert!(caller_logs.path().is_dir());
+        assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "do not delete");
+
+        // 2. Small-cap StreamBuffer (< 512 and < 64 bytes) never emits UTF-8 replacement chars.
+        let mut buf = StreamBuffer::new(128);
+        let payload = format!("{}TAIL-日本語-END", "🚀".repeat(50));
+        buf.push(payload.as_bytes());
+        let (rendered, truncated) = buf.render_string();
+        assert!(truncated);
+        assert!(rendered.contains("TAIL-日本語-END"));
+        assert!(!rendered.contains('\u{fffd}'));
+
+        let mut tiny = StreamBuffer::new(8);
+        tiny.push("日本語".as_bytes()); // 9 bytes -> truncated to 8 bytes (len-4 lands mid-char!)
+        let (tiny_rendered, tiny_trunc) = tiny.render_string();
+        assert!(tiny_trunc);
+        assert_eq!(tiny_rendered, "日本");
+        assert!(!tiny_rendered.contains('\u{fffd}'));
+    }
+
+    #[tokio::test]
+    async fn concurrent_start_job_enforces_max_concurrent_jobs_atomically() {
+        let ws = tempfile::tempdir().unwrap();
+        let cfg = ProcessManagerConfig {
+            max_concurrent_jobs: 1,
+            ..ProcessManagerConfig::default()
+        };
+        let pm = Arc::new(LocalProcessManager::open(ws.path(), cfg).unwrap());
+        let (_tx, cancel) = watch::channel(false);
+
+        let make_req = || StartJobRequest {
+            command: "sleep 0.25".to_owned(),
+            cwd_rel: SkillRelPath::parse(".").unwrap(),
+            wait: Duration::from_secs(2),
+            timeout: Some(Duration::from_secs(10)),
+            daemon: false,
+            allowlisted_env: Vec::new(),
+            max_output_bytes: 0,
+        };
+
+        let (r1, r2) = tokio::join!(
+            pm.start_job(make_req(), cancel.clone()),
+            pm.start_job(make_req(), cancel)
+        );
+        let ok_count = usize::from(r1.is_ok()) + usize::from(r2.is_ok());
+        let limit_err_count = usize::from(matches!(
+            r1,
+            Err(ProcessManagerError::ConcurrencyLimitReached { limit: 1 })
+        )) + usize::from(matches!(
+            r2,
+            Err(ProcessManagerError::ConcurrencyLimitReached { limit: 1 })
+        ));
+        assert_eq!(ok_count, 1);
+        assert_eq!(limit_err_count, 1);
     }
 }

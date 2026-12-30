@@ -1315,9 +1315,11 @@ fn run_grep(
     };
 
     let mut out = String::new();
-    let mut match_count = 0usize;
+    let mut matched_so_far = 0usize;
+    let mut emitted_matches = 0usize;
     let mut hit_limit = false;
     let mut byte_truncated = false;
+    let mut file_read_truncated = false;
 
     for file in candidate_files {
         if *cancel.borrow() {
@@ -1333,6 +1335,9 @@ fn run_grep(
             // Skip binary/non-UTF-8/unreadable/symlink files silently during multi-file search.
             Err(_) => continue,
         };
+        if read.truncated {
+            file_read_truncated = true;
+        }
         let lines: Vec<&str> = read.text.lines().collect();
         if lines.is_empty() {
             continue;
@@ -1341,11 +1346,11 @@ fn run_grep(
         let mut matching_indices: Vec<usize> = Vec::new();
         for (idx, line) in lines.iter().enumerate() {
             if regex.is_match(line) {
-                if match_count >= limit {
+                if matched_so_far >= limit {
                     hit_limit = true;
                     break;
                 }
-                match_count += 1;
+                matched_so_far += 1;
                 matching_indices.push(idx);
             }
         }
@@ -1367,7 +1372,8 @@ fn run_grep(
         }
 
         for li in emit_lines {
-            let sep = if match_set.contains(&li) { ':' } else { '-' };
+            let is_match = match_set.contains(&li);
+            let sep = if is_match { ':' } else { '-' };
             let snippet = truncate_chars(lines[li], MAX_GREP_LINE_CHARS);
             let rendered = format!("{file}:{}{sep}{snippet}", li + 1);
             let add_len = usize::from(!out.is_empty()) + rendered.len();
@@ -1379,6 +1385,9 @@ fn run_grep(
                 out.push('\n');
             }
             out.push_str(&rendered);
+            if is_match {
+                emitted_matches += 1;
+            }
         }
 
         if hit_limit || byte_truncated {
@@ -1387,13 +1396,19 @@ fn run_grep(
     }
 
     if out.is_empty() {
+        if file_read_truncated {
+            return Ok(ToolOutput::ok(
+                "No matches found within read size cap (one or more files were truncated).",
+                true,
+            ));
+        }
         return Ok(ToolOutput::ok("No matches found.", false));
     }
-    let truncated = walk_truncated || hit_limit || byte_truncated;
+    let truncated = walk_truncated || hit_limit || byte_truncated || file_read_truncated;
     if truncated {
         let _ = write!(
             out,
-            "\n\n[Showing {match_count} match(es); output truncated.]"
+            "\n\n[Showing {emitted_matches} match(es); output truncated.]"
         );
     }
     Ok(ToolOutput::ok(out, truncated))
@@ -1700,5 +1715,102 @@ mod tests {
                 tool.declaration().name
             );
         }
+    }
+
+    #[tokio::test]
+    async fn write_edit_read_preserve_literal_dollar_digits_and_crlf_and_grep_flags_oversized_files()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let tools = coding_tools(dir.path()).unwrap();
+        let read = Arc::clone(&tools[0]);
+        let write = Arc::clone(&tools[1]);
+        let edit = Arc::clone(&tools[2]);
+        let grep = Arc::clone(&tools[6]);
+
+        let ceiling = PolicyCeiling::try_new(
+            ExecutionRole::Worker,
+            vec![EffectClass::ReadFs, EffectClass::WriteFs],
+            Allowlist::Any,
+            Allowlist::Any,
+            Allowlist::Any,
+            None,
+            0,
+        )
+        .unwrap();
+        let gate: Arc<dyn PolicyGate> = Arc::new(StaticPolicyGate::new(ceiling, 1));
+        let (_tx, cancel) = watch::channel(false);
+
+        // 1. Literal dollar-digit amounts ($82,000, $1, ${VAR}, $(cmd)) round-trip verbatim.
+        let legal_md = "para. 7: An $82,000 invoice is outstanding.\npara. 11: $82,000 demanded; ref $1 and ${VAR} and $(id).\n";
+        let w_args = json!({ "path": "assessment.md", "content": legal_md });
+        let w_permit = gate.authorize(&write.describe(&w_args).unwrap()).unwrap();
+        let w_out = write
+            .execute(w_args, w_permit, Arc::clone(&gate), cancel.clone())
+            .await;
+        assert!(!w_out.is_error());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("assessment.md")).unwrap(),
+            legal_md
+        );
+
+        let e_args = json!({
+            "path": "assessment.md",
+            "old_text": "$82,000 demanded",
+            "new_text": "$82,000.00 demanded ($0 paid)"
+        });
+        let e_permit = gate.authorize(&edit.describe(&e_args).unwrap()).unwrap();
+        let e_out = edit
+            .execute(e_args, e_permit, Arc::clone(&gate), cancel.clone())
+            .await;
+        assert!(!e_out.is_error());
+        let after_edit = std::fs::read_to_string(dir.path().join("assessment.md")).unwrap();
+        assert!(after_edit.contains("An $82,000 invoice"));
+        assert!(after_edit.contains("$82,000.00 demanded ($0 paid)"));
+        assert!(!after_edit.contains("An ,000"));
+
+        // 2. CRLF file read -> multi-line LF edit preserves CRLF endings cleanly.
+        std::fs::write(
+            dir.path().join("crlf.txt"),
+            "line one\r\nline two $82,000\r\nline three\r\n",
+        )
+        .unwrap();
+        let r_args = json!({ "path": "crlf.txt" });
+        let r_permit = gate.authorize(&read.describe(&r_args).unwrap()).unwrap();
+        let r_out = read
+            .execute(r_args, r_permit, Arc::clone(&gate), cancel.clone())
+            .await;
+        assert!(!r_out.is_error());
+        assert!(r_out.text().contains("line one\nline two $82,000"));
+
+        let ce_args = json!({
+            "path": "crlf.txt",
+            "old_text": "line one\nline two $82,000",
+            "new_text": "line one updated\nline two $82,000 verified"
+        });
+        let ce_permit = gate.authorize(&edit.describe(&ce_args).unwrap()).unwrap();
+        let ce_out = edit
+            .execute(ce_args, ce_permit, Arc::clone(&gate), cancel.clone())
+            .await;
+        assert!(
+            !ce_out.is_error(),
+            "CRLF edit should succeed: {}",
+            ce_out.text()
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("crlf.txt")).unwrap(),
+            "line one updated\r\nline two $82,000 verified\r\nline three\r\n"
+        );
+
+        // 3. Grep marks output truncated when a searched file exceeds read size cap (512 KiB).
+        let big = format!("{}\nNEEDLE_PAST_CAP\n", "a".repeat(600 * 1024));
+        std::fs::write(dir.path().join("huge.txt"), big).unwrap();
+        let g_args = json!({ "pattern": "NEEDLE_PAST_CAP", "path": "huge.txt" });
+        let g_permit = gate.authorize(&grep.describe(&g_args).unwrap()).unwrap();
+        let g_out = grep.execute(g_args, g_permit, gate, cancel).await;
+        assert!(!g_out.is_error());
+        assert!(
+            g_out.truncated(),
+            "grep over >512 KiB file must report truncated=true"
+        );
     }
 }

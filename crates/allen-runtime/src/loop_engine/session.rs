@@ -132,13 +132,14 @@ impl<S: AgentStore + 'static> SessionRuntime<S> {
 
         // Replay durable model, thinking, and tool allowlist state so restarted or recycled
         // runtimes preserve exact session configuration.
+        let initial_allowed_tools = self.tools.allowed_names();
         if let Some(model_id) = latest_model_from_branch(&state.branch) {
             state.model_id = model_id;
         }
         if let Some(level) = latest_thinking_from_branch(&state.branch) {
             state.thinking_level = level;
         }
-        if self.tools.allowed_names().is_none()
+        if initial_allowed_tools.is_none()
             && let Some(allowed) = latest_allowed_tools_from_branch(&state.branch)
         {
             self.tools.set_allowed_names(Some(allowed));
@@ -472,6 +473,16 @@ impl<S: AgentStore + 'static> SessionRuntime<S> {
                     state.tool_failures = ToolFailureTracker::default();
                     state.tainted_by_untrusted_input = options.initially_tainted
                         || is_untrusted_tainted_from_branch(&state.branch);
+                    state.model_id = latest_model_from_branch(&state.branch)
+                        .unwrap_or_else(|| options.model_id.clone());
+                    state.thinking_level = latest_thinking_from_branch(&state.branch)
+                        .unwrap_or(options.thinking_level);
+                    self.tools
+                        .set_allowed_names(if initial_allowed_tools.is_some() {
+                            initial_allowed_tools.clone()
+                        } else {
+                            latest_allowed_tools_from_branch(&state.branch)
+                        });
                     self.emit_lifecycle(&state);
                     self.events.emit(RuntimeEvent::CommandSettled {
                         command_id: cmd.command_id,

@@ -146,6 +146,11 @@ pub trait RuntimeHook: Send + Sync {
 /// Implement this trait to replace [`DeterministicCompactionSummarizer`] with a model-backed
 /// or domain-specific summary generator via
 /// [`CompactionConfig::with_summarizer`](crate::CompactionConfig::with_summarizer).
+///
+/// Implementations may override only [`Self::summarize`] to summarize the newly compacted slice
+/// (in which case [`Self::summarize_with_context`] folds any prior compaction summary forward
+/// with recency-preserving tail retention), or override [`Self::summarize_with_context`] to
+/// merge `prior_summary`, `entries`, and `custom_instructions` directly.
 pub trait CompactionSummarizer: Send + Sync {
     /// Summarizes the oldest uncompacted `entries` that are about to be folded into a
     /// [`SessionEntryPayload::CompactionSummary`].
@@ -153,20 +158,79 @@ pub trait CompactionSummarizer: Send + Sync {
     /// The returned text replaces `entries` in future model prompts while the original entries
     /// remain intact in durable storage.
     fn summarize<'a>(&'a self, entries: &'a [SessionEntry]) -> BoxFuture<'a, String>;
+
+    /// Summarizes `entries` with visibility into any `prior_summary` from an earlier compaction
+    /// and any caller-supplied `custom_instructions`.
+    ///
+    /// The default implementation delegates to [`Self::summarize`] and merges `prior_summary`
+    /// using [`crate::compaction::fold_compaction_summary`], which preserves the most recent
+    /// compacted history when bounding length and prevents nested compaction headers from
+    /// accumulating across repeated compactions.
+    fn summarize_with_context<'a>(
+        &'a self,
+        entries: &'a [SessionEntry],
+        prior_summary: Option<&'a str>,
+        custom_instructions: Option<&'a str>,
+    ) -> BoxFuture<'a, String> {
+        Box::pin(async move {
+            let base = self.summarize(entries).await;
+            crate::compaction::fold_compaction_summary(prior_summary, &base, custom_instructions)
+        })
+    }
 }
 
 /// Deterministic offline [`CompactionSummarizer`] used when
 /// [`CompactionConfig::summarizer`](crate::CompactionConfig::summarizer) is `None`.
 ///
-/// Produces a compact transcript header (`[compacted N earlier entries]`) followed by clipped
-/// 120-character excerpts of user and assistant text blocks plus `tool(<name>): ok|error`
-/// lines for tool results. Requires no network calls or model tokens.
+/// Produces a compact transcript header (`[compacted N earlier entries]`) followed by bounded
+/// head+tail excerpts of user messages, assistant replies, tool results, human approvals, and
+/// dialog answers, annotated with `[entry:<id>]` (and `call:<call_id>`) recovery pointers so
+/// full payloads remain retrievable from durable storage. Private thinking blocks are omitted.
+/// Requires no network calls or model tokens.
 pub struct DeterministicCompactionSummarizer;
+
+const DETERMINISTIC_EXCERPT_CHARS: usize = 240;
+
+fn clip_excerpt_head_tail(raw: &str, max_chars: usize) -> String {
+    let mut normalized = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
+    let mut prev_ws = false;
+    for ch in raw.chars() {
+        if ch.is_whitespace() || ch.is_control() {
+            if !prev_ws && !normalized.is_empty() {
+                normalized.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            normalized.push(ch);
+            prev_ws = false;
+        }
+    }
+    let trimmed = normalized.trim();
+    let total_chars = trimmed.chars().count();
+    if total_chars <= max_chars {
+        return trimmed.to_owned();
+    }
+    const MARKER: &str = " ... ";
+    let marker_chars = MARKER.len();
+    if max_chars <= marker_chars + 8 {
+        return trimmed.chars().take(max_chars).collect();
+    }
+    let avail = max_chars - marker_chars;
+    let head_chars = avail * 2 / 5;
+    let tail_chars = avail - head_chars;
+    let head: String = trimmed.chars().take(head_chars).collect();
+    let tail: String = trimmed
+        .chars()
+        .skip(total_chars.saturating_sub(tail_chars))
+        .collect();
+    format!("{head}{MARKER}{tail}")
+}
 
 impl CompactionSummarizer for DeterministicCompactionSummarizer {
     fn summarize<'a>(&'a self, entries: &'a [SessionEntry]) -> BoxFuture<'a, String> {
         let mut lines = Vec::new();
         for entry in entries {
+            let eid = entry.entry_id.as_str();
             match &entry.payload {
                 SessionEntryPayload::UserMessage { blocks, .. } => {
                     let text: String = blocks
@@ -177,8 +241,8 @@ impl CompactionSummarizer for DeterministicCompactionSummarizer {
                         })
                         .collect::<Vec<_>>()
                         .join(" ");
-                    let clipped: String = text.chars().take(120).collect();
-                    lines.push(format!("user: {clipped}"));
+                    let clipped = clip_excerpt_head_tail(&text, DETERMINISTIC_EXCERPT_CHARS);
+                    lines.push(format!("user [entry:{eid}]: {clipped}"));
                 }
                 SessionEntryPayload::AssistantTurn { blocks, .. } => {
                     let text: String = blocks
@@ -189,20 +253,76 @@ impl CompactionSummarizer for DeterministicCompactionSummarizer {
                         })
                         .collect::<Vec<_>>()
                         .join(" ");
-                    let clipped: String = text.chars().take(120).collect();
+                    let clipped = clip_excerpt_head_tail(&text, DETERMINISTIC_EXCERPT_CHARS);
                     if !clipped.is_empty() {
-                        lines.push(format!("assistant: {clipped}"));
+                        lines.push(format!("assistant [entry:{eid}]: {clipped}"));
+                    } else {
+                        let calls: Vec<String> = blocks
+                            .iter()
+                            .filter_map(|b| match b {
+                                ContentBlock::ToolCall { id, name, .. } => {
+                                    Some(format!("{name}({id})"))
+                                }
+                                _ => None,
+                            })
+                            .collect();
+                        if !calls.is_empty() {
+                            lines.push(format!(
+                                "assistant [entry:{eid}]: tool_calls {}",
+                                clip_excerpt_head_tail(
+                                    &calls.join(", "),
+                                    DETERMINISTIC_EXCERPT_CHARS
+                                )
+                            ));
+                        }
                     }
                 }
                 SessionEntryPayload::ToolResult {
+                    call_id,
                     tool_name,
+                    output_text,
                     is_error,
                     ..
                 } => {
-                    lines.push(format!(
-                        "tool({tool_name}): {}",
-                        if *is_error { "error" } else { "ok" }
-                    ));
+                    let status = if *is_error { "error" } else { "ok" };
+                    let excerpt = clip_excerpt_head_tail(output_text, DETERMINISTIC_EXCERPT_CHARS);
+                    if excerpt.is_empty() {
+                        lines.push(format!(
+                            "tool({tool_name}): {status} [entry:{eid} call:{call_id}]"
+                        ));
+                    } else {
+                        lines.push(format!(
+                            "tool({tool_name}): {status} [entry:{eid} call:{call_id}] — {excerpt}"
+                        ));
+                    }
+                }
+                SessionEntryPayload::HumanApproval {
+                    actor_id,
+                    approved,
+                    note,
+                    ..
+                } => {
+                    let decision = if *approved { "approved" } else { "denied" };
+                    let detail = note
+                        .as_deref()
+                        .filter(|r| !r.trim().is_empty())
+                        .map_or_else(String::new, |r| format!(": {r}"));
+                    let summary = clip_excerpt_head_tail(
+                        &format!("by {actor_id}{detail}"),
+                        DETERMINISTIC_EXCERPT_CHARS,
+                    );
+                    lines.push(format!("approval({decision}) [entry:{eid}]: {summary}"));
+                }
+                SessionEntryPayload::DialogAnswer {
+                    dialog_id,
+                    actor_id,
+                    payload,
+                } => {
+                    let summary = clip_excerpt_head_tail(
+                        &format!("({dialog_id}) by {actor_id}: {payload}"),
+                        DETERMINISTIC_EXCERPT_CHARS,
+                    );
+                    lines.push(format!("dialog_answer [entry:{eid}]: {summary}"));
                 }
                 _ => {}
             }

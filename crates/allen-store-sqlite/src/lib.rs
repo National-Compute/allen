@@ -1885,57 +1885,66 @@ impl SqliteActor {
         .await
         .map_err(db_err)?;
 
-        let mut map: HashMap<String, SessionEntry> = HashMap::with_capacity(rows.len());
+        struct RawEntryRow {
+            entry_id: String,
+            parent_entry_id: Option<String>,
+            run_id: Option<String>,
+            created_at_ms: i64,
+            payload_json: String,
+        }
+
+        let mut map: HashMap<String, RawEntryRow> = HashMap::with_capacity(rows.len());
         for r in rows {
-            let entry_id_raw: String = r.get("entry_id");
-            let parent_entry_id_raw: Option<String> = r.get("parent_entry_id");
-            let run_id_raw: Option<String> = r.get("run_id");
-            let payload_str: String = r.get("payload_json");
-            let payload: SessionEntryPayload = serde_json::from_str(&payload_str)
-                .map_err(|e| StoreError::Backend(format!("corrupt entry payload: {e}")))?;
-            let entry_id = EntryId::try_new(entry_id_raw.clone())
-                .map_err(|e| StoreError::Backend(format!("corrupt entry_id in sqlite: {e}")))?;
-            let parent_entry_id = parent_entry_id_raw
-                .map(EntryId::try_new)
-                .transpose()
-                .map_err(|e| {
-                    StoreError::Backend(format!("corrupt parent_entry_id in sqlite: {e}"))
-                })?;
-            let run_id = run_id_raw
-                .map(RunId::try_new)
-                .transpose()
-                .map_err(|e| StoreError::Backend(format!("corrupt run_id in sqlite: {e}")))?;
+            let entry_id: String = r.get("entry_id");
             map.insert(
-                entry_id_raw,
-                SessionEntry {
-                    tenant_id: tenant_id.clone(),
-                    session_id: session_id.clone(),
+                entry_id.clone(),
+                RawEntryRow {
                     entry_id,
-                    parent_entry_id,
-                    run_id,
+                    parent_entry_id: r.get("parent_entry_id"),
+                    run_id: r.get("run_id"),
                     created_at_ms: r.get("created_at_ms"),
-                    payload,
+                    payload_json: r.get("payload_json"),
                 },
             );
         }
 
         let mut chain = Vec::new();
+        let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut cursor = target_leaf;
-        let mut steps = 0usize;
         while let Some(id) = cursor {
-            steps += 1;
-            if steps > map.len() + 1 {
+            if !visited.insert(id.clone()) {
                 return Err(StoreError::Backend("cycle detected in session tree".into()));
             }
-            let entry = map
-                .get(&id)
-                .ok_or_else(|| StoreError::NotFound(format!("entry {id} not found")))?
-                .clone();
-            cursor = entry
+            let raw = map
+                .remove(&id)
+                .ok_or_else(|| StoreError::NotFound(format!("entry {id} not found")))?;
+            let payload: SessionEntryPayload = serde_json::from_str(&raw.payload_json)
+                .map_err(|e| StoreError::Backend(format!("corrupt entry payload: {e}")))?;
+            let entry_id = EntryId::try_new(raw.entry_id)
+                .map_err(|e| StoreError::Backend(format!("corrupt entry_id in sqlite: {e}")))?;
+            let parent_entry_id = raw
                 .parent_entry_id
                 .as_ref()
-                .map(|p| p.as_str().to_owned());
-            chain.push(entry);
+                .map(|p| EntryId::try_new(p.clone()))
+                .transpose()
+                .map_err(|e| {
+                    StoreError::Backend(format!("corrupt parent_entry_id in sqlite: {e}"))
+                })?;
+            let run_id = raw
+                .run_id
+                .map(RunId::try_new)
+                .transpose()
+                .map_err(|e| StoreError::Backend(format!("corrupt run_id in sqlite: {e}")))?;
+            cursor = raw.parent_entry_id;
+            chain.push(SessionEntry {
+                tenant_id: tenant_id.clone(),
+                session_id: session_id.clone(),
+                entry_id,
+                parent_entry_id,
+                run_id,
+                created_at_ms: raw.created_at_ms,
+                payload,
+            });
         }
         chain.reverse();
 
@@ -2345,6 +2354,86 @@ mod tests {
         .expect_err("must reject drifted schema");
         assert!(matches!(err, StoreError::SchemaDrift(_)));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn sqlite_load_branch_ignores_corrupt_abandoned_branch_and_preserves_timestamp_ties() {
+        use allen_types::session::ContentBlock;
+
+        let dir = std::env::temp_dir().join(format!(
+            "allen-sqlite-branch-isolation-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db_path = dir.join("runtime.sqlite");
+        let store =
+            SqliteAgentStore::connect_and_migrate(SqliteStoreConfig::try_new(&db_path).unwrap())
+                .await
+                .unwrap();
+
+        let tenant = TenantId::try_new("org:branch").unwrap();
+        let session = SessionId::try_new("sess:branch").unwrap();
+        let owner = OwnerId::try_new("worker-1").unwrap();
+        store.create_session(&tenant, &session, None).await.unwrap();
+        let lease = store
+            .acquire_session_lease(&tenant, &session, &owner, Duration::from_secs(30))
+            .await
+            .unwrap();
+
+        let e1 = EntryId::try_new("e1").unwrap();
+        let e2_abandoned = EntryId::try_new("e2-abandoned").unwrap();
+        let e2_active = EntryId::try_new("e2-active").unwrap();
+        let e3_active = EntryId::try_new("e3-active").unwrap();
+
+        let make_entry = |id: &EntryId, parent: Option<&EntryId>, text: &str| SessionEntry {
+            tenant_id: tenant.clone(),
+            session_id: session.clone(),
+            entry_id: id.clone(),
+            parent_entry_id: parent.cloned(),
+            run_id: Some(lease.run_id().clone()),
+            created_at_ms: 1_700_000_000_000, // Deliberate same-millisecond tie
+            payload: SessionEntryPayload::UserMessage {
+                blocks: vec![ContentBlock::text(text)],
+                origin: None,
+                delivery: None,
+            },
+        };
+
+        // Commit root -> abandoned branch, then switch leaf back to e1 and commit active branch.
+        let mut s1 = StepCommit::empty(SessionRevision::INITIAL);
+        s1.entries.push(make_entry(&e1, None, "root"));
+        s1.entries
+            .push(make_entry(&e2_abandoned, Some(&e1), "abandoned"));
+        let r1 = store.commit_step(&lease, s1).await.unwrap();
+
+        let mut s2 = StepCommit::empty(r1.new_revision);
+        s2.entries
+            .push(make_entry(&e2_active, Some(&e1), "active-1"));
+        s2.entries
+            .push(make_entry(&e3_active, Some(&e2_active), "active-2"));
+        s2.new_leaf = Some(e3_active.clone());
+        let _ = store.commit_step(&lease, s2).await.unwrap();
+
+        // Corrupt ONLY the abandoned branch entry directly in SQLite.
+        let mut raw = SqliteConnectOptions::new()
+            .filename(&db_path)
+            .connect()
+            .await
+            .unwrap();
+        sqlx::query("UPDATE session_entries SET payload_json = '{not-json' WHERE entry_id = ?1")
+            .bind(e2_abandoned.as_str())
+            .execute(&mut raw)
+            .await
+            .unwrap();
+        drop(raw);
+
+        // Active branch loads cleanly in exact parent-chain order despite same-ms timestamps and
+        // corrupt abandoned sibling.
+        let loaded = store.load_branch(&tenant, &session, None).await.unwrap();
+        let ids: Vec<&str> = loaded.entries.iter().map(|e| e.entry_id.as_str()).collect();
+        assert_eq!(ids, vec!["e1", "e2-active", "e3-active"]);
+        drop(store);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

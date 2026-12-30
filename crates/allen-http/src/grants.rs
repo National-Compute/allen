@@ -380,7 +380,10 @@ impl OriginPattern {
                 "origin must not contain wildcards, userinfo, queries, or fragments".to_owned(),
             ));
         }
-        if value.len() < 8 || !value[..8].eq_ignore_ascii_case("https://") {
+        if !value
+            .get(..8)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+        {
             return Err(GrantError::InvalidOrigin(
                 "origin must use https:// scheme".to_owned(),
             ));
@@ -2015,5 +2018,16 @@ mod tests {
         for ae in captured.iter() {
             assert_eq!(ae.to_ascii_lowercase(), "accept-encoding: identity");
         }
+    }
+
+    #[test]
+    fn origin_pattern_rejects_non_ascii_spanning_byte_8_without_panicking() {
+        for bad in ["aéééé", "éééééééé", "🚀日本語test", "ht🚀ps://example.com"]
+        {
+            let err = OriginPattern::try_new(bad).expect_err("non-https origin must be rejected");
+            assert!(matches!(err, GrantError::InvalidOrigin(_)));
+        }
+        let ok = OriginPattern::try_new("HTTPS://api.example.com").expect("valid https origin");
+        assert_eq!(ok.as_str(), "https://api.example.com");
     }
 }

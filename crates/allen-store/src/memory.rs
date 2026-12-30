@@ -117,6 +117,7 @@ struct RunRow {
     status: RunStatus,
     owner_id: Option<OwnerId>,
     fence: Option<OwnerFence>,
+    enqueue_seq: u64,
     expires_at_ms: i64,
     summary_code: Option<String>,
 }
@@ -210,6 +211,8 @@ impl LeaseStore for InMemoryStore {
                     "run {run_id} already exists"
                 )));
             }
+            let seq = st.next_run_seq;
+            st.next_run_seq = st.next_run_seq.saturating_add(1);
             st.runs.insert(
                 run_id.clone(),
                 RunRow {
@@ -220,6 +223,7 @@ impl LeaseStore for InMemoryStore {
                     status: RunStatus::Queued,
                     owner_id: None,
                     fence: None,
+                    enqueue_seq: seq,
                     expires_at_ms: 0,
                     summary_code: None,
                 },
@@ -271,8 +275,9 @@ impl LeaseStore for InMemoryStore {
             let run_id = if let Some(id) = existing_run_id {
                 id
             } else {
-                st.next_run_seq += 1;
-                let id = RunId::try_new(format!("run:interactive:{}", st.next_run_seq))
+                st.next_run_seq = st.next_run_seq.saturating_add(1);
+                let seq = st.next_run_seq;
+                let id = RunId::try_new(format!("run:interactive:{seq}"))
                     .map_err(|e| StoreError::Backend(format!("generated invalid run id: {e}")))?;
                 st.runs.insert(
                     id.clone(),
@@ -284,6 +289,7 @@ impl LeaseStore for InMemoryStore {
                         status: RunStatus::Running,
                         owner_id: None,
                         fence: None,
+                        enqueue_seq: seq,
                         expires_at_ms: 0,
                         summary_code: None,
                     },
@@ -337,7 +343,14 @@ impl LeaseStore for InMemoryStore {
             let candidate_id = st
                 .runs
                 .values()
-                .find(|r| r.status == RunStatus::Queued && r.pool_name.as_ref() == Some(pool_name))
+                .filter(|r| {
+                    r.status == RunStatus::Queued && r.pool_name.as_ref() == Some(pool_name)
+                })
+                .min_by(|a, b| {
+                    a.enqueue_seq
+                        .cmp(&b.enqueue_seq)
+                        .then_with(|| a.run_id.cmp(&b.run_id))
+                })
                 .map(|r| r.run_id.clone());
             let Some(run_id) = candidate_id else {
                 return Ok(None);
@@ -634,10 +647,20 @@ impl CommandStore for InMemoryStore {
             }
 
             // 3. Validate all entries, effects, transitions, and receipt upfront for full atomicity
+            let mut batch_entry_ids =
+                std::collections::HashSet::with_capacity(commit.entries.len());
             for entry in &commit.entries {
                 if &entry.tenant_id != lease.tenant_id() || &entry.session_id != lease.session_id()
                 {
                     return Err(StoreError::TenantMismatch);
+                }
+                if sess.entries.contains_key(&entry.entry_id)
+                    || !batch_entry_ids.insert(&entry.entry_id)
+                {
+                    return Err(StoreError::DuplicateIdempotencyKey(format!(
+                        "entry {} already exists",
+                        entry.entry_id
+                    )));
                 }
             }
             if let Some(ref receipt) = commit.receipt
@@ -880,11 +903,10 @@ impl SessionStore for InMemoryStore {
             }
             let target_leaf = leaf.cloned().or_else(|| sess.active_leaf.clone());
             let mut chain = Vec::new();
+            let mut visited = std::collections::HashSet::new();
             let mut cursor = target_leaf;
-            let mut guard_steps = 0usize;
             while let Some(ref id) = cursor {
-                guard_steps += 1;
-                if guard_steps > sess.entries.len() + 1 {
+                if !visited.insert(id.clone()) {
                     return Err(StoreError::Backend("cycle detected in session tree".into()));
                 }
                 let entry = sess
@@ -971,5 +993,96 @@ mod tests {
         let session = SessionId::try_new("sess:poison").unwrap();
         let res = store.create_session(&tenant, &session, None).await.unwrap();
         assert_eq!(res.new_revision, SessionRevision::INITIAL);
+    }
+
+    #[tokio::test]
+    async fn in_memory_store_rejects_duplicate_entry_ids_and_claims_fifo() {
+        use allen_types::session::{ContentBlock, SessionEntryPayload};
+
+        let store = InMemoryStore::new();
+        let tenant = TenantId::try_new("org:dup").unwrap();
+        let session = SessionId::try_new("sess:dup").unwrap();
+        let owner = OwnerId::try_new("worker-1").unwrap();
+        store.create_session(&tenant, &session, None).await.unwrap();
+        let lease = store
+            .acquire_session_lease(&tenant, &session, &owner, Duration::from_secs(30))
+            .await
+            .unwrap();
+
+        let e1 = EntryId::try_new("e1").unwrap();
+        let make_entry = |id: &EntryId, parent: Option<EntryId>, text: &str| SessionEntry {
+            tenant_id: tenant.clone(),
+            session_id: session.clone(),
+            entry_id: id.clone(),
+            parent_entry_id: parent,
+            run_id: Some(lease.run_id().clone()),
+            created_at_ms: 1_000,
+            payload: SessionEntryPayload::UserMessage {
+                blocks: vec![ContentBlock::text(text)],
+                origin: None,
+                delivery: None,
+            },
+        };
+
+        // 1. Duplicate within a single StepCommit is rejected atomically.
+        let mut dup_batch = StepCommit::empty(SessionRevision::INITIAL);
+        dup_batch.entries.push(make_entry(&e1, None, "first"));
+        dup_batch.entries.push(make_entry(&e1, None, "second"));
+        let err = store
+            .commit_step(&lease, dup_batch)
+            .await
+            .expect_err("duplicate entry_id inside batch must fail");
+        assert!(matches!(err, StoreError::DuplicateIdempotencyKey(_)));
+        assert!(
+            store
+                .load_branch(&tenant, &session, None)
+                .await
+                .unwrap()
+                .entries
+                .is_empty()
+        );
+
+        // 2. Commit e1 once, then reject overwriting e1 in a subsequent step.
+        let mut ok_step = StepCommit::empty(SessionRevision::INITIAL);
+        ok_step.entries.push(make_entry(&e1, None, "original"));
+        let committed = store.commit_step(&lease, ok_step).await.unwrap();
+
+        let mut overwrite_step = StepCommit::empty(committed.new_revision);
+        overwrite_step
+            .entries
+            .push(make_entry(&e1, None, "mutated"));
+        let err2 = store
+            .commit_step(&lease, overwrite_step)
+            .await
+            .expect_err("re-using existing entry_id must fail");
+        assert!(matches!(err2, StoreError::DuplicateIdempotencyKey(_)));
+
+        let branch = store
+            .load_branch(&tenant, &session, None)
+            .await
+            .unwrap()
+            .entries;
+        assert_eq!(branch.len(), 1);
+        assert!(matches!(
+            &branch[0].payload,
+            SessionEntryPayload::UserMessage { blocks, .. }
+                if matches!(blocks.first(), Some(ContentBlock::Text { text }) if text == "original")
+        ));
+
+        // 3. Queued runs claim in strict FIFO order even within the same millisecond.
+        let pool = PoolName::try_new("default").unwrap();
+        let s2 = SessionId::try_new("sess:fifo").unwrap();
+        store.create_session(&tenant, &s2, None).await.unwrap();
+        let r_z = RunId::try_new("run:z-first").unwrap();
+        let r_a = RunId::try_new("run:a-second").unwrap();
+        store.enqueue_run(&tenant, &s2, &r_z, &pool).await.unwrap();
+        store.enqueue_run(&tenant, &s2, &r_a, &pool).await.unwrap();
+
+        let claimed_first = store
+            .claim_queued_run(&owner, &pool, Duration::from_secs(30))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(claimed_first.run_id(), &r_z);
     }
 }

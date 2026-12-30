@@ -44,6 +44,8 @@ pub fn extract_json_object(text: &str) -> Option<Value> {
     }
 
     // Check Markdown code fences first so prose with stray braces does not shadow a fenced block.
+    // Closing fences must appear at the start of a line so triple backticks inside JSON strings
+    // do not prematurely truncate the block.
     let mut rest = trimmed;
     while let Some(fence_start) = rest.find("```") {
         let after_ticks = &rest[fence_start + 3..];
@@ -51,7 +53,17 @@ pub fn extract_json_object(text: &str) -> Option<Value> {
             break;
         };
         let body = &after_ticks[nl + 1..];
-        let Some(fence_end) = body.find("```") else {
+        let mut close_pos = None;
+        let mut scan_offset = 0usize;
+        for line in body.split_inclusive('\n') {
+            let line_trimmed = line.trim_start();
+            if line_trimmed.starts_with("```") && line_trimmed[3..].trim().is_empty() {
+                close_pos = Some((scan_offset, scan_offset + line.len()));
+                break;
+            }
+            scan_offset += line.len();
+        }
+        let Some((fence_end, after_fence)) = close_pos else {
             break;
         };
         let candidate = body[..fence_end].trim();
@@ -60,53 +72,49 @@ pub fn extract_json_object(text: &str) -> Option<Value> {
         {
             return Some(val);
         }
-        rest = &body[fence_end + 3..];
+        rest = &body[after_fence..];
     }
 
-    // Fallback: scan balanced `{ ... }` spans outside JSON string literals.
+    // Fallback: single-pass O(N) balanced `{ ... }` scan outside JSON string literals.
+    // Raw newlines cannot appear inside valid JSON strings (RFC 8259), so a stray unclosed quote
+    // in prose resets at `\n`. If a same-line stray quote inside an earlier `{ ... }` still hides
+    // a later JSON object, a second O(N) structural brace pass recovers it cleanly.
     let bytes = trimmed.as_bytes();
-    let mut idx = 0usize;
-    while idx < bytes.len() {
-        if bytes[idx] != b'{' {
-            idx += 1;
-            continue;
-        }
-        if let Some(end) = find_balanced_object_end(bytes, idx)
-            && let Ok(val) = serde_json::from_str::<Value>(&trimmed[idx..=end])
-            && val.is_object()
-        {
-            return Some(val);
-        }
-        idx += 1;
-    }
-    None
-}
-
-fn find_balanced_object_end(bytes: &[u8], start: usize) -> Option<usize> {
-    let mut depth: usize = 0;
-    let mut in_str = false;
-    let mut escaped = false;
-    for (i, &b) in bytes.iter().enumerate().skip(start) {
-        if in_str {
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                in_str = false;
-            }
-            continue;
-        }
-        match b {
-            b'"' => in_str = true,
-            b'{' => depth += 1,
-            b'}' => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    return Some(i);
+    for track_strings in [true, false] {
+        let mut open_stack: Vec<usize> = Vec::new();
+        let mut spans: Vec<(usize, usize)> = Vec::new();
+        let mut in_str = false;
+        let mut escaped = false;
+        for (i, &b) in bytes.iter().enumerate() {
+            if track_strings && in_str {
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' || b == b'\n' {
+                    in_str = false;
                 }
+                continue;
             }
-            _ => {}
+            match b {
+                b'"' if track_strings && !open_stack.is_empty() => in_str = true,
+                b'{' => open_stack.push(i),
+                b'}' => {
+                    if let Some(start) = open_stack.pop() {
+                        spans.push((start, i));
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Check earliest-starting, outermost spans first.
+        spans.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+        for (start, end) in spans {
+            if let Ok(val) = serde_json::from_str::<Value>(&trimmed[start..=end])
+                && val.is_object()
+            {
+                return Some(val);
+            }
         }
     }
     None
@@ -242,10 +250,14 @@ impl FinalAnswerCheck for JsonOutputCheck {
     fn check(&self, response: &CompletionResponse) -> AnswerCheckVerdict {
         let final_text = response.text();
         match self.validate_text(&final_text) {
-            Ok(()) => AnswerCheckVerdict::Complete,
+            Ok(()) => {
+                self.attempts.store(0, Ordering::SeqCst);
+                AnswerCheckVerdict::Complete
+            }
             Err(reason) => {
                 let prev = self.attempts.fetch_add(1, Ordering::SeqCst);
                 if prev >= self.max_retries {
+                    self.attempts.store(0, Ordering::SeqCst);
                     AnswerCheckVerdict::Complete
                 } else if let Some(ref custom) = self.retry_prompt {
                     AnswerCheckVerdict::RetryWithPrompt(format!(
@@ -330,5 +342,58 @@ mod tests {
         check.reset();
         let ok = check.check(&resp(r#"{"summary": "clean", "findings": []}"#));
         assert_eq!(ok, AnswerCheckVerdict::Complete);
+    }
+
+    #[test]
+    fn json_output_check_resets_between_turns_and_extracts_embedded_fences_in_linear_time() {
+        // 1. Embedded triple backticks inside a JSON string value do not truncate fenced extraction.
+        let fenced =
+            "```json\n{\"snippet\": \"use ```rust\\nfn main() {}\\n``` here\", \"ok\": true}\n```";
+        let extracted = extract_json_object(fenced).expect("fenced JSON with inner backticks");
+        assert_eq!(extracted["ok"], Value::Bool(true));
+
+        // 2. Leading stray quote or unmatched `{` (including unclosed quote inside earlier `{ ... }`)
+        //    does not suppress a valid JSON object, and 100,000 unmatched `{` completes in linear time.
+        assert_eq!(
+            extract_json_object("He said \"hello: { unmatched {\"ok\": true}").unwrap()["ok"],
+            Value::Bool(true)
+        );
+        assert_eq!(
+            extract_json_object("prefix { invalid \"unclosed quote } followed by {\"ok\": true}")
+                .unwrap()["ok"],
+            Value::Bool(true)
+        );
+        let pathological = "{".repeat(100_000);
+        let start = std::time::Instant::now();
+        assert_eq!(extract_json_object(&pathological), None);
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(1),
+            "extract_json_object must run in linear time"
+        );
+
+        // 3. JsonOutputCheck auto-resets its retry counter after completing a turn so subsequent
+        //    turns on the same Agent/AgentSession retain their full retry allowance.
+        let check = JsonOutputCheck::new().with_max_retries(1);
+        assert!(matches!(
+            check.check(&resp("bad turn 1")),
+            AnswerCheckVerdict::RetryWithPrompt(_)
+        ));
+        assert_eq!(
+            check.check(&resp("still bad turn 1")),
+            AnswerCheckVerdict::Complete
+        );
+        // Next turn must get its retry again without manual reset().
+        assert!(matches!(
+            check.check(&resp("bad turn 2")),
+            AnswerCheckVerdict::RetryWithPrompt(_)
+        ));
+        assert_eq!(
+            check.check(&resp(r#"{"ok": true}"#)),
+            AnswerCheckVerdict::Complete
+        );
+        assert!(matches!(
+            check.check(&resp("bad turn 3")),
+            AnswerCheckVerdict::RetryWithPrompt(_)
+        ));
     }
 }

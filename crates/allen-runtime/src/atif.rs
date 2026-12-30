@@ -8,7 +8,7 @@
 
 use allen_types::money::MicroUsd;
 use allen_types::session::{ContentBlock, SessionEntry, SessionEntryPayload};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 /// Metadata supplied when exporting a durable [`SessionEntry`] branch to Harbor ATIF-v1.8 JSON.
 #[derive(Clone, Debug, PartialEq)]
@@ -30,12 +30,15 @@ pub struct AtifExportOptions<'a> {
     pub status: &'a str,
 }
 
-/// Scrubs known API key prefixes and `Bearer ` tokens of at least 12 characters from `input`.
+/// Scrubs known API key prefixes, JWTs, PEM private keys, embedded URL credentials, and
+/// `Bearer`/`Basic` authorization tokens from `input`.
 ///
-/// Redacts tokens starting with `sk-or-v1-`, `sk-ant-`, `sk-proj-`, `sk-`, `AIza`, `ghp_`,
-/// `gho_`, `xoxb-`, `xoxp-` into `"[REDACTED]"`, and `Bearer <token>` into
-/// `"Bearer [REDACTED]"` when the token suffix is at least 12 characters long. Shorter tokens
-/// are left untouched so ordinary identifiers are not corrupted.
+/// Redacts tokens starting with `sk-or-v1-`, `sk-ant-`, `sk-proj-`, `sk-`, `AIza`, `AKIA`,
+/// `ASIA`, `github_pat_`, `ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`, `glpat-`, `gsk_`, `xoxb-`,
+/// `xoxp-`, `xoxa-`, `xoxr-`, and `rt_` into `"[REDACTED]"`, and case-insensitive
+/// `Bearer <token>` / `Basic <token>` into `"Bearer [REDACTED]"` / `"Basic [REDACTED]"` when
+/// the token suffix is at least 12 characters long. Shorter tokens are left untouched so
+/// ordinary identifiers are not corrupted.
 ///
 /// # Examples
 ///
@@ -57,10 +60,20 @@ pub fn redact_secret_tokens(input: &str) -> String {
         "sk-proj-",
         "sk-",
         "AIza",
+        "AKIA",
+        "ASIA",
+        "github_pat_",
         "ghp_",
         "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "glpat-",
+        "gsk_",
         "xoxb-",
         "xoxp-",
+        "xoxa-",
+        "xoxr-",
         "rt_",
     ];
     let mut out = String::with_capacity(input.len());
@@ -68,17 +81,91 @@ pub fn redact_secret_tokens(input: &str) -> String {
     while i < input.len() {
         let rest = &input[i..];
         let mut matched = false;
-        for prefix in PREFIXES {
-            if let Some(tail) = rest.strip_prefix(prefix) {
-                let tok_len = tail
-                    .bytes()
-                    .take_while(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_')
-                    .count();
-                if tok_len >= 12 {
-                    out.push_str("[REDACTED]");
-                    i += prefix.len() + tok_len;
-                    matched = true;
-                    break;
+        // Scrub PEM private key blocks (both closed with matching END label and truncated/unclosed).
+        if rest.starts_with("-----BEGIN ")
+            && let Some(header_end) = rest.find("PRIVATE KEY-----")
+            && header_end < 48
+        {
+            let label = &rest["-----BEGIN ".len()..header_end + "PRIVATE KEY".len()];
+            let after_hdr_offset = header_end + "PRIVATE KEY-----".len();
+            let after_hdr = &rest[after_hdr_offset..];
+            let expected_end = format!("-----END {label}-----");
+            if let Some(end_pos) = after_hdr.find(&expected_end) {
+                out.push_str("[REDACTED_PRIVATE_KEY]");
+                i += after_hdr_offset + end_pos + expected_end.len();
+                matched = true;
+            } else {
+                // Truncated/unclosed PEM private key: consume following base64/whitespace key lines.
+                let mut consumed = 0usize;
+                for line in after_hdr.split_inclusive('\n') {
+                    let trimmed = line.trim();
+                    let is_pem_body = trimmed.is_empty()
+                        || trimmed.bytes().all(|b| {
+                            b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-')
+                        });
+                    if is_pem_body {
+                        consumed += line.len();
+                    } else {
+                        break;
+                    }
+                }
+                out.push_str("[REDACTED_PRIVATE_KEY]");
+                i += after_hdr_offset + consumed;
+                matched = true;
+            }
+        }
+        // Scrub embedded URL credentials (`scheme://user:pass@host`).
+        if !matched {
+            for scheme in [
+                "https://",
+                "http://",
+                "ssh://",
+                "git://",
+                "postgres://",
+                "postgresql://",
+                "redis://",
+            ] {
+                if rest
+                    .get(..scheme.len())
+                    .is_some_and(|p| p.eq_ignore_ascii_case(scheme))
+                {
+                    let after = &rest[scheme.len()..];
+                    let authority_end = after
+                        .find(|c: char| {
+                            c.is_whitespace()
+                                || matches!(c, '/' | '?' | '#' | '"' | '\'' | ')' | '>' | ']')
+                        })
+                        .unwrap_or(after.len());
+                    let authority = &after[..authority_end];
+                    if let Some(at_pos) = authority.rfind('@')
+                        && at_pos > 0
+                    {
+                        out.push_str(&rest[..scheme.len()]);
+                        out.push_str("[REDACTED]@");
+                        out.push_str(&authority[at_pos + 1..]);
+                        i += scheme.len() + authority_end;
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !matched {
+            for prefix in PREFIXES {
+                if let Some(tail) = rest.strip_prefix(prefix) {
+                    let tok_len = tail
+                        .bytes()
+                        .take_while(|b| {
+                            b.is_ascii_alphanumeric()
+                                || matches!(*b, b'-' | b'_' | b'/' | b'+' | b'=')
+                        })
+                        .count();
+                    if tok_len >= 12 {
+                        out.push_str("[REDACTED]");
+                        i += prefix.len() + tok_len;
+                        matched = true;
+                        break;
+                    }
                 }
             }
         }
@@ -94,15 +181,32 @@ pub fn redact_secret_tokens(input: &str) -> String {
                 matched = true;
             }
         }
-        if !matched && let Some(tail) = rest.strip_prefix("Bearer ") {
-            let tok_len = tail
-                .bytes()
-                .take_while(|b| !b.is_ascii_whitespace() && *b != b'"' && *b != b'\'')
-                .count();
-            if tok_len >= 12 {
-                out.push_str("Bearer [REDACTED]");
-                i += 7 + tok_len;
-                matched = true;
+        if !matched {
+            for (scheme, canonical) in [("bearer", "Bearer"), ("basic", "Basic")] {
+                if rest
+                    .get(..scheme.len())
+                    .is_some_and(|p| p.eq_ignore_ascii_case(scheme))
+                {
+                    let after_scheme = &rest[scheme.len()..];
+                    let ws_len = after_scheme
+                        .bytes()
+                        .take_while(|b| matches!(*b, b' ' | b'\t'))
+                        .count();
+                    if ws_len > 0 {
+                        let tail = &after_scheme[ws_len..];
+                        let tok_len = tail
+                            .bytes()
+                            .take_while(|b| !b.is_ascii_whitespace() && *b != b'"' && *b != b'\'')
+                            .count();
+                        if tok_len >= 12 {
+                            out.push_str(canonical);
+                            out.push_str(" [REDACTED]");
+                            i += scheme.len() + ws_len + tok_len;
+                            matched = true;
+                            break;
+                        }
+                    }
+                }
             }
         }
         if !matched {
@@ -116,7 +220,7 @@ pub fn redact_secret_tokens(input: &str) -> String {
     out
 }
 
-/// Recursively applies [`redact_secret_tokens`] to every string value inside `val`.
+/// Recursively applies [`redact_secret_tokens`] to every string value and object key inside `val`.
 pub fn redact_json_secrets(val: &mut serde_json::Value) {
     match val {
         serde_json::Value::String(s) => {
@@ -131,8 +235,17 @@ pub fn redact_json_secrets(val: &mut serde_json::Value) {
             }
         }
         serde_json::Value::Object(map) => {
-            for item in map.values_mut() {
-                redact_json_secrets(item);
+            let needs_key_redaction = map.keys().any(|k| redact_secret_tokens(k) != *k);
+            if needs_key_redaction {
+                let entries = std::mem::take(map);
+                for (k, mut v) in entries {
+                    redact_json_secrets(&mut v);
+                    map.insert(redact_secret_tokens(&k), v);
+                }
+            } else {
+                for item in map.values_mut() {
+                    redact_json_secrets(item);
+                }
             }
         }
         _ => {}
@@ -309,7 +422,7 @@ pub fn export_entries_to_atif_json(
 ) -> serde_json::Value {
     let ordered_indices = chronological_indices(entries);
 
-    let mut tool_results: BTreeMap<&str, ToolResultRecord<'_>> = BTreeMap::new();
+    let mut tool_results: BTreeMap<&str, VecDeque<ToolResultRecord<'_>>> = BTreeMap::new();
     let mut inferred_model: Option<&str> = None;
 
     for &idx in &ordered_indices {
@@ -321,15 +434,15 @@ pub fn export_entries_to_atif_json(
                 is_error,
                 truncated,
             } => {
-                tool_results.insert(
-                    call_id.as_str(),
-                    ToolResultRecord {
+                tool_results
+                    .entry(call_id.as_str())
+                    .or_default()
+                    .push_back(ToolResultRecord {
                         tool_name: tool_name.as_str(),
                         output_text: output_text.as_str(),
                         is_error: *is_error,
                         truncated: *truncated,
-                    },
-                );
+                    });
             }
             SessionEntryPayload::AssistantTurn { model_id, .. }
             | SessionEntryPayload::ModelChange { model_id, .. }
@@ -352,6 +465,7 @@ pub fn export_entries_to_atif_json(
     let mut total_prompt_tokens: u64 = 0;
     let mut total_completion_tokens: u64 = 0;
     let mut total_cached_tokens: u64 = 0;
+    let mut total_cache_write_tokens: u64 = 0;
     let mut total_cost_micros: u64 = 0;
     let mut saw_assistant_turn = false;
     let mut total_tool_calls: u64 = 0;
@@ -393,6 +507,8 @@ pub fn export_entries_to_atif_json(
                 total_completion_tokens =
                     total_completion_tokens.saturating_add(usage.output_tokens);
                 total_cached_tokens = total_cached_tokens.saturating_add(usage.cache_read_tokens);
+                total_cache_write_tokens =
+                    total_cache_write_tokens.saturating_add(usage.cache_write_tokens);
                 total_cost_micros = total_cost_micros.saturating_add(cost.as_micros());
 
                 let mut text_parts: Vec<&str> = Vec::new();
@@ -425,7 +541,10 @@ pub fn export_entries_to_atif_json(
                                 "function_name": name,
                                 "arguments": args_obj,
                             }));
-                            if let Some(tr) = tool_results.get(id.as_str()) {
+                            if let Some(tr) = tool_results
+                                .get_mut(id.as_str())
+                                .and_then(VecDeque::pop_front)
+                            {
                                 if tr.is_error {
                                     total_tool_errors += 1;
                                 }
@@ -576,6 +695,12 @@ pub fn export_entries_to_atif_json(
         "provider_retry_count".to_owned(),
         serde_json::json!(total_retry_count),
     );
+    if total_cache_write_tokens > 0 {
+        extra_obj.insert(
+            "total_cache_write_tokens".to_owned(),
+            serde_json::json!(total_cache_write_tokens),
+        );
+    }
     if !provider_retries.is_empty() {
         extra_obj.insert(
             "provider_retries".to_owned(),
