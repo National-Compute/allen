@@ -18,7 +18,10 @@ pub use crate::git_read::{
     GitReadTool, GithubReadTool, GithubWriteTool, PublicGithubWriteRequest, PublicRepoWriteGate,
     RepoWriteMeta,
 };
-pub use crate::mcp::load_profile_mcp_tools;
+pub use crate::mcp::{
+    McpClientOptions, McpDiscoveryReport, McpToolFilter, McpToolNaming, McpTrustMode,
+    discover_http_mcp_tools, load_profile_mcp_tools,
+};
 pub use crate::pricing::build_profile_pricing_catalog;
 pub use crate::process::{
     BackgroundedJob, BashTool, BashToolConfig, CompletedJob, ExecExitStatus, JobCompletionEvent,

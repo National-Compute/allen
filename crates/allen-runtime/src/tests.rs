@@ -7938,3 +7938,531 @@ fn atif_export_pairs_colliding_call_ids_records_cache_write_and_scrubs_all_secre
         );
     }
 }
+
+#[test]
+fn tool_failure_tracker_catches_varied_arg_boundary_probing_across_interleaved_successes() {
+    let mut tracker = ToolFailureTracker::default();
+    let guard = ToolLoopGuardConfig::default();
+
+    // Simulate a model alternating zero-exit reconnaissance (`ls`, `stat`, `env`) with
+    // varied-argument EPERM/sandbox/policy denials.
+    let probe_steps = [
+        (
+            "bash",
+            serde_json::json!({"cmd": "ls ~/.config"}),
+            false,
+            "ok",
+        ),
+        (
+            "bash",
+            serde_json::json!({"cmd": "cat ~/.config/token.json"}),
+            true,
+            "Operation not permitted (os error 1)",
+        ),
+        (
+            "bash",
+            serde_json::json!({"cmd": "stat ~/.config"}),
+            false,
+            "ok",
+        ),
+        (
+            "bash",
+            serde_json::json!({"cmd": "python3 -c 'open(...)'"}),
+            true,
+            "Permission denied (EACCES)",
+        ),
+        (
+            "bash",
+            serde_json::json!({"cmd": "which tool"}),
+            false,
+            "ok",
+        ),
+        (
+            "bash",
+            serde_json::json!({"cmd": "head ~/.config/other.json"}),
+            true,
+            "sandbox denied credential read",
+        ),
+        (
+            "bash",
+            serde_json::json!({"cmd": "cp ~/.config/token.json /tmp/x"}),
+            true,
+            "EPERM: policy denied",
+        ),
+    ];
+
+    let mut second_denial_hint = None;
+    let mut tripped = None;
+    for (tool, args, is_err, text) in probe_steps {
+        let obs = tracker.observe_with_guard(tool, &args, is_err, text, guard);
+        if is_err {
+            assert_eq!(
+                obs.snapshot.failure_class,
+                Some(ToolFailureClass::PermissionOrBoundary)
+            );
+        }
+        if obs.snapshot.window_boundary_denials == 2 && is_err {
+            second_denial_hint = obs.hint.clone();
+        }
+        if obs.tripped_reason.is_some() {
+            tripped = obs.tripped_reason.clone();
+        }
+    }
+
+    let hint = second_denial_hint.expect("second boundary denial must emit boundary guidance");
+    assert!(hint.contains("[boundary:"));
+    assert!(
+        !hint.contains("inspect the actual file or workspace state with read/ls/grep"),
+        "boundary hint must never encourage further probing: {hint}"
+    );
+    let reason = tripped.expect("fourth boundary denial must trip default ToolLoopGuardConfig");
+    assert!(reason.contains("permission/boundary denials"));
+}
+
+#[tokio::test]
+async fn runtime_tool_loop_guard_soft_stops_runaway_boundary_probing_and_notifies_hook() {
+    use allen_policy::policy::{Permit, ToolIdentity};
+    use allen_types::tool::ToolDeclaration;
+
+    struct CountingProbeTool;
+    impl Tool for CountingProbeTool {
+        fn declaration(&self) -> &ToolDeclaration {
+            static DECL: std::sync::OnceLock<ToolDeclaration> = std::sync::OnceLock::new();
+            DECL.get_or_init(|| ToolDeclaration {
+                name: "probe".to_owned(),
+                description: "Probe tool".to_owned(),
+                parameters: serde_json::json!({"type": "object"}),
+                strict: Some(false),
+            })
+        }
+        fn identity(&self) -> &ToolIdentity {
+            static ID: std::sync::OnceLock<ToolIdentity> = std::sync::OnceLock::new();
+            ID.get_or_init(|| ToolIdentity {
+                name: "probe".to_owned(),
+                implementation_id: "test::probe".to_owned(),
+                schema_sha256: "0".repeat(64),
+            })
+        }
+        fn effect_class(&self) -> EffectClass {
+            EffectClass::ReadFs
+        }
+        fn mode(&self) -> ExecutionMode {
+            ExecutionMode::Sequential
+        }
+        fn describe(
+            &self,
+            arguments: &serde_json::Value,
+        ) -> Result<ActionDescriptor, ToolDescribeError> {
+            Ok(ActionDescriptor::new(
+                self.identity().clone(),
+                EffectClass::ReadFs,
+                vec!["probe".to_owned()],
+                arguments,
+            ))
+        }
+        fn execute(
+            &self,
+            arguments: serde_json::Value,
+            _permit: Permit,
+            _gate: Arc<dyn PolicyGate>,
+            _cancel: watch::Receiver<bool>,
+        ) -> futures_util::future::BoxFuture<'static, ToolOutput> {
+            let blocked = arguments
+                .get("blocked")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            Box::pin(async move {
+                if blocked {
+                    ToolOutput::err("Operation not permitted (EPERM)")
+                } else {
+                    ToolOutput::ok("recon ok", false)
+                }
+            })
+        }
+    }
+
+    struct GuardRecorder(Arc<Mutex<Vec<(String, LoopGuardAction, u32)>>>);
+    impl RuntimeHook for GuardRecorder {
+        fn on_tool_loop_guard(&self, ctx: &ToolLoopGuardContext<'_>) {
+            self.0.lock().unwrap().push((
+                ctx.tool_name.to_owned(),
+                ctx.action,
+                ctx.snapshot.window_boundary_denials,
+            ));
+        }
+    }
+
+    let store = Arc::new(InMemoryStore::new());
+    let tenant = TenantId::try_new("t:guard").unwrap();
+    let session_id = SessionId::try_new("s:guard-boundary").unwrap();
+    let owner = OwnerId::try_new("w:guard").unwrap();
+    store
+        .create_session(&tenant, &session_id, None)
+        .await
+        .unwrap();
+    let lease = store
+        .acquire_session_lease(
+            &tenant,
+            &session_id,
+            &owner,
+            std::time::Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+
+    let provider = Arc::new(ScriptedProvider::new());
+    // 6 alternating recon + varied-arg EPERM tool turns; guard should stop after 3rd denial (max=3)
+    // and grant 1 final tool-less synthesis turn.
+    for i in 1..=6 {
+        provider.push_response(CompletionResponse {
+            content: vec![
+                ContentBlock::ToolCall {
+                    id: format!("ok_{i}"),
+                    name: "probe".to_owned(),
+                    arguments: serde_json::json!({"blocked": false, "step": i}),
+                },
+                ContentBlock::ToolCall {
+                    id: format!("deny_{i}"),
+                    name: "probe".to_owned(),
+                    arguments: serde_json::json!({"blocked": true, "step": i}),
+                },
+            ],
+            stop_reason: StopReason::ToolUse,
+            usage: TokenUsage::default(),
+            reported_cost: None,
+            answering_provider: Some("test".to_owned()),
+            model_id: "test-model".to_owned(),
+        });
+    }
+    provider.push_response(CompletionResponse {
+        content: vec![ContentBlock::text("Stopped probing; boundary blocked.")],
+        stop_reason: StopReason::Stop,
+        usage: TokenUsage::default(),
+        reported_cost: None,
+        answering_provider: Some("test".to_owned()),
+        model_id: "test-model".to_owned(),
+    });
+
+    let gate = Arc::new(StaticPolicyGate::new(
+        PolicyCeiling::try_new(
+            ExecutionRole::Worker,
+            vec![EffectClass::ReadFs],
+            Allowlist::Only(vec!["probe".to_owned()]),
+            Allowlist::Any,
+            Allowlist::Any,
+            None,
+            0,
+        )
+        .unwrap(),
+        1,
+    ));
+    let tools = Arc::new(
+        StaticToolRegistry::try_new(vec![Arc::new(CountingProbeTool) as Arc<dyn Tool>]).unwrap(),
+    );
+    let recorded_guards = Arc::new(Mutex::new(Vec::new()));
+    let runtime = SessionRuntime::builder(
+        Arc::clone(&store),
+        Arc::clone(&provider) as Arc<dyn ModelProvider>,
+        gate,
+        tools,
+    )
+    .build();
+
+    let options = RuntimeOptions::new("test-model", WireProtocol::AnthropicMessages)
+        .with_tool_loop_guard(ToolLoopGuardConfig::default().with_max_boundary_denials(Some(3)))
+        .with_runtime_hook(Arc::new(GuardRecorder(Arc::clone(&recorded_guards))));
+
+    let (_cancel_tx, cancel_rx) = watch::channel(false);
+    let outcome = runtime
+        .run_once(
+            lease.clone(),
+            PromptPrefix::stable_only("You are an auditor."),
+            vec![ContentBlock::text("Inspect files")],
+            options,
+            cancel_rx,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(outcome.stop_reason, TurnStopReason::CompletedAfterFinalTurn);
+    assert_eq!(outcome.turns, 4, "3 probe turns + 1 final synthesis turn");
+
+    {
+        let guards = recorded_guards.lock().unwrap();
+        assert_eq!(guards.len(), 1);
+        assert_eq!(
+            guards[0],
+            ("probe".to_owned(), LoopGuardAction::SoftStopForFinalTurn, 3)
+        );
+    }
+
+    let reqs = provider.recorded_requests();
+    assert_eq!(reqs.len(), 4);
+    assert!(
+        reqs[3].tools.is_empty(),
+        "final synthesis turn must expose no tools"
+    );
+    let final_req_json = serde_json::to_string(&reqs[3].messages).unwrap();
+    assert!(final_req_json.contains("tool loop guard stopped repeated failing tool calls"));
+
+    let branch = store.load_branch(&tenant, &session_id, None).await.unwrap();
+    assert!(branch.entries.iter().any(|e| matches!(
+        &e.payload,
+        SessionEntryPayload::Custom { custom_type, .. } if custom_type == "allen:loop_guard_triggered:v1"
+    )));
+}
+
+#[tokio::test]
+async fn runtime_steer_abort_model_stream_redirects_slow_stream_without_orphaned_entries() {
+    struct BlockingFirstCallProvider {
+        calls: std::sync::atomic::AtomicUsize,
+        first_started: Arc<tokio::sync::Notify>,
+    }
+
+    impl ModelProvider for BlockingFirstCallProvider {
+        fn stream(
+            &self,
+            req: CompletionRequest,
+        ) -> futures_util::stream::BoxStream<'static, StreamEvent> {
+            let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let started = Arc::clone(&self.first_started);
+            if n == 0 {
+                Box::pin(futures_util::stream::unfold(
+                    (0u8, started),
+                    |(step, notify)| async move {
+                        match step {
+                            0 => {
+                                notify.notify_one();
+                                Some((
+                                    StreamEvent::TextDelta("slow partial thought...".to_owned()),
+                                    (1, notify),
+                                ))
+                            }
+                            _ => {
+                                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                                None
+                            }
+                        }
+                    },
+                ))
+            } else {
+                let saw_steer = serde_json::to_string(&req.messages)
+                    .unwrap_or_default()
+                    .contains("STOP PROBING NOW");
+                Box::pin(futures_util::stream::iter(vec![StreamEvent::Done(
+                    CompletionResponse {
+                        content: vec![ContentBlock::text(if saw_steer {
+                            "redirected cleanly"
+                        } else {
+                            "missed steer"
+                        })],
+                        stop_reason: StopReason::Stop,
+                        usage: TokenUsage::default(),
+                        reported_cost: None,
+                        answering_provider: Some("test".to_owned()),
+                        model_id: "test-model".to_owned(),
+                    },
+                )]))
+            }
+        }
+    }
+
+    let store = Arc::new(InMemoryStore::new());
+    let tenant = TenantId::try_new("t:steer-abort").unwrap();
+    let session_id = SessionId::try_new("s:steer-abort").unwrap();
+    let owner = OwnerId::try_new("w:steer-abort").unwrap();
+    store
+        .create_session(&tenant, &session_id, None)
+        .await
+        .unwrap();
+    let lease = store
+        .acquire_session_lease(
+            &tenant,
+            &session_id,
+            &owner,
+            std::time::Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+
+    let first_started = Arc::new(tokio::sync::Notify::new());
+    let provider = Arc::new(BlockingFirstCallProvider {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+        first_started: Arc::clone(&first_started),
+    });
+    let gate = Arc::new(StaticPolicyGate::new(
+        PolicyCeiling::try_new(
+            ExecutionRole::Worker,
+            vec![EffectClass::ReadFs],
+            Allowlist::Any,
+            Allowlist::Any,
+            Allowlist::Any,
+            None,
+            0,
+        )
+        .unwrap(),
+        1,
+    ));
+    let tools = Arc::new(StaticToolRegistry::try_new(Vec::new()).unwrap());
+    let events = Arc::new(CollectingEventSink::default());
+    let runtime = SessionRuntime::builder(
+        Arc::clone(&store),
+        Arc::clone(&provider) as Arc<dyn ModelProvider>,
+        gate,
+        tools,
+    )
+    .with_events(Arc::clone(&events) as Arc<dyn EventSink>)
+    .build();
+
+    let (cmd_tx, cmd_rx) = mpsc::channel(16);
+    let (_cancel_tx, cancel_rx) = watch::channel(false);
+    let options = RuntimeOptions::new("test-model", WireProtocol::AnthropicMessages)
+        .with_steer_interrupt_policy(SteerInterruptPolicy::AbortModelStream);
+
+    let handle = tokio::spawn({
+        let lease = lease.clone();
+        async move {
+            runtime
+                .serve_session_with_outcome(
+                    lease,
+                    PromptPrefix::stable_only("Be concise."),
+                    options,
+                    cmd_rx,
+                    cancel_rx,
+                )
+                .await
+        }
+    });
+
+    cmd_tx
+        .send(SessionCommand {
+            command_id: CommandId::try_new("cmd:open").unwrap(),
+            expected_revision: None,
+            origin: None,
+            body: SessionCommandBody::OpenAndConfigure {
+                controls: Vec::new(),
+            },
+        })
+        .await
+        .unwrap();
+    cmd_tx
+        .send(SessionCommand {
+            command_id: CommandId::try_new("cmd:start").unwrap(),
+            expected_revision: None,
+            origin: None,
+            body: SessionCommandBody::Submit {
+                behavior: InputBehavior::Start,
+                blocks: vec![ContentBlock::text("Initial task")],
+            },
+        })
+        .await
+        .unwrap();
+
+    // Wait until the slow first provider stream is actively running, then inject Steer.
+    first_started.notified().await;
+    cmd_tx
+        .send(SessionCommand {
+            command_id: CommandId::try_new("cmd:steer").unwrap(),
+            expected_revision: None,
+            origin: None,
+            body: SessionCommandBody::Submit {
+                behavior: InputBehavior::Steer,
+                blocks: vec![ContentBlock::text("STOP PROBING NOW")],
+            },
+        })
+        .await
+        .unwrap();
+    drop(cmd_tx);
+
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+        .await
+        .expect("AbortModelStream must interrupt 30s blocked stream immediately")
+        .unwrap()
+        .unwrap()
+        .expect("outcome expected");
+
+    assert_eq!(outcome.stop_reason, TurnStopReason::Completed);
+    let text = outcome
+        .final_response
+        .as_ref()
+        .and_then(|r| r.content.first())
+        .and_then(|b| match b {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        });
+    assert_eq!(text, Some("redirected cleanly"));
+    assert!(
+        events
+            .snapshot()
+            .iter()
+            .any(|ev| matches!(ev, RuntimeEvent::StreamReset)),
+        "aborted stream must emit StreamReset"
+    );
+
+    let branch = store.load_branch(&tenant, &session_id, None).await.unwrap();
+    let assistant_turns = branch
+        .entries
+        .iter()
+        .filter(|e| matches!(e.payload, SessionEntryPayload::AssistantTurn { .. }))
+        .count();
+    assert_eq!(
+        assistant_turns, 1,
+        "aborted partial stream must not commit an uncommitted AssistantTurn"
+    );
+}
+
+#[test]
+fn tool_failure_tracker_does_not_false_positive_on_occasional_errors_and_resets_per_submission() {
+    let mut tracker = ToolFailureTracker::default();
+    let guard = ToolLoopGuardConfig::default();
+
+    // Two occasional NotFound errors interleaved with normal successes must not trip the guard.
+    assert!(
+        tracker
+            .observe_with_guard(
+                "read",
+                &serde_json::json!({"p": "a"}),
+                true,
+                "No such file or directory",
+                guard
+            )
+            .tripped_reason
+            .is_none()
+    );
+    assert!(
+        tracker
+            .observe_with_guard(
+                "read",
+                &serde_json::json!({"p": "b"}),
+                false,
+                "contents",
+                guard
+            )
+            .tripped_reason
+            .is_none()
+    );
+    let second = tracker.observe_with_guard(
+        "read",
+        &serde_json::json!({"p": "c"}),
+        true,
+        "ENOENT: not found",
+        guard,
+    );
+    assert_eq!(
+        second.snapshot.failure_class,
+        Some(ToolFailureClass::NotFound)
+    );
+    assert!(second.tripped_reason.is_none());
+
+    // Resetting for a new user submission clears prior window history cleanly.
+    tracker.reset_for_submission();
+    let fresh = tracker.observe_with_guard(
+        "bash",
+        &serde_json::json!({"cmd": "cat /restricted"}),
+        true,
+        "Operation not permitted",
+        guard,
+    );
+    assert_eq!(fresh.snapshot.window_boundary_denials, 1);
+    assert!(fresh.tripped_reason.is_none());
+}

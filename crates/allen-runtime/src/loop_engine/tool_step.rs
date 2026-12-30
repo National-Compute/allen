@@ -2,12 +2,13 @@
 
 use super::SessionRuntime;
 use super::helpers::{
-    LiveQueues, QueuedSubmission, SessionState, UNTRUSTED_TAINT_CUSTOM_TYPE,
-    is_untrusted_source_tool, next_id, now_ms, try_next_effect_id, try_next_entry_id,
+    LOOP_GUARD_CUSTOM_TYPE, LiveQueues, QueuedSubmission, SessionState,
+    UNTRUSTED_TAINT_CUSTOM_TYPE, is_untrusted_source_tool, next_id, now_ms, try_next_effect_id,
+    try_next_entry_id,
 };
 use crate::events::RuntimeEvent;
-use crate::hooks::{ToolCallContext, ToolResultContext};
-use crate::options::RuntimeOptions;
+use crate::hooks::{ToolCallContext, ToolLoopGuardContext, ToolResultContext};
+use crate::options::{LoopGuardAction, RuntimeOptions};
 use crate::tools::{ExecutionMode, ToolOutput};
 use allen_policy::policy::EffectClass;
 use allen_store::{
@@ -27,6 +28,10 @@ use futures_util::future::join_all;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use tokio::sync::{mpsc, watch};
+
+pub(super) struct ToolBatchOutcome {
+    pub(super) loop_guard_triggered: Option<(LoopGuardAction, String)>,
+}
 
 impl<S: AgentStore + 'static> SessionRuntime<S> {
     #[allow(clippy::too_many_arguments)]
@@ -503,7 +508,7 @@ impl<S: AgentStore + 'static> SessionRuntime<S> {
         turn_cancel_tx: &watch::Sender<bool>,
         turn_cancel_rx: &watch::Receiver<bool>,
         live: &mut LiveQueues<'_>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<ToolBatchOutcome, StoreError> {
         // Prepare and claim effects before executing tools; skip remaining unstarted calls
         // immediately if a user Steer is already pending.
         let mut prepared = Vec::with_capacity(tool_calls.len());
@@ -1012,6 +1017,8 @@ impl<S: AgentStore + 'static> SessionRuntime<S> {
         let empty_args = serde_json::Value::Null;
         let mut observe_step = StepCommit::empty(state.revision);
         let mut parent = state.last_entry_id();
+        let mut loop_guard_triggered: Option<(LoopGuardAction, String)> = None;
+        let mut loop_guard_entry_payload: Option<serde_json::Value> = None;
         for (call_id, tool_name, out) in immediate_outputs {
             let is_error = out.is_error();
             let truncated = out.truncated();
@@ -1024,8 +1031,43 @@ impl<S: AgentStore + 'static> SessionRuntime<S> {
                     .get(call_id.as_str())
                     .copied()
                     .unwrap_or(&empty_args);
-                if let Some(hint) = state.tool_failures.observe(&tool_name, args, is_error) {
+                let obs = state.tool_failures.observe_with_guard(
+                    &tool_name,
+                    args,
+                    is_error,
+                    &output_text,
+                    options.tool_loop_guard,
+                );
+                if let Some(hint) = obs.hint {
                     output_text.push_str(&hint);
+                }
+                if let Some(reason) = obs.tripped_reason
+                    && loop_guard_triggered.is_none()
+                {
+                    let action = options.tool_loop_guard.action;
+                    if !options.runtime_hooks.is_empty() {
+                        let guard_ctx = ToolLoopGuardContext {
+                            session_id: lease.session_id(),
+                            tool_name: &tool_name,
+                            reason: &reason,
+                            action,
+                            snapshot: obs.snapshot,
+                        };
+                        for hook in &options.runtime_hooks {
+                            hook.on_tool_loop_guard(&guard_ctx);
+                        }
+                    }
+                    loop_guard_entry_payload = Some(serde_json::json!({
+                        "tool_name": tool_name,
+                        "reason": reason,
+                        "action": action,
+                        "failure_class": obs.snapshot.failure_class,
+                        "consecutive_errors": obs.snapshot.consecutive_errors,
+                        "consecutive_same_call": obs.snapshot.consecutive_same_call,
+                        "window_boundary_denials": obs.snapshot.window_boundary_denials,
+                        "window_same_tool_class_failures": obs.snapshot.window_same_tool_class_failures,
+                    }));
+                    loop_guard_triggered = Some((action, reason));
                 }
                 if !options.runtime_hooks.is_empty() {
                     let mut hook_ctx = ToolResultContext {
@@ -1095,8 +1137,43 @@ impl<S: AgentStore + 'static> SessionRuntime<S> {
                     .get(call_id.as_str())
                     .copied()
                     .unwrap_or(&empty_args);
-                if let Some(hint) = state.tool_failures.observe(&tool_name, args, is_error) {
+                let obs = state.tool_failures.observe_with_guard(
+                    &tool_name,
+                    args,
+                    is_error,
+                    &output_text,
+                    options.tool_loop_guard,
+                );
+                if let Some(hint) = obs.hint {
                     output_text.push_str(&hint);
+                }
+                if let Some(reason) = obs.tripped_reason
+                    && loop_guard_triggered.is_none()
+                {
+                    let action = options.tool_loop_guard.action;
+                    if !options.runtime_hooks.is_empty() {
+                        let guard_ctx = ToolLoopGuardContext {
+                            session_id: lease.session_id(),
+                            tool_name: &tool_name,
+                            reason: &reason,
+                            action,
+                            snapshot: obs.snapshot,
+                        };
+                        for hook in &options.runtime_hooks {
+                            hook.on_tool_loop_guard(&guard_ctx);
+                        }
+                    }
+                    loop_guard_entry_payload = Some(serde_json::json!({
+                        "tool_name": tool_name,
+                        "reason": reason,
+                        "action": action,
+                        "failure_class": obs.snapshot.failure_class,
+                        "consecutive_errors": obs.snapshot.consecutive_errors,
+                        "consecutive_same_call": obs.snapshot.consecutive_same_call,
+                        "window_boundary_denials": obs.snapshot.window_boundary_denials,
+                        "window_same_tool_class_failures": obs.snapshot.window_same_tool_class_failures,
+                    }));
+                    loop_guard_triggered = Some((action, reason));
                 }
                 if !options.runtime_hooks.is_empty() {
                     let mut hook_ctx = ToolResultContext {
@@ -1148,7 +1225,23 @@ impl<S: AgentStore + 'static> SessionRuntime<S> {
                     }),
                 },
             };
+            parent = Some(taint_entry.entry_id.clone());
             observe_step.entries.push(taint_entry);
+        }
+        if let Some(guard_payload) = loop_guard_entry_payload {
+            let guard_entry = SessionEntry {
+                tenant_id: lease.tenant_id().clone(),
+                session_id: lease.session_id().clone(),
+                entry_id: try_next_entry_id()?,
+                parent_entry_id: parent,
+                run_id: Some(lease.run_id().clone()),
+                created_at_ms: now_ms(),
+                payload: SessionEntryPayload::Custom {
+                    custom_type: LOOP_GUARD_CUSTOM_TYPE.to_owned(),
+                    payload: guard_payload,
+                },
+            };
+            observe_step.entries.push(guard_entry);
         }
         if !observe_step.entries.is_empty() || !observe_step.effect_transitions.is_empty() {
             let committed_obs = self.store.commit_step(lease, observe_step.clone()).await?;
@@ -1156,6 +1249,8 @@ impl<S: AgentStore + 'static> SessionRuntime<S> {
             state.epochs = committed_obs.epochs;
             state.branch.extend(observe_step.entries);
         }
-        Ok(())
+        Ok(ToolBatchOutcome {
+            loop_guard_triggered,
+        })
     }
 }

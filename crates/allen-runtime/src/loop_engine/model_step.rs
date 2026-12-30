@@ -10,7 +10,7 @@ use crate::events::{RunOutcome, RuntimeEvent};
 use crate::hooks::{
     AfterModelCallContext, AnswerCheckVerdict, ModelCallContext, UsageMetricSample,
 };
-use crate::options::{PromptPrefix, RuntimeOptions};
+use crate::options::{LoopGuardAction, PromptPrefix, RuntimeOptions, SteerInterruptPolicy};
 use crate::turn_fsm::{
     FinalTurnState, LastModelOutcome, RunInterrupt, TurnDecision, TurnStepInput, TurnStopReason,
     decide_next_step,
@@ -62,6 +62,7 @@ impl<S: AgentStore + 'static> SessionRuntime<S> {
         state.lifecycle =
             transition_session_lifecycle(state.lifecycle, SessionLifecycleEvent::SubmitTurn)
                 .map_err(|e| StoreError::Backend(e.to_string()))?;
+        state.tool_failures.reset_for_submission();
 
         // Persist user prompt (with multiplayer origin & delivery) and bump activity_epoch atomically.
         let user_entry = SessionEntry {
@@ -251,6 +252,7 @@ impl<S: AgentStore + 'static> SessionRuntime<S> {
         let mut blank_restarts: u8 = 0;
         let mut final_turn_used = false;
         let mut next_is_final_turn = false;
+        let mut loop_guard_final_prompt: Option<String> = None;
         let mut max_turns_synthesis_active = false;
         let has_final_turn_prompt = options
             .final_turn_prompt
@@ -349,20 +351,21 @@ impl<S: AgentStore + 'static> SessionRuntime<S> {
                     });
                 }
             } else {
-                self.execute_tool_batch(
-                    lease,
-                    options,
-                    state,
-                    &initial_pending_tool_calls,
-                    commands,
-                    deferred_commands,
-                    &mut cancel_watch,
-                    &mut stop_requested,
-                    &turn_cancel_tx,
-                    &turn_cancel_rx,
-                    live,
-                )
-                .await?;
+                let batch_outcome = self
+                    .execute_tool_batch(
+                        lease,
+                        options,
+                        state,
+                        &initial_pending_tool_calls,
+                        commands,
+                        deferred_commands,
+                        &mut cancel_watch,
+                        &mut stop_requested,
+                        &turn_cancel_tx,
+                        &turn_cancel_rx,
+                        live,
+                    )
+                    .await?;
                 self.flush_live_control_and_rejections(lease, state, live)
                     .await?;
                 if *cancel_watch.borrow() || stop_requested {
@@ -378,12 +381,37 @@ impl<S: AgentStore + 'static> SessionRuntime<S> {
                         retry_count,
                     });
                 }
+                if !live.pending_steers.is_empty() {
+                    state.tool_failures.reset_for_submission();
+                }
                 self.flush_pending_steers(lease, state, &mut live.pending_steers)
                     .await?;
+                if let Some((action, reason)) = batch_outcome.loop_guard_triggered {
+                    match action {
+                        LoopGuardAction::HintOnly => {}
+                        LoopGuardAction::CancelTurn => {
+                            return Ok(TurnLoopResult {
+                                stop_reason: TurnStopReason::Cancelled,
+                                last_response,
+                                turns_completed,
+                                blank_restarts,
+                                last_provider_error,
+                                stop_requested,
+                                retry_count,
+                            });
+                        }
+                        LoopGuardAction::SoftStopForFinalTurn => {
+                            next_is_final_turn = true;
+                            loop_guard_final_prompt = Some(format!(
+                                "The tool loop guard stopped repeated failing tool calls ({reason}). Do not probe or retry the blocked action; summarize what succeeded, what is blocked, and what remains without calling more tools."
+                            ));
+                        }
+                    }
+                }
             }
         }
 
-        let stop_reason = loop {
+        let stop_reason = 'turn_loop: loop {
             if *cancel_watch.borrow() || stop_requested {
                 stop_requested = true;
                 let _ = turn_cancel_tx.send(true);
@@ -434,15 +462,19 @@ impl<S: AgentStore + 'static> SessionRuntime<S> {
             let mut turn_resp: Option<CompletionResponse> = None;
             let mut compacted_for_overflow = false;
             let mut attempt: u8 = 0;
+            let mut steer_aborted_stream = false;
 
             loop {
                 let mut messages = state.build_messages(prompt);
                 if next_is_final_turn {
                     final_turn_used = true;
-                    if let Some(ref synth_prompt) = options.final_turn_prompt {
+                    let synth_prompt = loop_guard_final_prompt
+                        .as_deref()
+                        .or(options.final_turn_prompt.as_deref());
+                    if let Some(synth_prompt) = synth_prompt {
                         messages.push(Message {
                             role: Role::User,
-                            content: vec![ContentBlock::text(synth_prompt.clone())],
+                            content: vec![ContentBlock::text(synth_prompt.to_owned())],
                         });
                     }
                 }
@@ -506,6 +538,13 @@ impl<S: AgentStore + 'static> SessionRuntime<S> {
                                     if stop_requested {
                                         break;
                                     }
+                                    if options.steer_interrupt_policy
+                                        == SteerInterruptPolicy::AbortModelStream
+                                        && !live.pending_steers.is_empty()
+                                    {
+                                        steer_aborted_stream = true;
+                                        break;
+                                    }
                                 }
                                 None => commands_closed = true,
                             }
@@ -535,6 +574,21 @@ impl<S: AgentStore + 'static> SessionRuntime<S> {
 
                 if stop_requested {
                     break;
+                }
+                if steer_aborted_stream {
+                    self.events.emit(RuntimeEvent::StreamReset);
+                    self.flush_live_control_and_rejections(lease, state, live)
+                        .await?;
+                    state.tool_failures.reset_for_submission();
+                    self.flush_pending_steers(lease, state, &mut live.pending_steers)
+                        .await?;
+                    // Clear any final-turn consumption triggered before the aborted stream completed.
+                    if next_is_final_turn {
+                        final_turn_used = false;
+                        next_is_final_turn = false;
+                        loop_guard_final_prompt = None;
+                    }
+                    continue 'turn_loop;
                 }
                 if let Some(resp) = attempt_resp {
                     turn_resp = Some(resp);
@@ -656,6 +710,10 @@ impl<S: AgentStore + 'static> SessionRuntime<S> {
                                         if stop_requested {
                                             break;
                                         }
+                                        if !live.pending_steers.is_empty() {
+                                            steer_aborted_stream = true;
+                                            break;
+                                        }
                                     }
                                     None => sleep_cmds_closed = true,
                                 }
@@ -665,6 +723,19 @@ impl<S: AgentStore + 'static> SessionRuntime<S> {
                     }
                     if stop_requested {
                         break;
+                    }
+                    if steer_aborted_stream {
+                        self.flush_live_control_and_rejections(lease, state, live)
+                            .await?;
+                        state.tool_failures.reset_for_submission();
+                        self.flush_pending_steers(lease, state, &mut live.pending_steers)
+                            .await?;
+                        if next_is_final_turn {
+                            final_turn_used = false;
+                            next_is_final_turn = false;
+                            loop_guard_final_prompt = None;
+                        }
+                        continue 'turn_loop;
                     }
                     continue;
                 }
@@ -998,20 +1069,21 @@ impl<S: AgentStore + 'static> SessionRuntime<S> {
 
             match decision {
                 TurnDecision::RunTools => {
-                    self.execute_tool_batch(
-                        lease,
-                        options,
-                        state,
-                        &tool_calls,
-                        commands,
-                        deferred_commands,
-                        &mut cancel_watch,
-                        &mut stop_requested,
-                        &turn_cancel_tx,
-                        &turn_cancel_rx,
-                        live,
-                    )
-                    .await?;
+                    let batch_outcome = self
+                        .execute_tool_batch(
+                            lease,
+                            options,
+                            state,
+                            &tool_calls,
+                            commands,
+                            deferred_commands,
+                            &mut cancel_watch,
+                            &mut stop_requested,
+                            &turn_cancel_tx,
+                            &turn_cancel_rx,
+                            live,
+                        )
+                        .await?;
                     self.flush_live_control_and_rejections(lease, state, live)
                         .await?;
                     if *cancel_watch.borrow() || stop_requested {
@@ -1027,8 +1099,30 @@ impl<S: AgentStore + 'static> SessionRuntime<S> {
                             .await?;
                     }
                     // Inject only pending steers at the tool boundary (FollowUps wait for turn completion).
+                    let had_steers = !live.pending_steers.is_empty();
+                    if had_steers {
+                        state.tool_failures.reset_for_submission();
+                    }
                     self.flush_pending_steers(lease, state, &mut live.pending_steers)
                         .await?;
+                    if !had_steers
+                        && let Some((action, reason)) = batch_outcome.loop_guard_triggered
+                    {
+                        match action {
+                            LoopGuardAction::HintOnly => {}
+                            LoopGuardAction::CancelTurn => break TurnStopReason::Cancelled,
+                            LoopGuardAction::SoftStopForFinalTurn => {
+                                if final_turn_used {
+                                    break TurnStopReason::CompletedAfterFinalTurn;
+                                }
+                                next_is_final_turn = true;
+                                loop_guard_final_prompt = Some(format!(
+                                    "The tool loop guard stopped repeated failing tool calls ({reason}). Do not probe or retry the blocked action; summarize what succeeded, what is blocked, and what remains without calling more tools."
+                                ));
+                                continue;
+                            }
+                        }
+                    }
                     let post_tool_budget = apply_external_soft_stop(
                         state.budget_snapshot(options.limits, options.external_spend.as_deref()),
                         options,

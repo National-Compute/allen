@@ -13,6 +13,7 @@
 //! - [`ChildOrchestrator`], [`NoopChildOrchestrator`], and [`OrchestratorError`]: Multi-agent
 //!   sub-session delegation and approval relay.
 
+use crate::options::{LoopGuardAction, ToolFailureClass};
 use allen_model::provider::{CompletionRequest, CompletionResponse};
 use allen_policy::policy::{ActionDescriptor, PolicyCeiling, PolicyError};
 use allen_types::ids::SessionId;
@@ -96,6 +97,38 @@ impl ToolResultContext<'_> {
     }
 }
 
+/// Snapshot of failure-streak and sliding-window counters computed by the runtime loop guard.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ToolFailureSnapshot {
+    /// Classified failure category of the triggering tool result, when `is_error` was `true`.
+    pub failure_class: Option<ToolFailureClass>,
+    /// Consecutive failing tool calls (reset by any succeeding tool call).
+    pub consecutive_errors: u32,
+    /// Consecutive identical `(tool_name, arguments)` failing calls.
+    pub consecutive_same_call: u32,
+    /// Count of [`ToolFailureClass::PermissionOrBoundary`] failures inside the sliding window
+    /// (persists across interleaved zero-exit probes).
+    pub window_boundary_denials: u32,
+    /// Count of failures with the same `(tool_name, failure_class)` inside the sliding window
+    /// (persists across varied arguments and interleaved zero-exit probes).
+    pub window_same_tool_class_failures: u32,
+}
+
+/// Read-only context passed to [`RuntimeHook::on_tool_loop_guard`] when
+/// [`crate::ToolLoopGuardConfig`] trips on repeated tool or boundary failures.
+pub struct ToolLoopGuardContext<'a> {
+    /// Session identifier executing the turn.
+    pub session_id: &'a SessionId,
+    /// Registered tool name whose failure crossed the guard threshold.
+    pub tool_name: &'a str,
+    /// Plain technical summary of the threshold that tripped.
+    pub reason: &'a str,
+    /// Configured [`LoopGuardAction`] about to be applied.
+    pub action: LoopGuardAction,
+    /// Sliding-window and streak failure counts at the moment the guard tripped.
+    pub snapshot: ToolFailureSnapshot,
+}
+
 /// Composable middleware trait invoked around model calls and tool executions inside
 /// [`SessionRuntime`](crate::SessionRuntime).
 ///
@@ -139,6 +172,9 @@ pub trait RuntimeHook: Send + Sync {
     /// Observes or augments a tool result before [`SessionRuntime`](crate::SessionRuntime)
     /// persists the durable `ToolResult` entry.
     fn on_after_tool_call(&self, _ctx: &mut ToolResultContext<'_>) {}
+
+    /// Observes a [`crate::ToolLoopGuardConfig`] trip after repeated tool or boundary failures.
+    fn on_tool_loop_guard(&self, _ctx: &ToolLoopGuardContext<'_>) {}
 }
 
 /// Asynchronous summarizer invoked during automatic, manual, or overflow context compaction.

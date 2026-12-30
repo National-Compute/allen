@@ -35,13 +35,294 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex;
 
 const MCP_FILE: &str = "mcp.json";
-const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
-const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(10);
+const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
+const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(15);
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_MCP_LINE_BYTES: usize = 1024 * 1024;
+const MAX_MCP_HTTP_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_MCP_OUTPUT_BYTES: usize = 64 * 1024;
 const MAX_MCP_TOOLS_PER_SERVER: usize = 128;
+const MAX_MCP_LIST_PAGES: usize = 16;
 const MAX_SEGMENT_CHARS: usize = 48;
+const DEFAULT_MAX_RAW_TOOL_NAME_LEN: usize = 64;
+
+/// Controls how discovered MCP tool names are exposed in an [`allen_runtime::tools::ToolRegistry`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum McpToolNaming {
+    /// Prefixes every tool as `mcp__<sanitized_server>__<sanitized_tool>`.
+    ///
+    /// Use this default for third-party or untrusted MCP servers so tool names never collide
+    /// across servers and runtime untrusted-source tainting tracks them automatically.
+    #[default]
+    Prefixed,
+    /// Preserves the server's raw tool name when it is non-empty, within `max_name_len`,
+    /// composed solely of ASCII lowercase letters, digits, or `_`, and does not start with
+    /// `mcp__`.
+    ///
+    /// Use this for first-party host MCP endpoints whose tools are already namespaced (for
+    /// example multiple host prefixes on one endpoint).
+    RawValidated {
+        /// Maximum permitted byte/character length of a raw tool name (clamped to `>= 1`).
+        max_name_len: usize,
+    },
+}
+
+impl McpToolNaming {
+    /// Returns [`Self::RawValidated`] with the standard 64-character identifier limit.
+    #[must_use]
+    pub const fn raw_validated() -> Self {
+        Self::RawValidated {
+            max_name_len: DEFAULT_MAX_RAW_TOOL_NAME_LEN,
+        }
+    }
+}
+
+/// Filter applied to raw MCP tool names returned by `tools/list`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum McpToolFilter {
+    /// Accept every valid tool returned by the server.
+    #[default]
+    All,
+    /// Accept only tools whose raw name starts with one of the configured non-empty prefixes.
+    ///
+    /// Fails closed (matches nothing) when the prefix list is empty or contains only empty strings.
+    AllowPrefixes(Vec<String>),
+    /// Accept only tools whose raw name appears in the exact allowlist.
+    AllowExact(BTreeSet<String>),
+    /// Accept every valid tool except those whose raw name starts with a denied non-empty prefix.
+    DenyPrefixes(Vec<String>),
+}
+
+impl McpToolFilter {
+    /// Returns `true` when `raw_name` passes this filter.
+    #[must_use]
+    pub fn allows(&self, raw_name: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::AllowPrefixes(prefixes) => prefixes
+                .iter()
+                .filter(|p| !p.is_empty())
+                .any(|prefix| raw_name.starts_with(prefix.as_str())),
+            Self::AllowExact(allowed) => allowed.contains(raw_name),
+            Self::DenyPrefixes(prefixes) => !prefixes
+                .iter()
+                .filter(|p| !p.is_empty())
+                .any(|prefix| raw_name.starts_with(prefix.as_str())),
+        }
+    }
+}
+
+/// Policy trust tier assigned to discovered HTTP MCP tools.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum McpTrustMode {
+    /// Third-party external MCP server: tools run under [`EffectClass::NetworkWrite`] and carry
+    /// the `allen-harness::mcp::http::<server_key>` implementation identifier.
+    #[default]
+    UntrustedExternal,
+    /// First-party host MCP server: tools carry an explicit [`EffectClass`] and optional custom
+    /// implementation identifier while still routing every HTTP call through [`SafeHttpConfig`].
+    TrustedHost {
+        /// Policy effect class assigned to discovered tools from this host endpoint.
+        effect_class: EffectClass,
+        /// Optional custom [`ToolIdentity::implementation_id`]. Defaults to
+        /// `allen-harness::mcp::http::<server_key>` when `None`.
+        implementation_id: Option<String>,
+    },
+}
+
+/// Configuration for programmatic MCP discovery via [`discover_http_mcp_tools`].
+#[derive(Clone)]
+pub struct McpClientOptions {
+    /// MCP protocol version advertised in `initialize` (defaults to `"2025-03-26"`).
+    pub protocol_version: String,
+    /// Client name advertised in `initialize.clientInfo.name` (defaults to `"allen-harness"`).
+    pub client_name: String,
+    /// Timeout applied to `initialize`, `notifications/initialized`, and each `tools/list` page.
+    pub discovery_timeout: Duration,
+    /// Timeout applied to each `tools/call` RPC.
+    pub call_timeout: Duration,
+    /// Maximum HTTP response body size in bytes (defaults to 4 MiB).
+    pub max_response_bytes: usize,
+    /// Maximum tool output size in bytes before UTF-8-safe truncation (defaults to 128 KiB).
+    pub max_output_bytes: usize,
+    /// Maximum number of adapted tools retained from one server (defaults to 128).
+    pub max_tools: usize,
+    /// Maximum `tools/list` pagination pages fetched per discovery (defaults to 16).
+    pub max_pages: usize,
+    /// Tool naming strategy (`Prefixed` vs `RawValidated`).
+    pub naming: McpToolNaming,
+    /// Tool name filter applied to raw names before adaptation.
+    pub filter: McpToolFilter,
+    /// Trust tier controlling [`EffectClass`] and implementation ID.
+    pub trust: McpTrustMode,
+    /// Underlying SSRF-guarded HTTP transport configuration.
+    pub http_config: SafeHttpConfig,
+}
+
+impl Default for McpClientOptions {
+    fn default() -> Self {
+        Self {
+            protocol_version: MCP_PROTOCOL_VERSION.to_owned(),
+            client_name: "allen-harness".to_owned(),
+            discovery_timeout: DISCOVERY_TIMEOUT,
+            call_timeout: Duration::from_secs(60),
+            max_response_bytes: MAX_MCP_HTTP_RESPONSE_BYTES,
+            max_output_bytes: 128 * 1024,
+            max_tools: MAX_MCP_TOOLS_PER_SERVER,
+            max_pages: MAX_MCP_LIST_PAGES,
+            naming: McpToolNaming::Prefixed,
+            filter: McpToolFilter::All,
+            trust: McpTrustMode::UntrustedExternal,
+            http_config: SafeHttpConfig::default(),
+        }
+    }
+}
+
+impl fmt::Debug for McpClientOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("McpClientOptions")
+            .field("protocol_version", &self.protocol_version)
+            .field("client_name", &self.client_name)
+            .field("discovery_timeout", &self.discovery_timeout)
+            .field("call_timeout", &self.call_timeout)
+            .field("max_response_bytes", &self.max_response_bytes)
+            .field("max_output_bytes", &self.max_output_bytes)
+            .field("max_tools", &self.max_tools)
+            .field("max_pages", &self.max_pages)
+            .field("naming", &self.naming)
+            .field("filter", &self.filter)
+            .field("trust", &self.trust)
+            .finish_non_exhaustive()
+    }
+}
+
+impl McpClientOptions {
+    /// Creates default [`McpClientOptions`] with SSRF-guarded HTTP defaults.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets [`Self::protocol_version`].
+    #[must_use]
+    pub fn with_protocol_version(mut self, version: impl Into<String>) -> Self {
+        self.protocol_version = version.into();
+        self
+    }
+
+    /// Sets [`Self::client_name`].
+    #[must_use]
+    pub fn with_client_name(mut self, name: impl Into<String>) -> Self {
+        self.client_name = name.into();
+        self
+    }
+
+    /// Sets [`Self::discovery_timeout`].
+    #[must_use]
+    pub const fn with_discovery_timeout(mut self, timeout: Duration) -> Self {
+        self.discovery_timeout = timeout;
+        self
+    }
+
+    /// Sets [`Self::call_timeout`].
+    #[must_use]
+    pub const fn with_call_timeout(mut self, timeout: Duration) -> Self {
+        self.call_timeout = timeout;
+        self
+    }
+
+    /// Sets [`Self::max_response_bytes`].
+    #[must_use]
+    pub const fn with_max_response_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_response_bytes = max_bytes;
+        self
+    }
+
+    /// Sets [`Self::max_output_bytes`].
+    #[must_use]
+    pub const fn with_max_output_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_output_bytes = max_bytes;
+        self
+    }
+
+    /// Sets [`Self::max_tools`].
+    #[must_use]
+    pub const fn with_max_tools(mut self, max_tools: usize) -> Self {
+        self.max_tools = max_tools;
+        self
+    }
+
+    /// Sets [`Self::max_pages`].
+    #[must_use]
+    pub const fn with_max_pages(mut self, max_pages: usize) -> Self {
+        self.max_pages = max_pages;
+        self
+    }
+
+    /// Sets [`Self::naming`].
+    #[must_use]
+    pub const fn with_naming(mut self, naming: McpToolNaming) -> Self {
+        self.naming = naming;
+        self
+    }
+
+    /// Sets [`Self::filter`].
+    #[must_use]
+    pub fn with_filter(mut self, filter: McpToolFilter) -> Self {
+        self.filter = filter;
+        self
+    }
+
+    /// Sets [`Self::trust`].
+    #[must_use]
+    pub fn with_trust(mut self, trust: McpTrustMode) -> Self {
+        self.trust = trust;
+        self
+    }
+
+    /// Sets [`Self::http_config`].
+    #[must_use]
+    pub const fn with_http_config(mut self, http_config: SafeHttpConfig) -> Self {
+        self.http_config = http_config;
+        self
+    }
+}
+
+/// Structured discovery result returned by [`discover_http_mcp_tools`].
+///
+/// Surfaces filtered, rejected, and truncated tool counts explicitly so host integrations
+/// never suffer silent tool omissions.
+pub struct McpDiscoveryReport {
+    /// Adapted MCP tools ready to register in an [`allen_runtime::tools::ToolRegistry`].
+    pub tools: Vec<Arc<dyn Tool>>,
+    /// Total raw tools returned across all `tools/list` pages before filtering or limits.
+    pub total_listed: usize,
+    /// Raw tool names excluded by [`McpClientOptions::filter`].
+    pub filtered_out: Vec<String>,
+    /// Raw tool names rejected by [`McpToolNaming::RawValidated`] or duplicate-name checks.
+    pub rejected_invalid: Vec<String>,
+    /// `true` when discovery hit [`McpClientOptions::max_tools`] or [`McpClientOptions::max_pages`]
+    /// with more tools remaining.
+    pub truncated_by_limit: bool,
+    /// Number of `tools/list` pages fetched.
+    pub pages_fetched: usize,
+    /// Secret-free diagnostic warnings (for example cursor cycles or pagination caps).
+    pub warnings: Vec<String>,
+}
+
+impl fmt::Debug for McpDiscoveryReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("McpDiscoveryReport")
+            .field("tools_count", &self.tools.len())
+            .field("total_listed", &self.total_listed)
+            .field("filtered_out", &self.filtered_out)
+            .field("rejected_invalid", &self.rejected_invalid)
+            .field("truncated_by_limit", &self.truncated_by_limit)
+            .field("pages_fetched", &self.pages_fetched)
+            .field("warnings", &self.warnings)
+            .finish()
+    }
+}
 
 /// Configured MCP server entry parsed from `mcp.json`.
 ///
@@ -140,6 +421,83 @@ pub async fn load_profile_mcp_tools(agent_dir: &Path, user_id: Option<&str>) -> 
     load_profile_mcp_tools_with_config(agent_dir, user_id, SafeHttpConfig::default()).await
 }
 
+/// Connects to a single HTTP/SSE MCP endpoint programmatically using `options` and returns
+/// adapted [`allen_runtime::tools::Tool`] instances alongside explicit filter/pagination
+/// diagnostics in [`McpDiscoveryReport`].
+///
+/// Use this entrypoint for first-party host MCP servers (for example with
+/// [`McpToolNaming::raw_validated`], [`McpToolFilter::AllowPrefixes`], and
+/// [`McpTrustMode::TrustedHost`]) or custom external HTTP endpoints without maintaining a
+/// separate JSON-RPC/SSE client implementation.
+///
+/// # Errors
+///
+/// Returns a secret-free error message if the endpoint URL is invalid, unreachable, or fails
+/// `initialize` / `tools/list`.
+#[tracing::instrument(name = "allen_harness.discover_http_mcp_tools", skip_all)]
+pub async fn discover_http_mcp_tools(
+    server_key: impl Into<String>,
+    url: impl Into<String>,
+    headers: BTreeMap<String, String>,
+    options: McpClientOptions,
+) -> Result<McpDiscoveryReport, String> {
+    let server_key = server_key.into();
+    let client = Arc::new(HttpMcpClient::new(
+        server_key.clone(),
+        url.into(),
+        headers,
+        options.clone(),
+    ));
+    let (discovered, pages_fetched, mut truncated_by_limit, warnings) = client.discover().await?;
+    let total_listed = discovered.len();
+    let mut tools: Vec<Arc<dyn Tool>> = Vec::new();
+    let mut filtered_out = Vec::new();
+    let mut rejected_invalid = Vec::new();
+    let mut used_names = BTreeSet::new();
+    let max_tools = options.max_tools;
+
+    for item in discovered {
+        if !options.filter.allows(&item.raw_name) {
+            filtered_out.push(item.raw_name);
+            continue;
+        }
+        let adapted_name = match options.naming {
+            McpToolNaming::Prefixed => {
+                unique_mcp_tool_name(&server_key, &item.raw_name, &mut used_names)
+            }
+            McpToolNaming::RawValidated { max_name_len } => {
+                let cap = max_name_len.max(1);
+                if !is_valid_raw_mcp_tool_name(&item.raw_name, cap)
+                    || !used_names.insert(item.raw_name.clone())
+                {
+                    rejected_invalid.push(item.raw_name);
+                    continue;
+                }
+                item.raw_name.clone()
+            }
+        };
+        if tools.len() >= max_tools {
+            truncated_by_limit = true;
+            break;
+        }
+        tools.push(Arc::new(HttpMcpTool::new(
+            Arc::clone(&client),
+            adapted_name,
+            item,
+        )));
+    }
+
+    Ok(McpDiscoveryReport {
+        tools,
+        total_listed,
+        filtered_out,
+        rejected_invalid,
+        truncated_by_limit,
+        pages_fetched,
+        warnings,
+    })
+}
+
 /// Loads profile and optional personal MCP servers with a caller-supplied [`SafeHttpConfig`].
 ///
 /// Pass a custom [`SafeHttpConfig`] to tighten timeouts or allow loopback mock servers in
@@ -177,14 +535,15 @@ pub async fn load_profile_mcp_tools_with_config(
     for (server_key, spec) in specs {
         match spec {
             McpServerSpec::Http { url, headers } => {
-                let client = Arc::new(HttpMcpClient::new(
-                    server_key.clone(),
-                    url,
-                    headers,
-                    http_config,
-                ));
+                let opts = McpClientOptions::new()
+                    .with_call_timeout(CALL_TIMEOUT)
+                    .with_max_response_bytes(MAX_MCP_LINE_BYTES)
+                    .with_max_output_bytes(MAX_MCP_OUTPUT_BYTES)
+                    .with_http_config(http_config);
+                let client = Arc::new(HttpMcpClient::new(server_key.clone(), url, headers, opts));
                 match client.discover().await {
-                    Ok(discovered) => {
+                    Ok((discovered, _pages, _truncated, server_warnings)) => {
+                        warnings.extend(server_warnings);
                         for item in discovered.into_iter().take(MAX_MCP_TOOLS_PER_SERVER) {
                             let full_name =
                                 unique_mcp_tool_name(&server_key, &item.raw_name, &mut used_names);
@@ -204,7 +563,8 @@ pub async fn load_profile_mcp_tools_with_config(
             McpServerSpec::Stdio { command, args, env } => {
                 let client = Arc::new(StdioMcpClient::new(server_key.clone(), command, args, env));
                 match client.discover().await {
-                    Ok(discovered) => {
+                    Ok((discovered, server_warnings)) => {
+                        warnings.extend(server_warnings);
                         for item in discovered.into_iter().take(MAX_MCP_TOOLS_PER_SERVER) {
                             let full_name =
                                 unique_mcp_tool_name(&server_key, &item.raw_name, &mut used_names);
@@ -484,7 +844,25 @@ fn extract_jsonrpc_result(val: &Value) -> Result<Value, String> {
         .ok_or_else(|| "MCP JSON-RPC response missing 'result'".to_owned())
 }
 
-fn format_mcp_call_output(result: &Value) -> ToolOutput {
+fn is_valid_raw_mcp_tool_name(raw_name: &str, max_len: usize) -> bool {
+    !raw_name.is_empty()
+        && raw_name.len() <= max_len
+        && !raw_name.starts_with("mcp__")
+        && raw_name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+fn next_list_cursor(result: &Value) -> Option<String> {
+    result
+        .get("nextCursor")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn format_mcp_call_output_with_limit(result: &Value, max_output_bytes: usize) -> ToolOutput {
     let is_error = result
         .get("isError")
         .and_then(Value::as_bool)
@@ -506,12 +884,16 @@ fn format_mcp_call_output(result: &Value) -> ToolOutput {
     } else {
         result.to_string()
     };
-    let (bounded, truncated) = truncate_utf8(&raw_text, MAX_MCP_OUTPUT_BYTES);
+    let (bounded, truncated) = truncate_utf8(&raw_text, max_output_bytes.max(1));
     if is_error {
         ToolOutput::err(bounded)
     } else {
         ToolOutput::ok(bounded, truncated)
     }
+}
+
+fn format_mcp_call_output(result: &Value) -> ToolOutput {
+    format_mcp_call_output_with_limit(result, MAX_MCP_OUTPUT_BYTES)
 }
 
 fn truncate_utf8(s: &str, max_bytes: usize) -> (String, bool) {
@@ -539,15 +921,19 @@ fn make_tool_identity(decl: &ToolDeclaration, impl_id: String) -> ToolIdentity {
     }
 }
 
-fn initialize_params() -> Value {
+fn initialize_params_for(protocol_version: &str, client_name: &str) -> Value {
     json!({
-        "protocolVersion": MCP_PROTOCOL_VERSION,
+        "protocolVersion": protocol_version,
         "capabilities": {},
         "clientInfo": {
-            "name": "allen-harness",
+            "name": client_name,
             "version": env!("CARGO_PKG_VERSION")
         }
     })
+}
+
+fn initialize_params() -> Value {
+    initialize_params_for(MCP_PROTOCOL_VERSION, "allen-harness")
 }
 
 // ---------------------------------------------------------------- HTTP MCP transport
@@ -556,7 +942,7 @@ struct HttpMcpClient {
     server_key: String,
     url: String,
     headers: BTreeMap<String, String>,
-    base_config: SafeHttpConfig,
+    options: McpClientOptions,
     session_id: Mutex<Option<String>>,
     next_id: AtomicU64,
 }
@@ -567,6 +953,7 @@ impl fmt::Debug for HttpMcpClient {
             .field("server_key", &self.server_key)
             .field("url", &self.url)
             .field("headers_count", &self.headers.len())
+            .field("options", &self.options)
             .finish_non_exhaustive()
     }
 }
@@ -663,32 +1050,54 @@ impl HttpMcpClient {
         server_key: String,
         url: String,
         headers: BTreeMap<String, String>,
-        base_config: SafeHttpConfig,
+        options: McpClientOptions,
     ) -> Self {
         Self {
             server_key,
             url,
             headers,
-            base_config,
+            options,
             session_id: Mutex::new(None),
             next_id: AtomicU64::new(1),
         }
     }
 
     fn http_config(&self, timeout: Duration) -> SafeHttpConfig {
+        let base_config = self.options.http_config;
         let connect = PositiveDuration::try_new(timeout.min(Duration::from_secs(10)))
-            .unwrap_or(self.base_config.timeouts.connect);
-        let timeout_pos = PositiveDuration::try_new(timeout)
-            .unwrap_or(self.base_config.timeouts.response_headers);
+            .unwrap_or(base_config.timeouts.connect);
+        let timeout_pos =
+            PositiveDuration::try_new(timeout).unwrap_or(base_config.timeouts.response_headers);
+        let max_bytes = NonZeroUsize::new(self.options.max_response_bytes)
+            .unwrap_or(base_config.timeouts.max_response_bytes);
         SafeHttpConfig {
             timeouts: HttpTimeouts {
                 connect,
                 response_headers: timeout_pos,
                 chunk_idle: timeout_pos,
-                max_response_bytes: NonZeroUsize::new(MAX_MCP_LINE_BYTES)
-                    .expect("MAX_MCP_LINE_BYTES > 0"),
+                max_response_bytes: max_bytes,
             },
-            ..self.base_config
+            ..base_config
+        }
+    }
+
+    fn tool_effect_class(&self) -> EffectClass {
+        match self.options.trust {
+            McpTrustMode::UntrustedExternal => EffectClass::NetworkWrite,
+            McpTrustMode::TrustedHost { effect_class, .. } => effect_class,
+        }
+    }
+
+    fn tool_implementation_id(&self) -> String {
+        match &self.options.trust {
+            McpTrustMode::UntrustedExternal => {
+                format!("allen-harness::mcp::http::{}", self.server_key)
+            }
+            McpTrustMode::TrustedHost {
+                implementation_id, ..
+            } => implementation_id
+                .clone()
+                .unwrap_or_else(|| format!("allen-harness::mcp::http::{}", self.server_key)),
         }
     }
 
@@ -762,15 +1171,60 @@ impl HttpMcpClient {
         skip_all,
         fields(server = %self.server_key)
     )]
-    async fn discover(&self) -> Result<Vec<DiscoveredTool>, String> {
+    async fn discover(&self) -> Result<(Vec<DiscoveredTool>, usize, bool, Vec<String>), String> {
+        let timeout = self.options.discovery_timeout;
         let _ = self
-            .rpc("initialize", initialize_params(), DISCOVERY_TIMEOUT)
+            .rpc(
+                "initialize",
+                initialize_params_for(&self.options.protocol_version, &self.options.client_name),
+                timeout,
+            )
             .await?;
         // Per MCP Streamable HTTP spec, send `notifications/initialized` before `tools/list`.
-        self.notify("notifications/initialized", json!({}), DISCOVERY_TIMEOUT)
+        self.notify("notifications/initialized", json!({}), timeout)
             .await;
-        let list_result = self.rpc("tools/list", json!({}), DISCOVERY_TIMEOUT).await?;
-        parse_tools_list_result(&self.server_key, &list_result)
+
+        let max_pages = self.options.max_pages.max(1);
+        let mut all_tools = Vec::new();
+        let mut warnings = Vec::new();
+        let mut seen_cursors = BTreeSet::new();
+        let mut cursor: Option<String> = None;
+        let mut pages_fetched = 0usize;
+        let mut truncated = false;
+
+        loop {
+            let params = match &cursor {
+                Some(c) => json!({ "cursor": c }),
+                None => json!({}),
+            };
+            let list_result = self.rpc("tools/list", params, timeout).await?;
+            pages_fetched += 1;
+            let page = parse_tools_list_result(&self.server_key, &list_result)?;
+            all_tools.extend(page);
+
+            let Some(next) = next_list_cursor(&list_result) else {
+                break;
+            };
+            if !seen_cursors.insert(next.clone()) {
+                warnings.push(format!(
+                    "MCP HTTP server '{}' returned repeated tools/list pagination cursor; stopping pagination",
+                    self.server_key
+                ));
+                truncated = true;
+                break;
+            }
+            if pages_fetched >= max_pages {
+                warnings.push(format!(
+                    "MCP HTTP server '{}' exceeded tools/list pagination limit ({max_pages} pages)",
+                    self.server_key
+                ));
+                truncated = true;
+                break;
+            }
+            cursor = Some(next);
+        }
+
+        Ok((all_tools, pages_fetched, truncated, warnings))
     }
 
     #[tracing::instrument(
@@ -791,10 +1245,13 @@ impl HttpMcpClient {
                     "name": raw_tool_name,
                     "arguments": args,
                 }),
-                CALL_TIMEOUT,
+                self.options.call_timeout,
             )
             .await?;
-        Ok(format_mcp_call_output(&result))
+        Ok(format_mcp_call_output_with_limit(
+            &result,
+            self.options.max_output_bytes,
+        ))
     }
 }
 
@@ -869,6 +1326,7 @@ fn parse_sse_jsonrpc_message(body: &str, expected_id: u64) -> Result<Value, Stri
 struct HttpMcpTool {
     client: Arc<HttpMcpClient>,
     raw_name: String,
+    effect_class: EffectClass,
     decl: ToolDeclaration,
     ident: ToolIdentity,
 }
@@ -876,13 +1334,12 @@ struct HttpMcpTool {
 impl HttpMcpTool {
     fn new(client: Arc<HttpMcpClient>, full_name: String, item: DiscoveredTool) -> Self {
         let decl = make_tool_declaration(full_name, &item);
-        let ident = make_tool_identity(
-            &decl,
-            format!("allen-harness::mcp::http::{}", client.server_key),
-        );
+        let effect_class = client.tool_effect_class();
+        let ident = make_tool_identity(&decl, client.tool_implementation_id());
         Self {
             client,
             raw_name: item.raw_name,
+            effect_class,
             decl,
             ident,
         }
@@ -899,7 +1356,7 @@ impl Tool for HttpMcpTool {
     }
 
     fn effect_class(&self) -> EffectClass {
-        EffectClass::NetworkWrite
+        self.effect_class
     }
 
     fn mode(&self) -> ExecutionMode {
@@ -910,7 +1367,7 @@ impl Tool for HttpMcpTool {
         let targets = vec![format!("mcp:{}:{}", self.client.server_key, self.raw_name)];
         Ok(ActionDescriptor::new(
             self.ident.clone(),
-            EffectClass::NetworkWrite,
+            self.effect_class,
             targets,
             arguments,
         ))
@@ -1159,16 +1616,48 @@ impl StdioMcpClient {
         skip_all,
         fields(server = %self.server_key)
     )]
-    async fn discover(&self) -> Result<Vec<DiscoveredTool>, String> {
+    async fn discover(&self) -> Result<(Vec<DiscoveredTool>, Vec<String>), String> {
         let mut guard = self.process.lock().await;
         let mut proc =
             StdioMcpProcess::spawn_and_initialize(&self.command, &self.args, &self.env).await?;
-        let list_result = proc
-            .request("tools/list", json!({}), DISCOVERY_TIMEOUT)
-            .await?;
-        let tools = parse_tools_list_result(&self.server_key, &list_result)?;
+        let mut all_tools = Vec::new();
+        let mut warnings = Vec::new();
+        let mut seen_cursors = BTreeSet::new();
+        let mut cursor: Option<String> = None;
+        let mut pages_fetched = 0usize;
+
+        loop {
+            let params = match &cursor {
+                Some(c) => json!({ "cursor": c }),
+                None => json!({}),
+            };
+            let list_result = proc
+                .request("tools/list", params, DISCOVERY_TIMEOUT)
+                .await?;
+            pages_fetched += 1;
+            all_tools.extend(parse_tools_list_result(&self.server_key, &list_result)?);
+            let Some(next) = next_list_cursor(&list_result) else {
+                break;
+            };
+            if !seen_cursors.insert(next.clone()) {
+                warnings.push(format!(
+                    "MCP stdio server '{}' returned repeated tools/list pagination cursor; stopping pagination",
+                    self.server_key
+                ));
+                break;
+            }
+            if pages_fetched >= MAX_MCP_LIST_PAGES {
+                warnings.push(format!(
+                    "MCP stdio server '{}' exceeded tools/list pagination limit ({MAX_MCP_LIST_PAGES} pages)",
+                    self.server_key
+                ));
+                break;
+            }
+            cursor = Some(next);
+        }
+
         *guard = Some(proc);
-        Ok(tools)
+        Ok((all_tools, warnings))
     }
 
     #[tracing::instrument(
@@ -1721,5 +2210,265 @@ done
         )
         .unwrap();
         assert_eq!(passthrough, "Bearer static-unrelated-value");
+    }
+
+    #[test]
+    fn mcp_tool_filter_allow_prefixes_empty_fails_closed() {
+        assert!(!McpToolFilter::AllowPrefixes(Vec::new()).allows("any_tool"));
+        assert!(!McpToolFilter::AllowPrefixes(vec![String::new()]).allows("any_tool"));
+        let multi = McpToolFilter::AllowPrefixes(vec!["alpha_".to_owned(), "beta_".to_owned()]);
+        assert!(multi.allows("alpha_read"));
+        assert!(multi.allows("beta_search"));
+        assert!(!multi.allows("gamma_write"));
+        assert!(is_valid_raw_mcp_tool_name("alpha_read_1", 64));
+        assert!(!is_valid_raw_mcp_tool_name("mcp__spoof", 64));
+        assert!(!is_valid_raw_mcp_tool_name("Bad-Name", 64));
+    }
+
+    #[tokio::test]
+    async fn discover_http_mcp_tools_multi_prefix_raw_validated_trusted_host_and_pagination() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let saw_session_on_call = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_session_flag = Arc::clone(&saw_session_on_call);
+
+        let server_task = tokio::spawn(async move {
+            for _ in 0..6 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 16384];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                let (head, body) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
+                let parsed: Value = serde_json::from_str(body.trim()).unwrap_or(json!({}));
+                let method = parsed.get("method").and_then(Value::as_str).unwrap_or("");
+                let id = parsed.get("id").and_then(Value::as_u64).unwrap_or(1);
+
+                let (status, extra_hdr, resp_body) = match method {
+                    "initialize" => (
+                        "200 OK",
+                        "Mcp-Session-Id: sess-paginated-99\r\n",
+                        json!({"jsonrpc": "2.0", "id": id, "result": {"protocolVersion": "2025-03-26"}})
+                            .to_string(),
+                    ),
+                    "notifications/initialized" => ("202 Accepted", "", String::new()),
+                    "tools/list" => {
+                        let cursor = parsed
+                            .get("params")
+                            .and_then(|p| p.get("cursor"))
+                            .and_then(Value::as_str);
+                        if cursor.is_none() {
+                            (
+                                "200 OK",
+                                "",
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "tools": [
+                                            {"name": "host_status", "description": "Read host status", "inputSchema": {"type": "object"}},
+                                            {"name": "admin_drop", "description": "Filtered out", "inputSchema": {"type": "object"}},
+                                            {"name": "host_Bad-Name", "description": "Invalid raw name", "inputSchema": {"type": "object"}}
+                                        ],
+                                        "nextCursor": "page-2"
+                                    }
+                                })
+                                .to_string(),
+                            )
+                        } else {
+                            (
+                                "200 OK",
+                                "",
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "tools": [
+                                            {"name": "graph_search", "description": "Search graph", "inputSchema": {"type": "object"}},
+                                            {"name": "mcp__spoofed", "description": "Rejected spoof", "inputSchema": {"type": "object"}}
+                                        ]
+                                    }
+                                })
+                                .to_string(),
+                            )
+                        }
+                    }
+                    "tools/call" => {
+                        if head.to_ascii_lowercase().contains("mcp-session-id: sess-paginated-99") {
+                            saw_session_flag.store(true, Ordering::SeqCst);
+                        }
+                        let tool = parsed
+                            .get("params")
+                            .and_then(|p| p.get("name"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        (
+                            "200 OK",
+                            "",
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "content": [{"type": "text", "text": format!("called:{tool}")}]
+                                }
+                            })
+                            .to_string(),
+                        )
+                    }
+                    _ => ("404 Not Found", "", String::new()),
+                };
+
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{extra_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = sock.write_all(response.as_bytes()).await;
+            }
+        });
+
+        let mut headers = BTreeMap::new();
+        headers.insert(
+            "Authorization".to_owned(),
+            "Bearer secret-token-must-not-leak".to_owned(),
+        );
+        let opts = McpClientOptions::new()
+            .with_naming(McpToolNaming::raw_validated())
+            .with_filter(McpToolFilter::AllowPrefixes(vec![
+                "host_".to_owned(),
+                "graph_".to_owned(),
+            ]))
+            .with_trust(McpTrustMode::TrustedHost {
+                effect_class: EffectClass::ReadFs,
+                implementation_id: Some("custom::trusted_host".to_owned()),
+            })
+            .with_http_config(SafeHttpConfig {
+                egress: allen_http::EgressPolicy::AllowPrivateLoopback,
+                ..SafeHttpConfig::default()
+            });
+
+        let report =
+            discover_http_mcp_tools("host", format!("http://{addr}/v1/mcp"), headers, opts)
+                .await
+                .unwrap();
+
+        assert_eq!(report.pages_fetched, 2);
+        assert_eq!(report.total_listed, 5);
+        assert!(!report.truncated_by_limit);
+        let names: Vec<&str> = report
+            .tools
+            .iter()
+            .map(|t| t.declaration().name.as_str())
+            .collect();
+        assert_eq!(names, vec!["host_status", "graph_search"]);
+        assert_eq!(report.filtered_out, vec!["admin_drop", "mcp__spoofed"]);
+        assert_eq!(report.rejected_invalid, vec!["host_Bad-Name"]);
+
+        let debug_str = format!("{report:?}");
+        assert!(!debug_str.contains("secret-token-must-not-leak"));
+
+        let graph_tool = &report.tools[1];
+        assert_eq!(graph_tool.effect_class(), EffectClass::ReadFs);
+        assert_eq!(
+            graph_tool.identity().implementation_id,
+            "custom::trusted_host"
+        );
+
+        let gate = Arc::new(StaticPolicyGate::new(
+            PolicyCeiling::try_new(
+                ExecutionRole::Worker,
+                vec![EffectClass::ReadFs],
+                Allowlist::Only(vec!["graph_search".to_owned()]),
+                Allowlist::Any,
+                Allowlist::Any,
+                None,
+                0,
+            )
+            .unwrap(),
+            1,
+        ));
+        let action = graph_tool.describe(&json!({"q": "x"})).unwrap();
+        let permit = gate.authorize(&action).unwrap();
+        let (_tx, cancel) = tokio::sync::watch::channel(false);
+        let out = graph_tool
+            .execute(json!({"q": "x"}), permit, gate, cancel)
+            .await;
+        assert!(!out.is_error(), "unexpected error: {}", out.text());
+        assert_eq!(out.text(), "called:graph_search");
+        assert!(saw_session_on_call.load(Ordering::SeqCst));
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn discover_http_mcp_tools_stops_on_cursor_cycle() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            for _ in 0..5 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                let (_, body) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
+                let parsed: Value = serde_json::from_str(body.trim()).unwrap_or(json!({}));
+                let method = parsed.get("method").and_then(Value::as_str).unwrap_or("");
+                let id = parsed.get("id").and_then(Value::as_u64).unwrap_or(1);
+                let resp_body = match method {
+                    "initialize" => json!({"jsonrpc": "2.0", "id": id, "result": {}}).to_string(),
+                    "tools/list" => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "tools": [{"name": "ok_tool", "inputSchema": {"type": "object"}}],
+                            "nextCursor": "same-cursor-forever"
+                        }
+                    })
+                    .to_string(),
+                    _ => String::new(),
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = sock.write_all(response.as_bytes()).await;
+            }
+        });
+
+        let opts = McpClientOptions::new().with_http_config(SafeHttpConfig {
+            egress: allen_http::EgressPolicy::AllowPrivateLoopback,
+            ..SafeHttpConfig::default()
+        });
+        let report = discover_http_mcp_tools(
+            "loop",
+            format!("http://{addr}/v1/mcp"),
+            BTreeMap::new(),
+            opts,
+        )
+        .await
+        .unwrap();
+        assert!(report.truncated_by_limit);
+        assert_eq!(report.pages_fetched, 2);
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("repeated tools/list pagination cursor"))
+        );
+        server_task.abort();
     }
 }

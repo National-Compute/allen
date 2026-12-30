@@ -262,6 +262,143 @@ impl LeaseHeartbeat {
     }
 }
 
+/// Semantic category assigned to a failing tool result by [`SessionRuntime`](crate::SessionRuntime)
+/// when evaluating repeated-failure guidance and [`ToolLoopGuardConfig`].
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolFailureClass {
+    /// Tool failed because of a hard permission, sandbox, credential, workspace-confinement, or
+    /// policy boundary (for example `EPERM`, `EACCES`, `policy denied`, or `outside workspace`).
+    PermissionOrBoundary,
+    /// Tool failed because a referenced file, directory, path, or executable did not exist.
+    NotFound,
+    /// Tool failed because supplied arguments or schema inputs were malformed or incomplete.
+    InvalidInput,
+    /// General runtime, network, or command failure outside the specific classes above.
+    Other,
+}
+
+/// Action taken by [`SessionRuntime`](crate::SessionRuntime) when [`ToolLoopGuardConfig`] trips.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum LoopGuardAction {
+    /// Emit failure-class-accurate hints without stopping or short-circuiting the turn.
+    HintOnly,
+    /// Stop executing further tools and grant one bounded tool-less final synthesis turn
+    /// (`TurnStopReason::CompletedAfterFinalTurn`) summarizing what succeeded and what is blocked.
+    #[default]
+    SoftStopForFinalTurn,
+    /// Terminate the active turn immediately with `TurnStopReason::Cancelled`.
+    CancelTurn,
+}
+
+/// Sliding-window loop-breaker configuration for repeated tool and boundary failures.
+///
+/// Tracks exact duplicate failing calls, consecutive tool errors, and sliding-window counts of
+/// [`ToolFailureClass::PermissionOrBoundary`] denials and same-`(tool, class)` failures across
+/// varied arguments and interleaved zero-exit reconnaissance probes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ToolLoopGuardConfig {
+    /// Number of most recent non-skipped tool results retained in the sliding failure window.
+    /// Values below `1` are clamped to `1`. Defaults to `16`.
+    pub window_size: usize,
+    /// Maximum [`ToolFailureClass::PermissionOrBoundary`] denials permitted within
+    /// [`Self::window_size`] before triggering [`Self::action`]. Defaults to `Some(4)`.
+    pub max_boundary_denials: Option<u32>,
+    /// Maximum failures of the same `(tool_name, ToolFailureClass)` permitted within
+    /// [`Self::window_size`] (even across varied arguments) before triggering [`Self::action`].
+    /// Defaults to `Some(6)`.
+    pub max_same_tool_class_failures: Option<u32>,
+    /// Maximum consecutive tool errors of any class before triggering [`Self::action`].
+    /// Defaults to `Some(8)`.
+    pub max_consecutive_errors: Option<u32>,
+    /// Action taken when any enabled threshold is reached. Defaults to
+    /// [`LoopGuardAction::SoftStopForFinalTurn`].
+    pub action: LoopGuardAction,
+}
+
+impl Default for ToolLoopGuardConfig {
+    fn default() -> Self {
+        Self {
+            window_size: 16,
+            max_boundary_denials: Some(4),
+            max_same_tool_class_failures: Some(6),
+            max_consecutive_errors: Some(8),
+            action: LoopGuardAction::SoftStopForFinalTurn,
+        }
+    }
+}
+
+impl ToolLoopGuardConfig {
+    /// Returns a hint-only configuration that still classifies boundary/class failures and emits
+    /// accurate non-probing guidance without automatically stopping the turn.
+    #[must_use]
+    pub const fn hint_only() -> Self {
+        Self {
+            window_size: 16,
+            max_boundary_denials: None,
+            max_same_tool_class_failures: None,
+            max_consecutive_errors: None,
+            action: LoopGuardAction::HintOnly,
+        }
+    }
+
+    /// Sets [`Self::window_size`].
+    #[must_use]
+    pub const fn with_window_size(mut self, window_size: usize) -> Self {
+        self.window_size = window_size;
+        self
+    }
+
+    /// Sets [`Self::max_boundary_denials`].
+    #[must_use]
+    pub const fn with_max_boundary_denials(mut self, max: Option<u32>) -> Self {
+        self.max_boundary_denials = max;
+        self
+    }
+
+    /// Sets [`Self::max_same_tool_class_failures`].
+    #[must_use]
+    pub const fn with_max_same_tool_class_failures(mut self, max: Option<u32>) -> Self {
+        self.max_same_tool_class_failures = max;
+        self
+    }
+
+    /// Sets [`Self::max_consecutive_errors`].
+    #[must_use]
+    pub const fn with_max_consecutive_errors(mut self, max: Option<u32>) -> Self {
+        self.max_consecutive_errors = max;
+        self
+    }
+
+    /// Sets [`Self::action`].
+    #[must_use]
+    pub const fn with_action(mut self, action: LoopGuardAction) -> Self {
+        self.action = action;
+        self
+    }
+}
+
+/// Controls how [`SessionRuntime`](crate::SessionRuntime) reacts when an `InputBehavior::Steer`
+/// command arrives while a model response is actively streaming.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum SteerInterruptPolicy {
+    /// Let the current model stream settle, skip any unstarted tool calls in its batch, and
+    /// inject the pending steer message before the next model call.
+    #[default]
+    AtToolBoundary,
+    /// Abort the in-flight model stream immediately when a steer arrives, discard the uncommitted
+    /// partial response (emitting [`crate::events::RuntimeEvent::StreamReset`]), flush the steer
+    /// message to durable storage, and begin the redirected model call right away.
+    AbortModelStream,
+}
+
 /// Configuration for periodic idle prompt-cache warming.
 ///
 /// Takes effect only when [`RuntimeOptions::provider_policy`] sets
@@ -428,6 +565,11 @@ pub struct RuntimeOptions {
     /// Usage source label attached to [`UsageMetricSample`](crate::UsageMetricSample)
     /// emissions when [`Self::usage_metrics_sink`] is configured. Defaults to `"session_runtime"`.
     pub telemetry_source_kind: String,
+    /// Sliding-window loop-breaker configuration for repeated tool and boundary failures.
+    pub tool_loop_guard: ToolLoopGuardConfig,
+    /// Policy controlling whether a mid-turn `Steer` waits for the current model stream to settle
+    /// or aborts it immediately for faster redirection on slow providers.
+    pub steer_interrupt_policy: SteerInterruptPolicy,
 }
 
 impl RuntimeOptions {
@@ -469,6 +611,8 @@ impl RuntimeOptions {
             telemetry_user_id: None,
             telemetry_role: "worker".to_owned(),
             telemetry_source_kind: "session_runtime".to_owned(),
+            tool_loop_guard: ToolLoopGuardConfig::default(),
+            steer_interrupt_policy: SteerInterruptPolicy::default(),
         }
     }
 
@@ -676,6 +820,20 @@ impl RuntimeOptions {
     #[must_use]
     pub fn with_telemetry_source_kind(mut self, source_kind: impl Into<String>) -> Self {
         self.telemetry_source_kind = source_kind.into();
+        self
+    }
+
+    /// Configures [`Self::tool_loop_guard`] for boundary-denial and repeated-failure protection.
+    #[must_use]
+    pub const fn with_tool_loop_guard(mut self, guard: ToolLoopGuardConfig) -> Self {
+        self.tool_loop_guard = guard;
+        self
+    }
+
+    /// Sets [`Self::steer_interrupt_policy`] controlling mid-stream steer responsiveness.
+    #[must_use]
+    pub const fn with_steer_interrupt_policy(mut self, policy: SteerInterruptPolicy) -> Self {
+        self.steer_interrupt_policy = policy;
         self
     }
 }

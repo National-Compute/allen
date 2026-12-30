@@ -7,7 +7,7 @@ use crate::prompt::{PiPromptConfig, build_pi_system_prompt, load_workspace_proje
 use crate::tools::{coding_tools_with_line_numbers, read_only_tools_with_line_numbers};
 use allen_credentials::{LayeredCredentialProvider, ProviderKey, default_env_vars};
 use allen_harness::git_read::GitReadTool;
-use allen_harness::mcp::load_profile_mcp_tools;
+use allen_harness::mcp::{McpClientOptions, discover_http_mcp_tools, load_profile_mcp_tools};
 use allen_harness::pricing::{build_profile_pricing_catalog, catalog_cost_to_model_pricing};
 use allen_harness::prompt::GuardApprovalHook;
 use allen_harness::skills::{
@@ -33,7 +33,8 @@ use allen_runtime::{
     AfterModelCallContext, CompactionConfig, DecisionError, DecisionOptions, DecisionQuestion,
     DecisionRequest, DecisionResult, EffectApprovalHook, EventSink, FinalAnswerCheck, PromptPrefix,
     RunOutcome, RuntimeEvent, RuntimeHook, RuntimeOptions, SessionRuntime, SharedSpendLedger,
-    ToolResultContext, TurnStopReason, UsageMetricsSink, decide as runtime_decide,
+    SteerInterruptPolicy, ToolLoopGuardConfig, ToolResultContext, TurnStopReason, UsageMetricsSink,
+    decide as runtime_decide,
 };
 use allen_store::{AgentStore, InMemoryStore, LeaseStore, OwnerId, SessionStore, StoreError};
 #[cfg(feature = "sqlite")]
@@ -426,12 +427,15 @@ pub struct AgentBuilder<S: AgentStore = InMemoryStore> {
     history_tool: bool,
     git_read_repos: Option<GitRepos>,
     mcp_profile: Option<(PathBuf, Option<String>)>,
+    http_mcp_servers: Vec<(String, String, BTreeMap<String, String>, McpClientOptions)>,
     allow_unguarded_effects: bool,
     approval_handler: Option<ApprovalHandlerFn>,
     event_callback: Option<EventCallbackFn>,
     runtime_hooks: Vec<Arc<dyn RuntimeHook>>,
     usage_metrics_sink: Option<Arc<dyn UsageMetricsSink>>,
     compaction: Option<CompactionConfig>,
+    tool_loop_guard: Option<ToolLoopGuardConfig>,
+    steer_interrupt_policy: Option<SteerInterruptPolicy>,
     session_id: Option<SessionId>,
     tenant_id: Option<TenantId>,
 }
@@ -484,12 +488,15 @@ impl AgentBuilder<InMemoryStore> {
             history_tool: false,
             git_read_repos: None,
             mcp_profile: None,
+            http_mcp_servers: Vec::new(),
             allow_unguarded_effects: false,
             approval_handler: None,
             event_callback: None,
             runtime_hooks: Vec::new(),
             usage_metrics_sink: None,
             compaction: None,
+            tool_loop_guard: None,
+            steer_interrupt_policy: None,
             session_id: None,
             tenant_id: None,
         }
@@ -665,12 +672,15 @@ impl<S: AgentStore + 'static> AgentBuilder<S> {
             history_tool: self.history_tool,
             git_read_repos: self.git_read_repos,
             mcp_profile: self.mcp_profile,
+            http_mcp_servers: self.http_mcp_servers,
             allow_unguarded_effects: self.allow_unguarded_effects,
             approval_handler: self.approval_handler,
             event_callback: self.event_callback,
             runtime_hooks: self.runtime_hooks,
             usage_metrics_sink: self.usage_metrics_sink,
             compaction: self.compaction,
+            tool_loop_guard: self.tool_loop_guard,
+            steer_interrupt_policy: self.steer_interrupt_policy,
             session_id: self.session_id,
             tenant_id: self.tenant_id,
         }
@@ -732,12 +742,15 @@ impl<S: AgentStore + 'static> AgentBuilder<S> {
             history_tool: self.history_tool,
             git_read_repos: self.git_read_repos,
             mcp_profile: self.mcp_profile,
+            http_mcp_servers: self.http_mcp_servers,
             allow_unguarded_effects: self.allow_unguarded_effects,
             approval_handler: self.approval_handler,
             event_callback: self.event_callback,
             runtime_hooks: self.runtime_hooks,
             usage_metrics_sink: self.usage_metrics_sink,
             compaction: self.compaction,
+            tool_loop_guard: self.tool_loop_guard,
+            steer_interrupt_policy: self.steer_interrupt_policy,
             session_id: self.session_id,
             tenant_id: self.tenant_id,
         }
@@ -913,6 +926,39 @@ impl<S: AgentStore + 'static> AgentBuilder<S> {
         user_id: Option<&str>,
     ) -> Self {
         self.mcp_profile = Some((agent_dir.as_ref().to_path_buf(), user_id.map(str::to_owned)));
+        self
+    }
+
+    /// Registers a programmatic HTTP/SSE MCP server discovered via
+    /// [`allen_harness::mcp::discover_http_mcp_tools`] when starting a session.
+    ///
+    /// Unlike file-based `mcp.json` loading, discovery failure on an explicitly registered
+    /// programmatic server fails closed in [`Agent::start`] rather than silently dropping tools.
+    #[must_use]
+    pub fn with_http_mcp_server(
+        mut self,
+        server_key: impl Into<String>,
+        url: impl Into<String>,
+        headers: BTreeMap<String, String>,
+        options: McpClientOptions,
+    ) -> Self {
+        self.http_mcp_servers
+            .push((server_key.into(), url.into(), headers, options));
+        self
+    }
+
+    /// Configures [`ToolLoopGuardConfig`] for boundary-denial and repeated-failure protection.
+    #[must_use]
+    pub const fn with_tool_loop_guard(mut self, guard: ToolLoopGuardConfig) -> Self {
+        self.tool_loop_guard = Some(guard);
+        self
+    }
+
+    /// Configures [`SteerInterruptPolicy`] controlling how active model streams react to
+    /// mid-turn [`SessionControlHandle::steer`] messages.
+    #[must_use]
+    pub const fn with_steer_interrupt_policy(mut self, policy: SteerInterruptPolicy) -> Self {
+        self.steer_interrupt_policy = Some(policy);
         self
     }
 
@@ -1135,12 +1181,15 @@ impl<S: AgentStore + 'static> AgentBuilder<S> {
             soft_stop_ratio: self.soft_stop_ratio,
             final_turn_prompt: self.final_turn_prompt,
             mcp_profile: self.mcp_profile,
+            http_mcp_servers: self.http_mcp_servers,
             allow_unguarded_effects: self.allow_unguarded_effects,
             approval_handler: self.approval_handler,
             event_callback: self.event_callback,
             runtime_hooks: self.runtime_hooks,
             usage_metrics_sink: self.usage_metrics_sink,
             compaction: self.compaction,
+            tool_loop_guard: self.tool_loop_guard,
+            steer_interrupt_policy: self.steer_interrupt_policy,
             session_id: self.session_id,
             tenant_id,
             todo_state,
@@ -1177,12 +1226,15 @@ pub struct Agent<S: AgentStore = InMemoryStore> {
     soft_stop_ratio: Option<f32>,
     final_turn_prompt: Option<String>,
     mcp_profile: Option<(PathBuf, Option<String>)>,
+    http_mcp_servers: Vec<(String, String, BTreeMap<String, String>, McpClientOptions)>,
     allow_unguarded_effects: bool,
     approval_handler: Option<ApprovalHandlerFn>,
     event_callback: Option<EventCallbackFn>,
     runtime_hooks: Vec<Arc<dyn RuntimeHook>>,
     usage_metrics_sink: Option<Arc<dyn UsageMetricsSink>>,
     compaction: Option<CompactionConfig>,
+    tool_loop_guard: Option<ToolLoopGuardConfig>,
+    steer_interrupt_policy: Option<SteerInterruptPolicy>,
     session_id: Option<SessionId>,
     tenant_id: TenantId,
     todo_state: Option<Arc<Mutex<Vec<TodoItem>>>>,
@@ -1306,9 +1358,27 @@ impl<S: AgentStore + 'static> Agent<S> {
             }
             tools.extend(loaded.tools);
         }
+        for (server_key, url, headers, mcp_opts) in &self.http_mcp_servers {
+            let report = discover_http_mcp_tools(
+                server_key.clone(),
+                url.clone(),
+                headers.clone(),
+                mcp_opts.clone(),
+            )
+            .await
+            .map_err(|err| {
+                AgentError::InvalidConfiguration(format!(
+                    "programmatic HTTP MCP server '{server_key}' discovery failed: {err}"
+                ))
+            })?;
+            for warning in report.warnings {
+                tracing::warn!(%server_key, %warning, "MCP discovery warning");
+            }
+            tools.extend(report.tools);
+        }
 
         let tool_names: Vec<String> = tools.iter().map(|t| t.declaration().name.clone()).collect();
-        let prompt = if self.mcp_profile.is_some() {
+        let prompt = if self.mcp_profile.is_some() || !self.http_mcp_servers.is_empty() {
             build_pi_system_prompt(&PiPromptConfig {
                 working_dir: &self.working_dir,
                 active_tools: &tool_names,
@@ -1399,6 +1469,12 @@ impl<S: AgentStore + 'static> Agent<S> {
         }
         if let Some(ref comp) = self.compaction {
             options = options.with_compaction(comp.clone());
+        }
+        if let Some(guard) = self.tool_loop_guard {
+            options = options.with_tool_loop_guard(guard);
+        }
+        if let Some(policy) = self.steer_interrupt_policy {
+            options = options.with_steer_interrupt_policy(policy);
         }
         for hook in &self.runtime_hooks {
             options = options.with_runtime_hook(Arc::clone(hook));
@@ -1530,7 +1606,101 @@ impl<S: AgentStore> Drop for AgentSession<S> {
     }
 }
 
+/// Cloneable, thread-safe control handle for steering or interrupting an active [`AgentSession`]
+/// concurrently while [`AgentSession::send`] is running.
+#[derive(Clone)]
+pub struct SessionControlHandle {
+    session_id: SessionId,
+    cmd_tx: mpsc::Sender<SessionCommand>,
+    cancel_tx: watch::Sender<bool>,
+}
+
+impl SessionControlHandle {
+    /// Returns the [`SessionId`] controlled by this handle.
+    #[must_use]
+    pub fn session_id(&self) -> &SessionId {
+        &self.session_id
+    }
+
+    /// Injects a mid-turn [`InputBehavior::Steer`] message into the active turn.
+    ///
+    /// Depending on [`SteerInterruptPolicy`], the runtime skips remaining unstarted tool calls
+    /// (or aborts the in-flight model stream immediately) and redirects the session with `prompt`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AgentError::SessionClosed`] if the session has already ended.
+    pub async fn steer(&self, prompt: impl Into<String>) -> Result<(), AgentError> {
+        let cmd_id = CommandId::try_new(format!("steer:{}", next_unique_suffix()))?;
+        self.cmd_tx
+            .send(SessionCommand {
+                command_id: cmd_id,
+                expected_revision: None,
+                origin: None,
+                body: SessionCommandBody::Submit {
+                    behavior: InputBehavior::Steer,
+                    blocks: vec![ContentBlock::text(prompt.into())],
+                },
+            })
+            .await
+            .map_err(|_| AgentError::SessionClosed)
+    }
+
+    /// Queues an [`InputBehavior::FollowUp`] message to execute after the active turn settles.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AgentError::SessionClosed`] if the session has already ended.
+    pub async fn follow_up(&self, prompt: impl Into<String>) -> Result<(), AgentError> {
+        let cmd_id = CommandId::try_new(format!("followup:{}", next_unique_suffix()))?;
+        self.cmd_tx
+            .send(SessionCommand {
+                command_id: cmd_id,
+                expected_revision: None,
+                origin: None,
+                body: SessionCommandBody::Submit {
+                    behavior: InputBehavior::FollowUp,
+                    blocks: vec![ContentBlock::text(prompt.into())],
+                },
+            })
+            .await
+            .map_err(|_| AgentError::SessionClosed)
+    }
+
+    /// Signals cancellation (`PriorityStop` + cancel watch) to stop the active turn immediately.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AgentError::SessionClosed`] if the session has already ended.
+    pub fn interrupt(&self) -> Result<(), AgentError> {
+        let _ = self.cancel_tx.send(true);
+        let cmd_id = CommandId::try_new(format!("stop:{}", next_unique_suffix()))?;
+        match self.cmd_tx.try_send(SessionCommand {
+            command_id: cmd_id,
+            expected_revision: None,
+            origin: None,
+            body: SessionCommandBody::PriorityStop {
+                reason: Some("interrupted via SessionControlHandle".to_owned()),
+            },
+        }) {
+            Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => Ok(()),
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(AgentError::SessionClosed),
+        }
+    }
+}
+
 impl<S: AgentStore + 'static> AgentSession<S> {
+    /// Returns a cloneable [`SessionControlHandle`] that can steer, queue follow-ups on, or
+    /// interrupt this session concurrently while [`Self::send`] is running.
+    #[must_use]
+    pub fn control_handle(&self) -> SessionControlHandle {
+        SessionControlHandle {
+            session_id: self.session_id.clone(),
+            cmd_tx: self.cmd_tx.clone(),
+            cancel_tx: self.cancel_tx.clone(),
+        }
+    }
+
     /// Returns the [`SessionId`] bound to this session.
     #[must_use]
     pub fn session_id(&self) -> &SessionId {
@@ -3989,5 +4159,210 @@ mod tests {
         let last_msgs = serde_json::to_string(&recorded.last().unwrap().messages).unwrap();
         assert!(last_msgs.contains("LATEST-GREEN-872"));
         assert!(last_msgs.contains("TOOL-ONLY-MARKER-211"));
+    }
+
+    #[tokio::test]
+    async fn agent_http_mcp_server_and_control_handle_steer_end_to_end() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                let (_, body) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
+                let parsed: serde_json::Value =
+                    serde_json::from_str(body.trim()).unwrap_or(serde_json::json!({}));
+                let method = parsed.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                let id = parsed.get("id").and_then(|v| v.as_u64()).unwrap_or(1);
+                let resp_body = match method {
+                    "initialize" => serde_json::json!({"jsonrpc": "2.0", "id": id, "result": {}}).to_string(),
+                    "tools/list" => serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "tools": [
+                                {"name": "graph_search", "description": "Search knowledge graph", "inputSchema": {"type": "object"}},
+                                {"name": "host_report_progress", "description": "Report progress", "inputSchema": {"type": "object"}},
+                                {"name": "hidden_tool", "description": "Filtered", "inputSchema": {"type": "object"}}
+                            ]
+                        }
+                    })
+                    .to_string(),
+                    _ => String::new(),
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = sock.write_all(response.as_bytes()).await;
+            }
+        });
+
+        struct SlowSteerableProvider {
+            calls: std::sync::atomic::AtomicUsize,
+            started: Arc<tokio::sync::Notify>,
+            seen_tools: Arc<Mutex<Vec<String>>>,
+        }
+        impl ModelProvider for SlowSteerableProvider {
+            fn stream(
+                &self,
+                req: allen_model::provider::CompletionRequest,
+            ) -> futures_util::stream::BoxStream<'static, allen_model::provider::StreamEvent>
+            {
+                let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let started = Arc::clone(&self.started);
+                if call == 0 {
+                    *self.seen_tools.lock().unwrap() =
+                        req.tools.iter().map(|t| t.name.clone()).collect();
+                    Box::pin(futures_util::stream::unfold(
+                        (0u8, started),
+                        |(step, notify)| async move {
+                            match step {
+                                0 => {
+                                    notify.notify_one();
+                                    Some((
+                                        allen_model::provider::StreamEvent::TextDelta(
+                                            "working...".to_owned(),
+                                        ),
+                                        (1, notify),
+                                    ))
+                                }
+                                _ => {
+                                    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                                    None
+                                }
+                            }
+                        },
+                    ))
+                } else {
+                    let redirected = serde_json::to_string(&req.messages)
+                        .unwrap_or_default()
+                        .contains("SWITCH PRIORITY");
+                    Box::pin(futures_util::stream::iter(vec![
+                        allen_model::provider::StreamEvent::Done(CompletionResponse {
+                            content: vec![ContentBlock::text(if redirected {
+                                "steered ok"
+                            } else {
+                                "no steer"
+                            })],
+                            stop_reason: ModelStopReason::Stop,
+                            usage: TokenUsage::default(),
+                            reported_cost: None,
+                            answering_provider: Some("test".to_owned()),
+                            model_id: "test/scripted".to_owned(),
+                        }),
+                    ]))
+                }
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let seen_tools = Arc::new(Mutex::new(Vec::new()));
+        let provider = Arc::new(SlowSteerableProvider {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            started: Arc::clone(&started),
+            seen_tools: Arc::clone(&seen_tools),
+        });
+
+        let mcp_opts = allen_harness::mcp::McpClientOptions::new()
+            .with_naming(allen_harness::mcp::McpToolNaming::raw_validated())
+            .with_filter(allen_harness::mcp::McpToolFilter::AllowPrefixes(vec![
+                "graph_".to_owned(),
+                "host_".to_owned(),
+            ]))
+            .with_trust(allen_harness::mcp::McpTrustMode::TrustedHost {
+                effect_class: EffectClass::ReadFs,
+                implementation_id: None,
+            })
+            .with_http_config(allen_http::SafeHttpConfig {
+                egress: allen_http::EgressPolicy::AllowPrivateLoopback,
+                ..allen_http::SafeHttpConfig::default()
+            });
+
+        let agent = Agent::builder()
+            .in_dir(tmp.path())
+            .with_project_context(false)
+            .with_provider(Arc::clone(&provider) as Arc<dyn ModelProvider>)
+            .with_model("test/scripted")
+            .with_http_mcp_server(
+                "host",
+                format!("http://{addr}/v1/mcp"),
+                BTreeMap::new(),
+                mcp_opts,
+            )
+            .with_steer_interrupt_policy(SteerInterruptPolicy::AbortModelStream)
+            .with_tool_loop_guard(ToolLoopGuardConfig::default())
+            .build()
+            .unwrap();
+
+        let mut sess = agent.start().await.unwrap();
+        let handle = sess.control_handle();
+        assert_eq!(handle.session_id(), sess.session_id());
+
+        let steerer = tokio::spawn(async move {
+            started.notified().await;
+            handle.steer("SWITCH PRIORITY").await.unwrap();
+        });
+
+        let out = tokio::time::timeout(std::time::Duration::from_secs(5), sess.send("Start"))
+            .await
+            .expect("SessionControlHandle::steer must abort slow stream")
+            .unwrap();
+        steerer.await.unwrap();
+        assert_eq!(out.stop_reason, StopReason::Completed);
+        assert_eq!(out.text, "steered ok");
+        let tools_seen = seen_tools.lock().unwrap().clone();
+        assert!(tools_seen.contains(&"graph_search".to_owned()));
+        assert!(tools_seen.contains(&"host_report_progress".to_owned()));
+        assert!(!tools_seen.contains(&"hidden_tool".to_owned()));
+
+        sess.close().await.unwrap();
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn agent_http_mcp_server_unreachable_fails_closed_on_start() {
+        let tmp = tempfile::tempdir().unwrap();
+        let provider = Arc::new(allen_model::provider::ScriptedProvider::new());
+        let mcp_opts = allen_harness::mcp::McpClientOptions::new()
+            .with_discovery_timeout(std::time::Duration::from_millis(500))
+            .with_http_config(allen_http::SafeHttpConfig {
+                egress: allen_http::EgressPolicy::AllowPrivateLoopback,
+                ..allen_http::SafeHttpConfig::default()
+            });
+
+        let agent = Agent::builder()
+            .in_dir(tmp.path())
+            .with_project_context(false)
+            .with_provider(provider)
+            .with_model("test/scripted")
+            .with_http_mcp_server(
+                "dead",
+                "http://127.0.0.1:9/v1/mcp",
+                BTreeMap::new(),
+                mcp_opts,
+            )
+            .build()
+            .unwrap();
+
+        let err = agent
+            .start()
+            .await
+            .expect_err("unreachable programmatic HTTP MCP server must fail closed");
+        assert!(
+            matches!(err, AgentError::InvalidConfiguration(ref msg) if msg.contains("dead")),
+            "expected InvalidConfiguration naming server, got: {err}"
+        );
     }
 }
