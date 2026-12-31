@@ -713,7 +713,13 @@ impl<S: AgentStore + 'static> SessionRuntime<S> {
                         .map_or(TerminalRunStatus::Completed, |o| {
                             terminal_status_for_stop_reason(o.stop_reason)
                         });
-                    self.store.finish_run(&lease, final_status, None).await?;
+                    let summary_code = state
+                        .last_outcome
+                        .as_ref()
+                        .map(|outcome| outcome.stop_reason.as_str());
+                    self.store
+                        .finish_run(&lease, final_status, summary_code)
+                        .await?;
                     self.emit_lifecycle(&state);
                     self.events.emit(RuntimeEvent::CommandSettled {
                         command_id: cmd.command_id,

@@ -18,3 +18,10 @@ Local single-node SQLite backend implementing [`allen-store::AgentStore`](https:
 ```sh
 cargo test -p allen-store-sqlite --all-features
 ```
+
+The optional `ChildJobStore` implementation uses the same native run and
+session tables. Migration 0002 adds scoped terminal-result receipts with
+wake reservation and acknowledgment; creation, settlement, cancellation and
+receipt mutations use atomic transactions. This is only used by explicit
+child coordinators, and does not start a worker service or replay ambiguous
+in-flight inference.

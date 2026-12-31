@@ -495,7 +495,7 @@ impl ToolFailureTracker {
 pub(super) const UNTRUSTED_TAINT_CUSTOM_TYPE: &str = "allen:untrusted_taint:v1";
 
 pub(super) fn is_untrusted_source_tool(tool_name: &str, effect: Option<EffectClass>) -> bool {
-    matches!(tool_name, "web_fetch" | "web_search")
+    matches!(tool_name, "web_fetch" | "web_search" | "child_result")
         || tool_name.starts_with("mcp__")
         || matches!(effect, Some(EffectClass::NetworkRead))
 }

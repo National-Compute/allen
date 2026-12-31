@@ -1,0 +1,1112 @@
+//! Native child orchestration conformance through the conversational SDK.
+#![cfg(feature = "sqlite")]
+
+use allen_agent::prelude::*;
+use allen_agent::queued_children::{ChildAssignment, ReadOnlyChildConfig, ReadOnlyChildQueue};
+use allen_model::provider::{
+    CompletionRequest, CompletionResponse, ScriptedProvider, StopReason as ModelStop, StreamEvent,
+};
+use allen_policy::policy::{
+    Allowlist, EffectClass, ExecutionRole, PolicyCeiling, StaticPolicyGate,
+};
+use allen_store::{
+    AgentStore, ChildJobSpec, ChildJobStore, OwnerId, SessionStore, StoreError, TerminalRunStatus,
+};
+use allen_store_sqlite::{SqliteAgentStore, SqliteStoreConfig};
+use allen_types::ids::{EntryId, RunId};
+use allen_types::money::TokenUsage;
+use allen_types::session::{ContentBlock, RunStatus};
+use allen_types::text::sha256_hex;
+use futures_util::{StreamExt, stream::BoxStream};
+use serde_json::json;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+use tokio::sync::{Semaphore, watch};
+
+const MODEL: &str = "claude-sonnet-4-5";
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+fn response(content: Vec<ContentBlock>, stop_reason: ModelStop) -> CompletionResponse {
+    CompletionResponse {
+        content,
+        stop_reason,
+        usage: TokenUsage::default(),
+        reported_cost: None,
+        answering_provider: Some("anthropic".into()),
+        model_id: MODEL.into(),
+    }
+}
+fn config() -> Result<ReadOnlyChildConfig> {
+    Ok(ReadOnlyChildConfig {
+        tenant_id: TenantId::try_new("test-tenant")?,
+        parent_session_id: SessionId::try_new("test-parent")?,
+        parent_ceiling: PolicyCeiling::try_new(
+            ExecutionRole::Manager,
+            vec![EffectClass::Delegate],
+            Allowlist::Only(vec!["submit_child".into()]),
+            Allowlist::deny_all(),
+            Allowlist::deny_all(),
+            Some(MicroUsd::try_from_micros(1_000_000)?),
+            1,
+        )?,
+        model_id: MODEL.into(),
+        protocol: WireProtocol::AnthropicMessages,
+        provider_policy: ProviderPolicy::default(),
+        workers: 3,
+        max_outstanding: 4,
+        profile_id: "default".into(),
+        child_role: ExecutionRole::Reviewer,
+        thinking_level: ThinkingLevel::Off,
+        max_output_tokens: std::num::NonZeroU32::new(1024).expect("nonzero"),
+        hard_token_cap: None,
+        child_max_spend: MicroUsd::try_from_micros(1_000_000)?,
+    })
+}
+fn assignment(key: &str) -> ChildAssignment {
+    ChildAssignment {
+        key: key.into(),
+        prompt: format!("Investigate {key}"),
+    }
+}
+fn spec(key: &str) -> Result<ChildJobSpec> {
+    let c = config()?;
+    Ok(ChildJobSpec {
+        tenant_id: c.tenant_id,
+        parent_session_id: c.parent_session_id,
+        child_session_id: SessionId::try_new(format!("child-{key}"))?,
+        run_id: RunId::try_new(format!("run-{key}"))?,
+        descriptor_entry_id: EntryId::try_new(format!("entry-{key}"))?,
+        descriptor: json!({"task":key}),
+        max_outstanding: 2,
+        profile_id: "default".into(),
+    })
+}
+async fn store_conformance(store: impl AgentStore + ChildJobStore) -> Result<()> {
+    let a = spec("a")?;
+    let b = spec("b")?;
+    let c = spec("c")?;
+    assert!(
+        store.enqueue_child(&a).await.is_err(),
+        "missing parent must not create anything"
+    );
+    store
+        .create_session(&a.tenant_id, &a.parent_session_id, None)
+        .await?;
+    let other = TenantId::try_new("other")?;
+    let foreign = ChildJobSpec {
+        tenant_id: other.clone(),
+        ..a.clone()
+    };
+    assert!(matches!(
+        store.enqueue_child(&foreign).await,
+        Err(StoreError::TenantMismatch)
+    ));
+    let (one, two) = tokio::join!(store.enqueue_child(&a), store.enqueue_child(&a));
+    assert_eq!(one?, two?);
+    let mut conflict = a.clone();
+    conflict.descriptor = json!({"changed":true});
+    assert!(store.enqueue_child(&conflict).await.is_err());
+    let mut collision = b.clone();
+    collision.descriptor_entry_id = a.descriptor_entry_id.clone();
+    assert!(store.enqueue_child(&collision).await.is_err());
+    assert!(
+        store
+            .load_branch(&b.tenant_id, &b.child_session_id, None)
+            .await
+            .is_err(),
+        "collision left partial child"
+    );
+    store.enqueue_child(&b).await?;
+    assert!(store.enqueue_child(&c).await.is_err(), "backpressure");
+    assert!(
+        store
+            .load_branch(&c.tenant_id, &c.child_session_id, None)
+            .await
+            .is_err()
+    );
+    assert!(
+        store
+            .child_job(&other, &a.parent_session_id, &a.run_id)
+            .await
+            .is_err()
+    );
+    assert!(
+        store
+            .child_job(&a.tenant_id, &SessionId::try_new("wrong")?, &a.run_id)
+            .await
+            .is_err()
+    );
+    let first = store
+        .list_child_jobs(&a.tenant_id, &a.parent_session_id, None, 1)
+        .await?;
+    let second = store
+        .list_child_jobs(
+            &a.tenant_id,
+            &a.parent_session_id,
+            Some(&first[0].spec.run_id),
+            1,
+        )
+        .await?;
+    assert_ne!(first[0].spec.run_id, second[0].spec.run_id);
+    assert!(
+        store
+            .list_child_jobs(&a.tenant_id, &a.parent_session_id, None, 0)
+            .await
+            .is_err()
+    );
+    let owner = OwnerId::try_new("test-worker")?;
+    assert!(
+        store
+            .acquire_session_lease(
+                &a.tenant_id,
+                &a.child_session_id,
+                &owner,
+                Duration::from_secs(60)
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        store
+            .enqueue_run(
+                &a.tenant_id,
+                &a.child_session_id,
+                &RunId::try_new("duplicate-run")?,
+                &a.pool_name()?
+            )
+            .await
+            .is_err()
+    );
+    let cancelled = store
+        .cancel_queued_child(&a.tenant_id, &a.parent_session_id, &a.run_id)
+        .await?;
+    assert_eq!(cancelled.status, RunStatus::Cancelled);
+    assert_eq!(
+        cancelled,
+        store
+            .cancel_queued_child(&a.tenant_id, &a.parent_session_id, &a.run_id)
+            .await?
+    );
+    store.enqueue_child(&c).await?;
+    let old = store
+        .claim_queued_run(&owner, &a.pool_name()?, Duration::from_millis(1))
+        .await?
+        .expect("queued");
+    assert_ne!(old.run_id(), &a.run_id);
+    assert!(
+        store
+            .cancel_queued_child(&a.tenant_id, &a.parent_session_id, old.run_id())
+            .await
+            .is_err()
+    );
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    let new = store
+        .reclaim_expired_run(
+            &OwnerId::try_new("other-worker")?,
+            &a.pool_name()?,
+            Duration::from_secs(60),
+        )
+        .await?
+        .expect("expired");
+    assert_eq!(new.run_id(), old.run_id());
+    assert!(matches!(
+        store
+            .finish_run(&old, TerminalRunStatus::Completed, None)
+            .await,
+        Err(StoreError::StaleFence { .. })
+    ));
+    store
+        .finish_run(&new, TerminalRunStatus::Parked, Some("uncertain"))
+        .await?;
+    let last = store
+        .claim_queued_run(&owner, &a.pool_name()?, Duration::from_secs(60))
+        .await?
+        .expect("remaining");
+    assert_ne!(last.run_id(), old.run_id());
+    store
+        .finish_run(&last, TerminalRunStatus::Completed, Some("fixture"))
+        .await?;
+    assert!(
+        store
+            .claim_queued_run(&owner, &a.pool_name()?, Duration::from_secs(60))
+            .await?
+            .is_none()
+    );
+    Ok(())
+}
+#[tokio::test]
+async fn memory_atomic_child_conformance() -> Result<()> {
+    store_conformance(InMemoryStore::new()).await
+}
+#[tokio::test]
+async fn sqlite_atomic_child_conformance() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    store_conformance(
+        SqliteAgentStore::connect_and_migrate(SqliteStoreConfig::try_new(
+            dir.path().join("test.sqlite"),
+        )?)
+        .await?,
+    )
+    .await
+}
+
+struct Active(Arc<AtomicUsize>);
+impl Drop for Active {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+struct Delayed {
+    inner: Arc<ScriptedProvider>,
+    active: Arc<AtomicUsize>,
+    peak: Arc<AtomicUsize>,
+}
+impl ModelProvider for Delayed {
+    fn stream(&self, req: CompletionRequest) -> BoxStream<'static, StreamEvent> {
+        let count = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+        self.peak.fetch_max(count, Ordering::SeqCst);
+        let guard = Active(Arc::clone(&self.active));
+        let inner = self.inner.stream(req);
+        Box::pin(futures_util::stream::unfold(
+            (inner, Some(guard), true),
+            |(mut stream, guard, first)| async move {
+                if first {
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                }
+                stream
+                    .next()
+                    .await
+                    .map(|event| (event, (stream, guard, false)))
+            },
+        ))
+    }
+}
+#[tokio::test]
+async fn native_parent_tool_rolling_three_slots_exact_result_and_restart() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("queue.sqlite");
+    let store =
+        Arc::new(SqliteAgentStore::connect_and_migrate(SqliteStoreConfig::try_new(&db)?).await?);
+    let c = config()?;
+    let provider = Arc::new(ScriptedProvider::new());
+    for key in ["a", "b", "c", "d"] {
+        provider.push_response(response(
+            vec![ContentBlock::text(format!("result {key}"))],
+            ModelStop::Stop,
+        ));
+    }
+    let active = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let delayed = Arc::new(Delayed {
+        inner: Arc::clone(&provider),
+        active: Arc::clone(&active),
+        peak: Arc::clone(&peak),
+    });
+    let ledger = Arc::new(SharedSpendLedger::new());
+    let admission = Arc::new(Semaphore::new(3));
+    let q = Arc::new(ReadOnlyChildQueue::new(
+        Arc::clone(&store),
+        c.clone(),
+        delayed,
+        Arc::clone(&ledger),
+        Arc::clone(&admission),
+    )?);
+    let pp = Arc::new(ScriptedProvider::new());
+    for key in ["a", "b", "c", "d"] {
+        pp.push_response(response(
+            vec![ContentBlock::ToolCall {
+                id: format!("submit-{key}"),
+                name: "submit_child".into(),
+                arguments: json!({"key":key,"prompt":format!("Investigate {key}")}),
+            }],
+            ModelStop::ToolUse,
+        ));
+    }
+    pp.push_response(response(
+        vec![ContentBlock::text("Four jobs recorded.")],
+        ModelStop::Stop,
+    ));
+    pp.push_response(response(
+        vec![ContentBlock::text("Still responsive.")],
+        ModelStop::Stop,
+    ));
+    let parent = Agent::builder()
+        .in_dir(dir.path())
+        .with_store(Arc::clone(&store))
+        .with_tenant_id(c.tenant_id.clone())
+        .with_session_id(c.parent_session_id.clone())
+        .with_model(format!("anthropic/{MODEL}"))
+        .with_provider(pp)
+        .with_policy_gate(Arc::new(StaticPolicyGate::new(c.parent_ceiling.clone(), 1)))
+        .with_shared_spend_ledger(Arc::clone(&ledger))
+        .with_tool(q.submission_tool())
+        .build()?;
+    let mut session = parent.start().await?;
+    let out = session.send("Queue jobs.").await?;
+    assert_eq!(out.text, "Four jobs recorded.");
+    assert_eq!(out.tool_calls.len(), 4);
+    assert!(out.tool_calls.iter().all(|r| !r.is_error));
+    assert_eq!(q.list(None, 10).await?.len(), 4);
+    let mut jobs = tokio::task::JoinSet::new();
+    for i in 0..3 {
+        let q = Arc::clone(&q);
+        jobs.spawn(async move {
+            let (_tx, rx) = watch::channel(false);
+            q.run_next(&OwnerId::try_new(format!("w-{i}")).expect("owner"), rx)
+                .await
+        });
+    }
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while active.load(Ordering::SeqCst) < 3 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    let (_tx, rx) = watch::channel(false);
+    assert!(
+        q.run_next(&OwnerId::try_new("fourth")?, rx)
+            .await?
+            .is_none(),
+        "capacity"
+    );
+    assert_eq!(
+        session.send("Can we keep chatting?").await?.text,
+        "Still responsive."
+    );
+    assert!(jobs.join_next().await.expect("job")??.is_some());
+    // Immediately refill a freed slot, not a batch barrier.
+    let q2 = Arc::clone(&q);
+    jobs.spawn(async move {
+        let (_tx, rx) = watch::channel(false);
+        q2.run_next(&OwnerId::try_new("refill").expect("owner"), rx)
+            .await
+    });
+    while let Some(result) = jobs.join_next().await {
+        assert!(result??.is_some());
+    }
+    assert_eq!(peak.load(Ordering::SeqCst), 3);
+    assert_eq!(provider.recorded_requests().len(), 4);
+    assert!(
+        provider
+            .recorded_requests()
+            .iter()
+            .all(|r| r.tools.is_empty() && r.policy == c.provider_policy)
+    );
+    for job in q.list(None, 10).await? {
+        let result = q.result(&job.spec.run_id).await?;
+        assert_eq!(result.text_sha256, sha256_hex(result.preview.as_bytes()));
+        assert!(!result.truncated);
+    }
+    session.close().await?;
+    drop(parent);
+    drop(q);
+    drop(store);
+    let store =
+        Arc::new(SqliteAgentStore::connect_and_migrate(SqliteStoreConfig::try_new(&db)?).await?);
+    let q = ReadOnlyChildQueue::new(store, c, provider, ledger, admission)?;
+    let prior = q.submit(assignment("a")).await?;
+    assert_eq!(prior.status, RunStatus::Completed);
+    assert!(
+        q.result(&prior.spec.run_id)
+            .await?
+            .preview
+            .starts_with("result ")
+    );
+    assert!(
+        q.submit(ChildAssignment {
+            key: "a".into(),
+            prompt: "different".into()
+        })
+        .await
+        .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancellation_policy_and_result_gates() -> Result<()> {
+    let store = Arc::new(InMemoryStore::new());
+    let mut c = config()?;
+    store
+        .create_session(&c.tenant_id, &c.parent_session_id, None)
+        .await?;
+    let provider = Arc::new(ScriptedProvider::new());
+    let ledger = Arc::new(SharedSpendLedger::new());
+    let admit = Arc::new(Semaphore::new(3));
+    let mut denied = c.clone();
+    denied.parent_ceiling.max_depth = 0;
+    assert!(
+        ReadOnlyChildQueue::new(
+            Arc::clone(&store),
+            denied,
+            provider.clone(),
+            ledger.clone(),
+            admit.clone()
+        )
+        .is_err()
+    );
+    let queue = ReadOnlyChildQueue::new(
+        Arc::clone(&store),
+        c.clone(),
+        provider.clone(),
+        ledger.clone(),
+        admit.clone(),
+    )?;
+    let a = queue.submit(assignment("cancel")).await?;
+    assert_eq!(
+        queue.cancel_queued(&a.spec.run_id).await?.status,
+        RunStatus::Cancelled
+    );
+    let (_tx, rx) = watch::channel(false);
+    assert!(
+        queue
+            .run_next(&OwnerId::try_new("w")?, rx.clone())
+            .await?
+            .is_none()
+    );
+    assert!(queue.result(&a.spec.run_id).await.is_err());
+    let b = queue.submit(assignment("policy")).await?;
+    c.provider_policy.zero_data_retention = true;
+    let changed = ReadOnlyChildQueue::new(
+        Arc::clone(&store),
+        c,
+        provider.clone(),
+        ledger.clone(),
+        admit.clone(),
+    )?;
+    assert!(
+        changed
+            .run_next(&OwnerId::try_new("changed")?, rx.clone())
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        changed.status(&b.spec.run_id).await?.status,
+        RunStatus::Parked
+    );
+    assert!(changed.result(&b.spec.run_id).await.is_err());
+    assert!(provider.recorded_requests().is_empty());
+    let bad = queue.submit(assignment("provider-fails")).await?;
+    queue.run_next(&OwnerId::try_new("w")?, rx).await?;
+    assert!(queue.result(&bad.spec.run_id).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn durable_outbox_peer_wake_receipt_and_idempotent_ack() -> Result<()> {
+    use allen_store::CommandStore;
+    use allen_types::lifecycle::CommandSettlement;
+    use allen_types::session::{MessageOrigin, SessionEntryPayload};
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("wake.sqlite");
+    let store =
+        Arc::new(SqliteAgentStore::connect_and_migrate(SqliteStoreConfig::try_new(&db)?).await?);
+    let c = config()?;
+    let child = Arc::new(ScriptedProvider::new());
+    child.push_response(response(
+        vec![ContentBlock::text("Evidence only: child one")],
+        ModelStop::Stop,
+    ));
+    child.push_response(response(
+        vec![ContentBlock::text("Evidence only: child two")],
+        ModelStop::Stop,
+    ));
+    let ledger = Arc::new(SharedSpendLedger::new());
+    let q = Arc::new(ReadOnlyChildQueue::new(
+        Arc::clone(&store),
+        c.clone(),
+        child.clone(),
+        ledger.clone(),
+        Arc::new(Semaphore::new(3)),
+    )?);
+    let parent_provider = Arc::new(ScriptedProvider::new());
+    let parent = Agent::builder()
+        .in_dir(dir.path())
+        .with_store(store.clone())
+        .with_tenant_id(c.tenant_id.clone())
+        .with_session_id(c.parent_session_id.clone())
+        .with_model(format!("anthropic/{MODEL}"))
+        .with_provider(parent_provider.clone())
+        .with_policy_gate(Arc::new(StaticPolicyGate::new(c.parent_ceiling.clone(), 1)))
+        .with_shared_spend_ledger(ledger.clone())
+        .build()?;
+    let mut session = parent.start().await?;
+    q.submit(assignment("wake-one")).await?;
+    q.submit(assignment("wake-two")).await?;
+    let owner = OwnerId::try_new("worker")?;
+    let (_tx, rx) = watch::channel(false);
+    q.run_next(&owner, rx.clone()).await?;
+    q.run_next(&owner, rx).await?;
+    let events = q.events(None, 10).await?;
+    assert_eq!(events.len(), 2);
+    assert!(events[0].sequence < events[1].sequence);
+    assert_eq!(
+        q.events(Some(events[0].sequence), 1).await?,
+        vec![events[1].clone()]
+    );
+    let first = &events[0];
+    let second = &events[1];
+    let wake = q.prepare_wake(first.sequence, &first.run_id).await?;
+    let id = wake.command_id().clone();
+    assert!(q.prepare_wake(first.sequence, &first.run_id).await.is_err());
+    assert!(
+        q.prepare_wake(second.sequence, &second.run_id)
+            .await
+            .is_err()
+    );
+    assert!(q.acknowledge(first.sequence, &first.run_id).await.is_err());
+    assert!(
+        q.acknowledge_wake(first.sequence, &first.run_id)
+            .await
+            .is_err(),
+        "no parent receipt yet"
+    );
+    parent_provider.push_response(response(
+        vec![ContentBlock::text("Parent reviewed the reference.")],
+        ModelStop::Stop,
+    ));
+    let (delivered, out) = session.deliver_child_wake_and_wait(wake).await?;
+    assert_eq!(delivered, id);
+    assert_eq!(out.text, "Parent reviewed the reference.");
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Some(r) = store
+                .lookup_receipt(&c.tenant_id, &c.parent_session_id, &id)
+                .await
+                .expect("receipt storage")
+            {
+                assert_eq!(r.settlement, CommandSettlement::Completed);
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    let branch = store
+        .load_branch(&c.tenant_id, &c.parent_session_id, None)
+        .await?;
+    assert!(branch.entries.iter().any(|e|matches!(&e.payload,SessionEntryPayload::UserMessage{origin:Some(MessageOrigin::Session{session_id,..}),..} if session_id==&first.child_session_id)));
+    assert_eq!(parent_provider.recorded_requests().len(), 1);
+    assert!(
+        q.acknowledge_wake(first.sequence, &first.run_id)
+            .await?
+            .acknowledged
+    );
+    assert!(
+        q.acknowledge_wake(first.sequence, &first.run_id)
+            .await?
+            .acknowledged
+    );
+    assert_eq!(q.events(None, 10).await?, vec![second.clone()]);
+    parent_provider.push_response(response(
+        vec![ContentBlock::text("Distinct subsequent human answer.")],
+        ModelStop::Stop,
+    ));
+    let next = session.send("Separate new human turn.").await?;
+    assert_eq!(next.text, "Distinct subsequent human answer.");
+    assert_eq!(parent_provider.recorded_requests().len(), 2);
+    // Simulate interruption after reserving but before parent submission.
+    drop(q.prepare_wake(second.sequence, &second.run_id).await?);
+    session.close().await?;
+    drop(parent);
+    drop(q);
+    drop(store);
+    let store =
+        Arc::new(SqliteAgentStore::connect_and_migrate(SqliteStoreConfig::try_new(&db)?).await?);
+    let q = ReadOnlyChildQueue::new(store, c, child, ledger, Arc::new(Semaphore::new(3)))?;
+    let recovered = q.events(None, 10).await?;
+    assert_eq!(recovered.len(), 1);
+    assert!(recovered[0].wake_reserved);
+    assert!(
+        q.prepare_wake(second.sequence, &second.run_id)
+            .await
+            .is_err()
+    );
+    assert!(
+        q.acknowledge_wake(second.sequence, &second.run_id)
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancellation_by_job_owned_watch_and_unknown_expired_spend_fail_closed() -> Result<()> {
+    use allen_agent::queued_children::ChildCancellation;
+    use allen_store::LeaseStore;
+    let store = Arc::new(InMemoryStore::new());
+    let c = config()?;
+    store
+        .create_session(&c.tenant_id, &c.parent_session_id, None)
+        .await?;
+    let provider = Arc::new(ScriptedProvider::new());
+    provider.push_response(response(
+        vec![ContentBlock::text("should not complete")],
+        ModelStop::Stop,
+    ));
+    let active = Arc::new(AtomicUsize::new(0));
+    let delayed = Arc::new(Delayed {
+        inner: provider.clone(),
+        active: active.clone(),
+        peak: Arc::new(AtomicUsize::new(0)),
+    });
+    let queue = Arc::new(ReadOnlyChildQueue::new(
+        store.clone(),
+        c.clone(),
+        delayed,
+        Arc::new(SharedSpendLedger::new()),
+        Arc::new(Semaphore::new(3)),
+    )?);
+    let job = queue.submit(assignment("activecancel")).await?;
+    let q = queue.clone();
+    let worker = tokio::spawn(async move {
+        let (_tx, rx) = watch::channel(false);
+        q.run_next(&OwnerId::try_new("worker-cancel").expect("owner"), rx)
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while active.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    assert!(
+        matches!(queue.cancel(&job.spec.run_id).await?,ChildCancellation::Requested(run) if run==job.spec.run_id)
+    );
+    assert_eq!(
+        worker.await??.expect("settled").status,
+        RunStatus::Cancelled
+    );
+    assert!(queue.result(&job.spec.run_id).await.is_err());
+    assert_eq!(
+        queue.events(None, 10).await?[0].status,
+        RunStatus::Cancelled
+    );
+
+    let expired = queue.submit(assignment("crash")).await?;
+    let abandoned = store
+        .claim_queued_run(
+            &OwnerId::try_new("lost")?,
+            &expired.spec.pool_name()?,
+            Duration::from_millis(1),
+        )
+        .await?
+        .expect("claimed");
+    let new = ReadOnlyChildQueue::new(
+        store.clone(),
+        c,
+        provider.clone(),
+        Arc::new(SharedSpendLedger::new()),
+        Arc::new(Semaphore::new(3)),
+    )?;
+    let (_tx, rx) = watch::channel(false);
+    assert!(
+        new.run_next(&OwnerId::try_new("new")?, rx.clone())
+            .await
+            .is_err(),
+        "running receipt unknown"
+    );
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert_eq!(
+        new.park_expired(&OwnerId::try_new("new")?)
+            .await?
+            .expect("parked")
+            .status,
+        RunStatus::Parked
+    );
+    assert!(matches!(
+        store
+            .finish_run(&abandoned, TerminalRunStatus::Completed, None)
+            .await,
+        Err(StoreError::StaleFence { .. })
+    ));
+    new.submit(assignment("aftercrash")).await?;
+    assert!(
+        new.run_next(&OwnerId::try_new("new")?, rx).await.is_err(),
+        "no new inference after uncertain crash"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn restart_rehydrates_committed_spend_before_new_inference() -> Result<()> {
+    use allen_store::SpendStore;
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("spend.sqlite");
+    let c = config()?;
+    let store =
+        Arc::new(SqliteAgentStore::connect_and_migrate(SqliteStoreConfig::try_new(&db)?).await?);
+    store
+        .create_session(&c.tenant_id, &c.parent_session_id, None)
+        .await?;
+    let provider = Arc::new(ScriptedProvider::new());
+    let mut paid = response(vec![ContentBlock::text("paid result")], ModelStop::Stop);
+    paid.reported_cost = Some(MicroUsd::try_from_micros(20_000)?);
+    paid.usage.input_tokens = 20;
+    provider.push_response(paid.clone());
+    provider.push_response(paid);
+    let old = ReadOnlyChildQueue::new(
+        store.clone(),
+        c.clone(),
+        provider.clone(),
+        Arc::new(SharedSpendLedger::new()),
+        Arc::new(Semaphore::new(3)),
+    )?;
+    let first = old.submit(assignment("paid1")).await?;
+    let owner = OwnerId::try_new("worker")?;
+    let (_tx, rx) = watch::channel(false);
+    old.run_next(&owner, rx.clone()).await?;
+    let spent = store
+        .sum_run_spend(&c.tenant_id, &first.spec.run_id)
+        .await?;
+    assert!(spent > MicroUsd::ZERO);
+    drop(old);
+    drop(store);
+    let reopened =
+        Arc::new(SqliteAgentStore::connect_and_migrate(SqliteStoreConfig::try_new(&db)?).await?);
+    let ledger = Arc::new(SharedSpendLedger::new());
+    let queue = ReadOnlyChildQueue::new(
+        reopened.clone(),
+        c.clone(),
+        provider.clone(),
+        ledger.clone(),
+        Arc::new(Semaphore::new(3)),
+    )?;
+    queue.submit(assignment("paid2")).await?;
+    queue.run_next(&owner, rx).await?;
+    let persisted = reopened
+        .sum_spend_since(&c.tenant_id, i64::MIN, None)
+        .await?;
+    assert!(persisted >= spent);
+    assert!(ledger.totals().0 >= persisted);
+    Ok(())
+}
+
+#[tokio::test]
+async fn mixed_profile_coordinator_routing_capacity_and_disable() -> Result<()> {
+    use allen_agent::queued_children::{ChildProfile, ReadOnlyChildCoordinator};
+    let dir = tempfile::tempdir()?;
+    let store = Arc::new(
+        SqliteAgentStore::connect_and_migrate(SqliteStoreConfig::try_new(
+            dir.path().join("profiles.sqlite"),
+        )?)
+        .await?,
+    );
+    let c = config()?;
+    store
+        .create_session(&c.tenant_id, &c.parent_session_id, None)
+        .await?;
+    let a = Arc::new(ScriptedProvider::new());
+    let b = Arc::new(ScriptedProvider::new());
+    let shared = Arc::new(Semaphore::new(1));
+    let host = Arc::new(Semaphore::new(3));
+    let active = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let make = |name: &str, scripted: Arc<ScriptedProvider>, effort: ThinkingLevel, max: u32| {
+        let mut cfg = c.clone();
+        cfg.profile_id = name.into();
+        if name == "beta" {
+            cfg.model_id = "claude-haiku-4-5".into();
+        }
+        cfg.max_outstanding = 32;
+        cfg.thinking_level = effort;
+        cfg.max_output_tokens = std::num::NonZeroU32::new(max).unwrap();
+        ChildProfile {
+            config: cfg,
+            provider: Arc::new(Delayed {
+                inner: scripted,
+                active: active.clone(),
+                peak: peak.clone(),
+            }),
+            admission: shared.clone(),
+        }
+    };
+    let mk = |workers| {
+        ReadOnlyChildCoordinator::new(
+            store.clone(),
+            workers,
+            vec![
+                make("alpha", a.clone(), ThinkingLevel::Off, 512),
+                make("beta", b.clone(), ThinkingLevel::High, 1024),
+            ],
+            Arc::new(SharedSpendLedger::new()),
+            host.clone(),
+        )
+    };
+    let disabled = mk(0)?;
+    assert!(
+        disabled
+            .submit("alpha", assignment("disabled"))
+            .await
+            .is_err()
+    );
+    let (_, rx) = watch::channel(false);
+    let owner = OwnerId::try_new("coordinator")?;
+    assert!(disabled.run_next(&owner, rx.clone()).await?.is_none());
+    assert!(mk(20).is_ok());
+    assert!(mk(21).is_err());
+    let q = mk(2)?;
+    assert!(
+        q.submit("not-approved", assignment("foreign"))
+            .await
+            .is_err()
+    );
+    let first = q.submit("alpha", assignment("first")).await?;
+    let second = q.submit("beta", assignment("second")).await?;
+    assert!(q.submit("beta", assignment("first")).await.is_err());
+    assert_eq!(q.submit("alpha", assignment("first")).await?, first);
+    assert!(disabled.run_next(&owner, rx.clone()).await?.is_none());
+    assert_eq!(
+        disabled.status(&first.spec.run_id).await?.status,
+        RunStatus::Queued
+    );
+    a.push_response(response(
+        vec![ContentBlock::text("alpha answer")],
+        ModelStop::Stop,
+    ));
+    let mut beta = response(vec![ContentBlock::text("beta answer")], ModelStop::Stop);
+    beta.model_id = "claude-haiku-4-5".into();
+    b.push_response(beta);
+    let (_keep, rx) = watch::channel(false);
+    let (x, y) = tokio::join!(
+        q.run_next(&owner, rx.clone()),
+        q.run_next(&owner, rx.clone())
+    );
+    assert_eq!(usize::from(x?.is_some()) + usize::from(y?.is_some()), 1);
+    assert!(q.run_next(&owner, rx.clone()).await?.is_some());
+    assert!(q.run_next(&owner, rx).await?.is_none());
+    assert_eq!(peak.load(Ordering::SeqCst), 1);
+    assert_eq!(q.result(&first.spec.run_id).await?.preview, "alpha answer");
+    assert_eq!(q.result(&second.spec.run_id).await?.preview, "beta answer");
+    assert_eq!(
+        a.recorded_requests()[0].max_output_tokens.unwrap().get(),
+        512
+    );
+    assert_eq!(
+        b.recorded_requests()[0].max_output_tokens.unwrap().get(),
+        1024
+    );
+    assert_eq!(b.recorded_requests()[0].thinking_level, ThinkingLevel::High);
+    assert_eq!(b.recorded_requests()[0].model_id, "claude-haiku-4-5");
+    assert_eq!(q.worker_limit(), 2);
+    assert_eq!(q.profile_metadata().count(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn dropped_worker_future_blocks_uncertain_settlement() -> Result<()> {
+    let store = Arc::new(allen_store::InMemoryStore::new());
+    let c = config()?;
+    store
+        .create_session(&c.tenant_id, &c.parent_session_id, None)
+        .await?;
+    let provider = Arc::new(ScriptedProvider::new());
+    provider.push_response(response(
+        vec![ContentBlock::text("should not complete")],
+        ModelStop::Stop,
+    ));
+    let active = Arc::new(AtomicUsize::new(0));
+    let delayed = Arc::new(Delayed {
+        inner: provider.clone(),
+        active: active.clone(),
+        peak: Arc::new(AtomicUsize::new(0)),
+    });
+    let q = Arc::new(ReadOnlyChildQueue::new(
+        store,
+        c,
+        delayed,
+        Arc::new(SharedSpendLedger::new()),
+        Arc::new(Semaphore::new(3)),
+    )?);
+    let first = q.submit(assignment("dropped")).await?;
+    let second = q.submit(assignment("pending")).await?;
+    let owner = OwnerId::try_new("owner")?;
+    let (_keep, rx) = watch::channel(false);
+    let worker = tokio::spawn({
+        let q = q.clone();
+        let owner = owner.clone();
+        let rx = rx.clone();
+        async move { q.run_next(&owner, rx).await }
+    });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while active.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    worker.abort();
+    assert!(worker.await.is_err());
+    assert_eq!(
+        q.status(&first.spec.run_id).await?.status,
+        RunStatus::Running
+    );
+    assert_eq!(
+        q.status(&second.spec.run_id).await?.status,
+        RunStatus::Queued
+    );
+    assert!(q.run_next(&owner, rx).await.is_err());
+    assert_eq!(provider.recorded_requests().len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn twenty_scripted_workers_respect_smaller_host_cap() -> Result<()> {
+    use allen_agent::queued_children::{ChildProfile, ReadOnlyChildCoordinator};
+    let store = Arc::new(allen_store::InMemoryStore::new());
+    let mut c = config()?;
+    c.workers = 20;
+    c.max_outstanding = 32;
+    store
+        .create_session(&c.tenant_id, &c.parent_session_id, None)
+        .await?;
+    let provider = Arc::new(ScriptedProvider::new());
+    for _ in 0..20 {
+        provider.push_response(response(
+            vec![ContentBlock::text("completed")],
+            ModelStop::Stop,
+        ));
+    }
+    let peak = Arc::new(AtomicUsize::new(0));
+    let delayed = Arc::new(Delayed {
+        inner: provider.clone(),
+        active: Arc::new(AtomicUsize::new(0)),
+        peak: peak.clone(),
+    });
+    let host = Arc::new(Semaphore::new(3)); // host cap excludes parent
+    let q = Arc::new(ReadOnlyChildCoordinator::new(
+        store,
+        20,
+        vec![ChildProfile {
+            config: c,
+            provider: delayed,
+            admission: Arc::new(Semaphore::new(10)),
+        }],
+        Arc::new(SharedSpendLedger::new()),
+        host,
+    )?);
+    let mut expected = Vec::new();
+    for k in 0..20 {
+        expected.push(
+            q.submit("default", assignment(&format!("queued-{k}")))
+                .await?,
+        );
+    }
+    let owner = OwnerId::try_new("host-cap-worker")?;
+    let (_tx, rx) = watch::channel(false);
+    for _ in 0..7 {
+        let outcomes =
+            futures_util::future::join_all((0..20).map(|_| q.run_next(&owner, rx.clone()))).await;
+        for outcome in outcomes {
+            outcome?;
+        }
+    }
+    assert_eq!(peak.load(Ordering::SeqCst), 3);
+    assert_eq!(provider.recorded_requests().len(), 20);
+    for job in expected {
+        assert_eq!(
+            q.status(&job.spec.run_id).await?.status,
+            RunStatus::Completed
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn opted_in_idle_parent_lease_renews_before_next_human_turn() -> Result<()> {
+    use allen_runtime::LeaseHeartbeat;
+    use allen_store::LeaseStore;
+    use allen_types::time::PositiveDuration;
+    let store = Arc::new(InMemoryStore::new());
+    let c = config()?;
+    let dir = tempfile::tempdir()?;
+    let provider = Arc::new(ScriptedProvider::new());
+    provider.push_response(response(
+        vec![ContentBlock::text("parent still available")],
+        ModelStop::Stop,
+    ));
+    let heartbeat = LeaseHeartbeat::try_new(
+        PositiveDuration::try_new(Duration::from_millis(20))?,
+        PositiveDuration::try_new(Duration::from_millis(200))?,
+    )?;
+    let agent = Agent::builder()
+        .in_dir(dir.path())
+        .with_store(store.clone())
+        .with_tenant_id(c.tenant_id.clone())
+        .with_session_id(c.parent_session_id.clone())
+        .with_model(format!("anthropic/{MODEL}"))
+        .with_provider(provider.clone())
+        .with_lease_heartbeat(heartbeat)
+        .build()?;
+    let mut session = agent.start().await?;
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    assert!(matches!(
+        store
+            .acquire_session_lease(
+                &c.tenant_id,
+                &c.parent_session_id,
+                &OwnerId::try_new("foreign-host")?,
+                Duration::from_secs(1)
+            )
+            .await,
+        Err(StoreError::LeaseHeldByOther { .. })
+    ));
+    assert_eq!(
+        session.send("Continue after idle").await?.text,
+        "parent still available"
+    );
+    session.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn same_parent_and_tenant_identifiers_in_other_store_do_not_receive_wake() -> Result<()> {
+    let store = Arc::new(InMemoryStore::new());
+    let foreign = Arc::new(InMemoryStore::new());
+    let c = config()?;
+    store
+        .create_session(&c.tenant_id, &c.parent_session_id, None)
+        .await?;
+    let child = Arc::new(ScriptedProvider::new());
+    let parent = Arc::new(ScriptedProvider::new());
+    child.push_response(response(
+        vec![ContentBlock::text("first store result")],
+        ModelStop::Stop,
+    ));
+    let q = ReadOnlyChildQueue::new(
+        store,
+        c.clone(),
+        child,
+        Arc::new(SharedSpendLedger::new()),
+        Arc::new(Semaphore::new(1)),
+    )?;
+    let job = q.submit(assignment("scoped")).await?;
+    let (_tx, rx) = watch::channel(false);
+    q.run_next(&OwnerId::try_new("owned")?, rx).await?;
+    let event = q.events(None, 1).await?.remove(0);
+    let wake = q.prepare_wake(event.sequence, &job.spec.run_id).await?;
+    let dir = tempfile::tempdir()?;
+    let agent = Agent::builder()
+        .in_dir(dir.path())
+        .with_store(foreign.clone())
+        .with_tenant_id(c.tenant_id.clone())
+        .with_session_id(c.parent_session_id.clone())
+        .with_model(format!("anthropic/{MODEL}"))
+        .with_provider(parent.clone())
+        .build()?;
+    let mut session = agent.start().await?;
+    assert!(session.deliver_child_wake_and_wait(wake).await.is_err());
+    assert!(parent.recorded_requests().is_empty());
+    assert!(q.events(None, 1).await?[0].wake_reserved);
+    assert!(
+        q.acknowledge_wake(event.sequence, &job.spec.run_id)
+            .await
+            .is_err()
+    );
+    session.close().await?;
+    Ok(())
+}

@@ -7,8 +7,9 @@
 //! command receipts unchanged.
 
 use crate::{
-    CommandReceipt, CommandStore, LeaseStore, LeaseToken, LoadedBranch, OwnerId, PoolName,
-    SessionStore, SpendStore, StepCommit, StepCommitResult, StoreError, TerminalRunStatus,
+    ChildJobSnapshot, ChildJobSpec, ChildJobStore, ChildResultEvent, CommandReceipt, CommandStore,
+    LeaseStore, LeaseToken, LoadedBranch, OwnerId, PoolName, SessionStore, SpendStore, StepCommit,
+    StepCommitResult, StoreError, TerminalRunStatus,
 };
 use allen_types::ids::{
     CommandId, EffectId, EntryId, OwnerFence, RunId, ScopeEpochs, SessionId, SessionRevision,
@@ -143,6 +144,8 @@ struct State {
     receipts: BTreeMap<(TenantId, SessionId, CommandId), CommandReceipt>,
     spend: Vec<SpendRow>,
     next_run_seq: u64,
+    child_events: BTreeMap<u64, (TenantId, SessionId, ChildResultEvent)>,
+    next_child_event: u64,
 }
 
 /// Reference in-memory [`crate::AgentStore`] implementation with zero I/O dependencies.
@@ -189,6 +192,352 @@ impl InMemoryStore {
     }
 }
 
+fn child_snapshot(
+    st: &State,
+    tenant: &TenantId,
+    parent: &SessionId,
+    run_id: &RunId,
+) -> Result<ChildJobSnapshot, StoreError> {
+    let run = st
+        .runs
+        .get(run_id)
+        .ok_or_else(|| StoreError::NotFound("child job not found".into()))?;
+    if &run.tenant_id != tenant {
+        return Err(StoreError::TenantMismatch);
+    }
+    let sess = st
+        .sessions
+        .get(&run.session_id)
+        .ok_or_else(|| StoreError::NotFound("child session not found".into()))?;
+    if &sess.tenant_id != tenant || sess._parent_session_id.as_ref() != Some(parent) {
+        return Err(StoreError::TenantMismatch);
+    }
+    let root = sess
+        .entries
+        .values()
+        .find(|e| e.parent_entry_id.is_none() && e.run_id.as_ref() == Some(run_id))
+        .ok_or_else(|| StoreError::NotFound("child descriptor not found".into()))?;
+    let spec = ChildJobSpec::from_payload(&root.payload)?;
+    if &spec.tenant_id != tenant
+        || &spec.parent_session_id != parent
+        || &spec.run_id != run_id
+        || spec.child_session_id != run.session_id
+        || spec.descriptor_entry_id != root.entry_id
+        || run.pool_name.as_ref() != Some(&spec.pool_name()?)
+    {
+        return Err(StoreError::Backend("child binding mismatch".into()));
+    }
+    Ok(ChildJobSnapshot {
+        spec,
+        status: run.status,
+        summary_code: run.summary_code.clone(),
+        revision: sess.revision,
+        active_leaf: sess.active_leaf.clone(),
+    })
+}
+
+fn managed_child(sess: &SessionRow) -> bool {
+    sess.entries.values().any(|e|e.parent_entry_id.is_none() && matches!(&e.payload,allen_types::session::SessionEntryPayload::Custom{custom_type,..} if custom_type==crate::children::CHILD_JOB_ENTRY))
+}
+
+fn scoped_parent(st: &State, tenant: &TenantId, parent: &SessionId) -> Result<(), StoreError> {
+    let row = st
+        .sessions
+        .get(parent)
+        .ok_or_else(|| StoreError::NotFound("parent session not found".into()))?;
+    if &row.tenant_id != tenant {
+        return Err(StoreError::TenantMismatch);
+    }
+    Ok(())
+}
+
+fn child_event(st: &mut State, snap: ChildJobSnapshot, sequence: u64) {
+    let event = ChildResultEvent {
+        sequence,
+        run_id: snap.spec.run_id,
+        child_session_id: snap.spec.child_session_id,
+        status: snap.status,
+        summary_code: snap.summary_code,
+        revision: snap.revision,
+        active_leaf: snap.active_leaf,
+        acknowledged: false,
+        wake_reserved: false,
+    };
+    st.child_events.insert(
+        sequence,
+        (snap.spec.tenant_id, snap.spec.parent_session_id, event),
+    );
+    st.next_child_event = sequence;
+}
+
+impl ChildJobStore for InMemoryStore {
+    fn enqueue_child<'a>(
+        &'a self,
+        spec: &'a ChildJobSpec,
+    ) -> BoxFuture<'a, Result<ChildJobSnapshot, StoreError>> {
+        Box::pin(async move {
+            spec.validate()?;
+            let payload = spec.payload()?;
+            let pool = spec.pool_name()?;
+            let mut st = self.lock_state();
+            let parent = st
+                .sessions
+                .get(&spec.parent_session_id)
+                .ok_or_else(|| StoreError::NotFound("parent session not found".into()))?;
+            if parent.tenant_id != spec.tenant_id {
+                return Err(StoreError::TenantMismatch);
+            }
+            if st.runs.contains_key(&spec.run_id) {
+                let prior =
+                    child_snapshot(&st, &spec.tenant_id, &spec.parent_session_id, &spec.run_id)?;
+                if &prior.spec != spec {
+                    return Err(StoreError::DuplicateIdempotencyKey(
+                        "conflicting child dispatch".into(),
+                    ));
+                }
+                return Ok(prior);
+            }
+            if st.sessions.contains_key(&spec.child_session_id)
+                || st
+                    .sessions
+                    .values()
+                    .any(|s| s.entries.contains_key(&spec.descriptor_entry_id))
+            {
+                return Err(StoreError::DuplicateIdempotencyKey(
+                    "child session or descriptor ID already exists".into(),
+                ));
+            }
+            let occupied = st
+                .runs
+                .values()
+                .filter(|r| {
+                    r.tenant_id == spec.tenant_id
+                        && st.sessions.get(&r.session_id).is_some_and(|s| {
+                            s._parent_session_id.as_ref() == Some(&spec.parent_session_id)
+                                && managed_child(s)
+                        })
+                        && matches!(
+                            r.status,
+                            RunStatus::Queued | RunStatus::Running | RunStatus::WaitingApproval
+                        )
+                })
+                .count();
+            if occupied >= spec.max_outstanding as usize {
+                return Err(StoreError::Backend(
+                    "child queue backpressure limit reached".into(),
+                ));
+            }
+            let seq = st.next_run_seq;
+            st.next_run_seq = seq
+                .checked_add(1)
+                .ok_or_else(|| StoreError::Backend("queue sequence exhausted".into()))?;
+            let entry = SessionEntry {
+                tenant_id: spec.tenant_id.clone(),
+                session_id: spec.child_session_id.clone(),
+                entry_id: spec.descriptor_entry_id.clone(),
+                parent_entry_id: None,
+                run_id: Some(spec.run_id.clone()),
+                created_at_ms: now_ms(),
+                payload,
+            };
+            let revision = SessionRevision::from_u64(1);
+            st.sessions.insert(
+                spec.child_session_id.clone(),
+                SessionRow {
+                    tenant_id: spec.tenant_id.clone(),
+                    _parent_session_id: Some(spec.parent_session_id.clone()),
+                    revision,
+                    epochs: ScopeEpochs::default(),
+                    active_leaf: Some(spec.descriptor_entry_id.clone()),
+                    entries: BTreeMap::from([(spec.descriptor_entry_id.clone(), entry)]),
+                },
+            );
+            st.runs.insert(
+                spec.run_id.clone(),
+                RunRow {
+                    tenant_id: spec.tenant_id.clone(),
+                    session_id: spec.child_session_id.clone(),
+                    run_id: spec.run_id.clone(),
+                    pool_name: Some(pool),
+                    status: RunStatus::Queued,
+                    owner_id: None,
+                    fence: None,
+                    enqueue_seq: seq,
+                    expires_at_ms: 0,
+                    summary_code: None,
+                },
+            );
+            Ok(ChildJobSnapshot {
+                spec: spec.clone(),
+                status: RunStatus::Queued,
+                summary_code: None,
+                revision,
+                active_leaf: Some(spec.descriptor_entry_id.clone()),
+            })
+        })
+    }
+    fn child_job<'a>(
+        &'a self,
+        tenant: &'a TenantId,
+        parent: &'a SessionId,
+        run: &'a RunId,
+    ) -> BoxFuture<'a, Result<ChildJobSnapshot, StoreError>> {
+        Box::pin(async move { child_snapshot(&self.lock_state(), tenant, parent, run) })
+    }
+    fn list_child_jobs<'a>(
+        &'a self,
+        tenant: &'a TenantId,
+        parent: &'a SessionId,
+        after: Option<&'a RunId>,
+        limit: u32,
+    ) -> BoxFuture<'a, Result<Vec<ChildJobSnapshot>, StoreError>> {
+        Box::pin(async move {
+            if !(1..=100).contains(&limit) {
+                return Err(StoreError::Backend("invalid child page limit".into()));
+            }
+            let st = self.lock_state();
+            let row = st
+                .sessions
+                .get(parent)
+                .ok_or_else(|| StoreError::NotFound("parent session not found".into()))?;
+            if &row.tenant_id != tenant {
+                return Err(StoreError::TenantMismatch);
+            }
+            st.runs
+                .iter()
+                .filter(|(id, r)| {
+                    after.is_none_or(|a| *id > a)
+                        && &r.tenant_id == tenant
+                        && st.sessions.get(&r.session_id).is_some_and(|s| {
+                            s._parent_session_id.as_ref() == Some(parent) && managed_child(s)
+                        })
+                })
+                .take(limit as usize)
+                .map(|(id, _)| child_snapshot(&st, tenant, parent, id))
+                .collect()
+        })
+    }
+    fn child_result_events<'a>(
+        &'a self,
+        tenant: &'a TenantId,
+        parent: &'a SessionId,
+        after: Option<u64>,
+        limit: u32,
+    ) -> BoxFuture<'a, Result<Vec<ChildResultEvent>, StoreError>> {
+        Box::pin(async move {
+            if !(1..=100).contains(&limit) {
+                return Err(StoreError::Backend("invalid event page limit".into()));
+            }
+            let st = self.lock_state();
+            scoped_parent(&st, tenant, parent)?;
+            Ok(st
+                .child_events
+                .values()
+                .filter(|(t, p, e)| {
+                    t == tenant && p == parent && !e.acknowledged && e.sequence > after.unwrap_or(0)
+                })
+                .take(limit as usize)
+                .map(|(_, _, e)| e.clone())
+                .collect())
+        })
+    }
+    fn reserve_child_wake<'a>(
+        &'a self,
+        tenant: &'a TenantId,
+        parent: &'a SessionId,
+        sequence: u64,
+        run: &'a RunId,
+    ) -> BoxFuture<'a, Result<ChildResultEvent, StoreError>> {
+        Box::pin(async move {
+            let mut st = self.lock_state();
+            scoped_parent(&st, tenant, parent)?;
+            if st
+                .child_events
+                .values()
+                .any(|(t, p, e)| t == tenant && p == parent && e.wake_reserved && !e.acknowledged)
+            {
+                return Err(StoreError::Backend(
+                    "parent has a pending wake; reconcile its receipt".into(),
+                ));
+            }
+            let (t, p, e) = st
+                .child_events
+                .get_mut(&sequence)
+                .ok_or_else(|| StoreError::NotFound("child result event not found".into()))?;
+            if t != tenant || p != parent || &e.run_id != run {
+                return Err(StoreError::TenantMismatch);
+            }
+            if e.acknowledged || e.wake_reserved {
+                return Err(StoreError::Backend(
+                    "event already consumed or wake reserved".into(),
+                ));
+            }
+            e.wake_reserved = true;
+            Ok(e.clone())
+        })
+    }
+    fn acknowledge_child_event<'a>(
+        &'a self,
+        tenant: &'a TenantId,
+        parent: &'a SessionId,
+        sequence: u64,
+        run: &'a RunId,
+        reserved_wake: bool,
+    ) -> BoxFuture<'a, Result<ChildResultEvent, StoreError>> {
+        Box::pin(async move {
+            let mut st = self.lock_state();
+            scoped_parent(&st, tenant, parent)?;
+            let (t, p, e) = st
+                .child_events
+                .get_mut(&sequence)
+                .ok_or_else(|| StoreError::NotFound("child result event not found".into()))?;
+            if t != tenant || p != parent || &e.run_id != run {
+                return Err(StoreError::TenantMismatch);
+            }
+            if e.wake_reserved != reserved_wake {
+                return Err(StoreError::Backend(
+                    "child event reservation mode changed".into(),
+                ));
+            }
+            e.acknowledged = true;
+            Ok(e.clone())
+        })
+    }
+    fn cancel_queued_child<'a>(
+        &'a self,
+        tenant: &'a TenantId,
+        parent: &'a SessionId,
+        run: &'a RunId,
+    ) -> BoxFuture<'a, Result<ChildJobSnapshot, StoreError>> {
+        Box::pin(async move {
+            let mut st = self.lock_state();
+            let mut snap = child_snapshot(&st, tenant, parent, run)?;
+            if snap.status == RunStatus::Cancelled {
+                return Ok(snap);
+            }
+            if snap.status != RunStatus::Queued {
+                return Err(StoreError::Backend(
+                    "child is not queued; use active runtime cancellation".into(),
+                ));
+            }
+            let sequence = st
+                .next_child_event
+                .checked_add(1)
+                .ok_or_else(|| StoreError::Backend("event sequence exhausted".into()))?;
+            let row = st
+                .runs
+                .get_mut(run)
+                .ok_or_else(|| StoreError::NotFound("child job not found".into()))?;
+            row.status = RunStatus::Cancelled;
+            row.summary_code = Some("cancelled-before-claim".into());
+            snap.status = RunStatus::Cancelled;
+            snap.summary_code.clone_from(&row.summary_code);
+            child_event(&mut st, snap.clone(), sequence);
+            Ok(snap)
+        })
+    }
+}
+
 impl LeaseStore for InMemoryStore {
     fn enqueue_run<'a>(
         &'a self,
@@ -198,6 +547,9 @@ impl LeaseStore for InMemoryStore {
         pool_name: &'a PoolName,
     ) -> BoxFuture<'a, Result<(), StoreError>> {
         Box::pin(async move {
+            if pool_name.as_str().starts_with("allen:child:") {
+                return Err(StoreError::Backend("reserved child queue pool".into()));
+            }
             let mut st = self.lock_state();
             let sess = st
                 .sessions
@@ -205,6 +557,11 @@ impl LeaseStore for InMemoryStore {
                 .ok_or_else(|| StoreError::NotFound(format!("session {session_id} not found")))?;
             if &sess.tenant_id != tenant_id {
                 return Err(StoreError::TenantMismatch);
+            }
+            if managed_child(sess) {
+                return Err(StoreError::Backend(
+                    "native queued child must be claimed by its queue".into(),
+                ));
             }
             if st.runs.contains_key(run_id) {
                 return Err(StoreError::DuplicateIdempotencyKey(format!(
@@ -247,6 +604,11 @@ impl LeaseStore for InMemoryStore {
                 .ok_or_else(|| StoreError::NotFound(format!("session {session_id} not found")))?;
             if &sess.tenant_id != tenant_id {
                 return Err(StoreError::TenantMismatch);
+            }
+            if managed_child(sess) {
+                return Err(StoreError::Backend(
+                    "native queued child must be claimed by its queue".into(),
+                ));
             }
             let now = now_ms();
             let expires_at_ms = expires_at_from(now, ttl);
@@ -467,6 +829,22 @@ impl LeaseStore for InMemoryStore {
     ) -> BoxFuture<'a, Result<(), StoreError>> {
         Box::pin(async move {
             let mut st = self.lock_state();
+            let child = if let Some(sess) = st.sessions.get(lease.session_id())
+                && managed_child(sess)
+            {
+                let parent = sess
+                    ._parent_session_id
+                    .as_ref()
+                    .ok_or_else(|| StoreError::Backend("missing child parent".into()))?;
+                let snapshot = child_snapshot(&st, lease.tenant_id(), parent, lease.run_id())?;
+                let sequence = st
+                    .next_child_event
+                    .checked_add(1)
+                    .ok_or_else(|| StoreError::Backend("event sequence exhausted".into()))?;
+                Some((snapshot, sequence))
+            } else {
+                None
+            };
             let run = st
                 .runs
                 .get_mut(lease.run_id())
@@ -480,6 +858,11 @@ impl LeaseStore for InMemoryStore {
             run.status = status.as_run_status();
             run.summary_code = summary_code.map(str::to_owned);
             run.expires_at_ms = 0;
+            if let Some((mut snapshot, sequence)) = child {
+                snapshot.status = status.as_run_status();
+                snapshot.summary_code = summary_code.map(str::to_owned);
+                child_event(&mut st, snapshot, sequence);
+            }
             Ok(())
         })
     }

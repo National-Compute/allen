@@ -21,3 +21,14 @@ Layer 1 storage-agnostic persistence typeclass (`AgentStore`), `InMemoryStore`, 
 ```sh
 cargo test -p allen-store --all-features
 ```
+
+`ChildJobStore` is an optional extension, not a new requirement for
+`AgentStore` implementations. Native child creation is atomic: the immutable
+dispatch descriptor, scoped child session and queued run are committed
+together; matching replay reuses the run, and conflicting bindings or parent
+backpressure reject without partial writes. Reserved child pools cannot be
+populated through the legacy enqueue API. Terminal transitions atomically
+append scoped result events. Acknowledgment and wake reservation use atomic
+backend operations and explicit identity checks. The in-memory implementation
+provides process-local semantics; durable restart recovery requires a
+persistent implementation.

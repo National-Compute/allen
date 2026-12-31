@@ -95,6 +95,7 @@ pub mod fs;
 pub mod json_output;
 pub mod prelude;
 pub mod prompt;
+pub mod queued_children;
 #[cfg(feature = "coding-tools")]
 #[cfg_attr(docsrs, doc(cfg(feature = "coding-tools")))]
 pub mod tools;

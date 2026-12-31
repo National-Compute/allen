@@ -64,6 +64,22 @@ pub enum TurnStopReason {
     Cancelled,
 }
 
+impl TurnStopReason {
+    /// Stable snake-case terminal reason used in durable run summaries.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::CompletedAfterFinalTurn => "completed_after_final_turn",
+            Self::WaitingApproval => "waiting_approval",
+            Self::HardBudgetLimit => "hard_budget_limit",
+            Self::WallClockLimit => "wall_clock_limit",
+            Self::MaxTurns => "max_turns",
+            Self::ProviderFatalError => "provider_fatal_error",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
 /// Next action returned by [`decide_next_step`] for the runtime loop to execute.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TurnDecision {

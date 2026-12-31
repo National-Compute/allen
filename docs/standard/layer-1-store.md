@@ -22,6 +22,15 @@ Layer 1 defines one storage-agnostic persistence typeclass (`AgentStore`) implem
 
 ---
 
+The optional `ChildJobStore` extension leaves the four-trait contract unchanged.
+For opt-in coordinators, the existing native queue and lease remain
+authoritative. A single atomic operation creates the scoped child session,
+immutable descriptor and queued run; exact replay returns the original run.
+Terminal child settlement and cancellation atomically append a scoped result
+event. Wake reservation and acknowledgment are mutually exclusive atomic
+operations with explicit receipt identity. SQLite migration 0002 adds the
+outbox; the in-memory reference provides the same process-local transitions.
+
 ## 2. Single-Transaction Atomic `StepCommit`
 
 Every durable boundary commits through one `StepCommit` payload:

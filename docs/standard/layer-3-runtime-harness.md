@@ -20,3 +20,14 @@ Layer 3 separates durable turn orchestration (`allen-runtime`) from reusable cli
 - **Fluent builder, single-shot, out-of-band `decide()` & multi-turn API (`agent`):** Exposes `Agent::builder()`, `Agent`, `AgentSession`, and `SessionControlHandle` (`AgentSession::control_handle()` for concurrent `steer`, `follow_up`, and `interrupt`) over `SessionRuntime::serve_session_with_outcome`, supporting `Agent::run` single-shot calls, stateful `AgentSession::send` conversations, out-of-band `Agent::decide` / `AgentSession::decide` (`decide_request`) structured evaluations sharing one `SharedSpendLedger` and non-downgradeable `ResidencyPolicy` floor, model resolution via `with_model` or `with_model_from_env` (`ALLEN_MODEL`, provider API keys, or profile credentials), `InMemoryStore` default (zero SQLite), opt-in `with_sqlite(path)` (`sqlite` feature), `with_skills`, `with_todo_tool`, `with_ask_tool`, `with_git_read_tool`, `with_mcp_from_profile`, `with_http_mcp_server`, `with_tool_loop_guard`, `with_steer_interrupt_policy`, `with_usage_metrics_sink`, and live `AgentEvent` callbacks.
 - **Confined workspace coding tools (`fs`, `tools`):** Under the default `coding-tools` feature, provides `read`, `write`, `edit`, and `bash` backed by `WorkspaceFs` (`ConfinedFsWorkspace` + `rustix::fs` `openat`/`mkdirat`/`renameat` with `O_NOFOLLOW` on Unix) and `LocalProcessManager`. Accepts relative and in-root absolute paths while rejecting `..` traversal, out-of-root paths, symlinks, NUL/binary contents, and non-unique edits.
 - **Cache-stable Pi prompt & approval pauses (`prompt`, `agent`):** Assembles concise system prompts scoped strictly to active registered tools (with bounded root `AGENTS.md` / `CLAUDE.md` loading) without wall-clock timestamps, and attaches `GuardApprovalHook` by default so flagged shell commands or sensitive writes pause cleanly with `StopReason::AwaitingApproval(PendingApproval)` for `session.approve(&id)` / `session.deny(&id, reason)` unless routed to `.on_approval(...)` or opted out via `.allow_unguarded_effects()`.
+
+- **Opt-in child coordination (`queued_children`):** The SDK builds bounded,
+  policy-narrowed, independently leased read-only child jobs over the optional
+  native store extension. A host can admit 0–20 workers across approved
+  profiles, sharing provider admission and spend, and drives rolling dispatch.
+  Jobs expose exact result entry and digest, terminal events, and cancellation
+  settlement; unknown outcomes fail closed. An awaited parent peer-origin
+  wake creates a native command receipt and drains its output before the next
+  human prompt. Parent heartbeat is opt-in. The host owns lifecycle, exclusive
+  parent turn execution, and reconciliation; this unit neither starts a daemon
+  nor gives children tools, write authority or recursive delegation.

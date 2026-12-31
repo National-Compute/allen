@@ -81,8 +81,9 @@
 pub mod durable;
 
 use allen_store::{
-    CommandReceipt, CommandStore, LeaseStore, LeaseToken, LoadedBranch, OwnerId, PoolName,
-    SessionStore, SpendStore, StepCommit, StepCommitResult, StoreError, TerminalRunStatus,
+    ChildJobSnapshot, ChildJobSpec, ChildJobStore, ChildResultEvent, CommandReceipt, CommandStore,
+    LeaseStore, LeaseToken, LoadedBranch, OwnerId, PoolName, SessionStore, SpendStore, StepCommit,
+    StepCommitResult, StoreError, TerminalRunStatus,
 };
 use allen_types::ids::{
     CommandId, EffectId, EntryId, OwnerFence, RunId, ScopeEpochs, SessionId, SessionRevision,
@@ -91,7 +92,7 @@ use allen_types::ids::{
 use allen_types::journal::{EffectEvent, EffectRecord, EffectState, transition_effect};
 use allen_types::lifecycle::CommandSettlement;
 use allen_types::money::{BillingClass, MicroUsd};
-use allen_types::session::{SessionEntry, SessionEntryPayload};
+use allen_types::session::{RunStatus, SessionEntry, SessionEntryPayload};
 use futures_util::future::BoxFuture;
 use sha2::{Digest, Sha256};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqliteSynchronous};
@@ -112,11 +113,18 @@ pub(crate) struct RuntimeMigration {
     pub(crate) sql: &'static str,
 }
 
-pub(crate) const SQLITE_MIGRATIONS: &[RuntimeMigration] = &[RuntimeMigration {
-    version: 1,
-    name: "0001_initial",
-    sql: include_str!("../migrations/0001_initial.sql"),
-}];
+pub(crate) const SQLITE_MIGRATIONS: &[RuntimeMigration] = &[
+    RuntimeMigration {
+        version: 1,
+        name: "0001_initial",
+        sql: include_str!("../migrations/0001_initial.sql"),
+    },
+    RuntimeMigration {
+        version: 2,
+        name: "0002_child_result_events",
+        sql: include_str!("../migrations/0002_child_result_events.sql"),
+    },
+];
 
 /// SQLite journal mode configured on the actor's database connection.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -181,6 +189,51 @@ impl SqliteStoreConfig {
 }
 
 enum ActorReq {
+    EnqueueChild {
+        spec: ChildJobSpec,
+        reply: oneshot::Sender<Result<ChildJobSnapshot, StoreError>>,
+    },
+    ChildJob {
+        tenant: TenantId,
+        parent: SessionId,
+        run: RunId,
+        reply: oneshot::Sender<Result<ChildJobSnapshot, StoreError>>,
+    },
+    ListChildren {
+        tenant: TenantId,
+        parent: SessionId,
+        after: Option<RunId>,
+        limit: u32,
+        reply: oneshot::Sender<Result<Vec<ChildJobSnapshot>, StoreError>>,
+    },
+    ChildEvents {
+        tenant: TenantId,
+        parent: SessionId,
+        after: Option<u64>,
+        limit: u32,
+        reply: oneshot::Sender<Result<Vec<ChildResultEvent>, StoreError>>,
+    },
+    ReserveChildWake {
+        tenant: TenantId,
+        parent: SessionId,
+        sequence: u64,
+        run: RunId,
+        reply: oneshot::Sender<Result<ChildResultEvent, StoreError>>,
+    },
+    AckChildEvent {
+        tenant: TenantId,
+        parent: SessionId,
+        sequence: u64,
+        run: RunId,
+        reserved_wake: bool,
+        reply: oneshot::Sender<Result<ChildResultEvent, StoreError>>,
+    },
+    CancelQueuedChild {
+        tenant: TenantId,
+        parent: SessionId,
+        run: RunId,
+        reply: oneshot::Sender<Result<ChildJobSnapshot, StoreError>>,
+    },
     EnqueueRun {
         tenant_id: TenantId,
         session_id: SessionId,
@@ -618,9 +671,187 @@ struct SqliteActor {
     conn: SqliteConnection,
 }
 
+async fn child_snapshot(
+    conn: &mut SqliteConnection,
+    tenant: &TenantId,
+    parent: &SessionId,
+    run: &RunId,
+) -> Result<ChildJobSnapshot, StoreError> {
+    let row=sqlx::query("SELECT r.tenant_id,r.session_id,r.pool_name,r.status,r.summary_code,s.tenant_id AS session_tenant,s.parent_session_id,s.revision,s.active_leaf FROM runs r JOIN sessions s ON s.session_id=r.session_id WHERE r.run_id=?1").bind(run.as_str()).fetch_optional(&mut *conn).await.map_err(db_err)?.ok_or_else(||StoreError::NotFound("child job not found".into()))?;
+    let row_tenant: String = row.try_get("tenant_id").map_err(db_err)?;
+    let session_tenant: String = row.try_get("session_tenant").map_err(db_err)?;
+    let parent_id: Option<String> = row.try_get("parent_session_id").map_err(db_err)?;
+    if row_tenant != tenant.as_str()
+        || session_tenant != tenant.as_str()
+        || parent_id.as_deref() != Some(parent.as_str())
+    {
+        return Err(StoreError::TenantMismatch);
+    }
+    let sess: String = row.try_get("session_id").map_err(db_err)?;
+    let pool: Option<String> = row.try_get("pool_name").map_err(db_err)?;
+    let descriptor=sqlx::query("SELECT entry_id,payload_json FROM session_entries WHERE tenant_id=?1 AND session_id=?2 AND run_id=?3 AND parent_entry_id IS NULL AND json_extract(payload_json,'$.custom_type')=?4").bind(tenant.as_str()).bind(&sess).bind(run.as_str()).bind(allen_store::children::CHILD_JOB_ENTRY).fetch_optional(&mut *conn).await.map_err(db_err)?.ok_or_else(||StoreError::NotFound("child descriptor not found".into()))?;
+    let entry: String = descriptor.try_get("entry_id").map_err(db_err)?;
+    let encoded: String = descriptor.try_get("payload_json").map_err(db_err)?;
+    let payload = serde_json::from_str(&encoded).map_err(|e| StoreError::Backend(e.to_string()))?;
+    let spec = ChildJobSpec::from_payload(&payload)?;
+    if &spec.tenant_id != tenant
+        || &spec.parent_session_id != parent
+        || &spec.run_id != run
+        || spec.child_session_id.as_str() != sess
+        || spec.descriptor_entry_id.as_str() != entry
+        || pool.as_deref() != Some(spec.pool_name()?.as_str())
+    {
+        return Err(StoreError::Backend("child binding mismatch".into()));
+    }
+    let raw_status: String = row.try_get("status").map_err(db_err)?;
+    let status = raw_status
+        .parse::<RunStatus>()
+        .map_err(|e| StoreError::Backend(e.to_string()))?;
+    let rev: i64 = row.try_get("revision").map_err(db_err)?;
+    let leaf: Option<String> = row.try_get("active_leaf").map_err(db_err)?;
+    Ok(ChildJobSnapshot {
+        spec,
+        status,
+        summary_code: row.try_get("summary_code").map_err(db_err)?,
+        revision: SessionRevision::from_u64(
+            u64::try_from(rev).map_err(|e| StoreError::Backend(e.to_string()))?,
+        ),
+        active_leaf: leaf
+            .map(EntryId::try_new)
+            .transpose()
+            .map_err(|e| StoreError::Backend(e.to_string()))?,
+    })
+}
+
+async fn reject_managed_child(
+    conn: &mut SqliteConnection,
+    session: &str,
+) -> Result<(), StoreError> {
+    let exists:Option<i64>=sqlx::query_scalar("SELECT 1 FROM session_entries WHERE session_id=?1 AND parent_entry_id IS NULL AND json_extract(payload_json,'$.custom_type')=?2 LIMIT 1").bind(session).bind(allen_store::children::CHILD_JOB_ENTRY).fetch_optional(&mut *conn).await.map_err(db_err)?;
+    if exists.is_some() {
+        return Err(StoreError::Backend(
+            "native queued child must be claimed by its queue".into(),
+        ));
+    }
+    Ok(())
+}
+
+async fn append_child_event(
+    conn: &mut SqliteConnection,
+    snap: &ChildJobSnapshot,
+) -> Result<(), StoreError> {
+    sqlx::query("INSERT INTO child_result_events(tenant_id,parent_session_id,child_session_id,run_id,status,summary_code,revision,active_leaf) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)").bind(snap.spec.tenant_id.as_str()).bind(snap.spec.parent_session_id.as_str()).bind(snap.spec.child_session_id.as_str()).bind(snap.spec.run_id.as_str()).bind(snap.status.as_str()).bind(&snap.summary_code).bind(i64::try_from(snap.revision.as_u64()).map_err(|e|StoreError::Backend(e.to_string()))?).bind(snap.active_leaf.as_ref().map(EntryId::as_str)).execute(&mut *conn).await.map_err(db_err)?;
+    Ok(())
+}
+
+fn child_event_row(row: &sqlx::sqlite::SqliteRow) -> Result<ChildResultEvent, StoreError> {
+    let sequence: i64 = row.try_get("sequence").map_err(db_err)?;
+    let revision: i64 = row.try_get("revision").map_err(db_err)?;
+    let run: String = row.try_get("run_id").map_err(db_err)?;
+    let session: String = row.try_get("child_session_id").map_err(db_err)?;
+    let status: String = row.try_get("status").map_err(db_err)?;
+    let leaf: Option<String> = row.try_get("active_leaf").map_err(db_err)?;
+    Ok(ChildResultEvent {
+        sequence: u64::try_from(sequence).map_err(|e| StoreError::Backend(e.to_string()))?,
+        run_id: RunId::try_new(run).map_err(|e| StoreError::Backend(e.to_string()))?,
+        child_session_id: SessionId::try_new(session)
+            .map_err(|e| StoreError::Backend(e.to_string()))?,
+        status: status
+            .parse::<RunStatus>()
+            .map_err(|e| StoreError::Backend(e.to_string()))?,
+        summary_code: row.try_get("summary_code").map_err(db_err)?,
+        revision: SessionRevision::from_u64(
+            u64::try_from(revision).map_err(|e| StoreError::Backend(e.to_string()))?,
+        ),
+        active_leaf: leaf
+            .map(EntryId::try_new)
+            .transpose()
+            .map_err(|e| StoreError::Backend(e.to_string()))?,
+        acknowledged: row.try_get::<i64, _>("acknowledged").map_err(db_err)? != 0,
+        wake_reserved: row.try_get::<i64, _>("wake_reserved").map_err(db_err)? != 0,
+    })
+}
+
+async fn scoped_parent_sql(
+    conn: &mut SqliteConnection,
+    tenant: &TenantId,
+    parent: &SessionId,
+) -> Result<(), StoreError> {
+    let owner: Option<String> =
+        sqlx::query_scalar("SELECT tenant_id FROM sessions WHERE session_id=?1")
+            .bind(parent.as_str())
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(db_err)?;
+    match owner {
+        None => Err(StoreError::NotFound("parent session not found".into())),
+        Some(o) if o != tenant.as_str() => Err(StoreError::TenantMismatch),
+        Some(_) => Ok(()),
+    }
+}
+
 impl SqliteActor {
     async fn handle(&mut self, req: ActorReq) {
         match req {
+            ActorReq::EnqueueChild { spec, reply } => {
+                let _ = reply.send(self.enqueue_child(spec).await);
+            }
+            ActorReq::ChildJob {
+                tenant,
+                parent,
+                run,
+                reply,
+            } => {
+                let _ = reply.send(child_snapshot(&mut self.conn, &tenant, &parent, &run).await);
+            }
+            ActorReq::ListChildren {
+                tenant,
+                parent,
+                after,
+                limit,
+                reply,
+            } => {
+                let _ = reply.send(self.list_children(tenant, parent, after, limit).await);
+            }
+            ActorReq::ChildEvents {
+                tenant,
+                parent,
+                after,
+                limit,
+                reply,
+            } => {
+                let _ = reply.send(self.child_events(tenant, parent, after, limit).await);
+            }
+            ActorReq::ReserveChildWake {
+                tenant,
+                parent,
+                sequence,
+                run,
+                reply,
+            } => {
+                let _ = reply.send(self.reserve_child_wake(tenant, parent, sequence, run).await);
+            }
+            ActorReq::AckChildEvent {
+                tenant,
+                parent,
+                sequence,
+                run,
+                reserved_wake,
+                reply,
+            } => {
+                let _ = reply.send(
+                    self.ack_child_event(tenant, parent, sequence, run, reserved_wake)
+                        .await,
+                );
+            }
+            ActorReq::CancelQueuedChild {
+                tenant,
+                parent,
+                run,
+                reply,
+            } => {
+                let _ = reply.send(self.cancel_queued_child(tenant, parent, run).await);
+            }
             ActorReq::EnqueueRun {
                 tenant_id,
                 session_id,
@@ -797,6 +1028,125 @@ impl SqliteActor {
         }
     }
 
+    async fn enqueue_child(&mut self, spec: ChildJobSpec) -> Result<ChildJobSnapshot, StoreError> {
+        spec.validate()?;
+        let pool = spec.pool_name()?;
+        let encoded = serde_json::to_string(&spec.payload()?)
+            .map_err(|e| StoreError::Backend(e.to_string()))?;
+        self.with_immediate_tx(move|conn|Box::pin(async move{
+            let parent_tenant:Option<String>=sqlx::query_scalar("SELECT tenant_id FROM sessions WHERE session_id=?1").bind(spec.parent_session_id.as_str()).fetch_optional(&mut *conn).await.map_err(db_err)?;
+            match parent_tenant{None=>return Err(StoreError::NotFound("parent session not found".into())),Some(t) if t!=spec.tenant_id.as_str()=>return Err(StoreError::TenantMismatch),Some(_)=>{}}
+            let prior:Option<String>=sqlx::query_scalar("SELECT run_id FROM runs WHERE run_id=?1").bind(spec.run_id.as_str()).fetch_optional(&mut *conn).await.map_err(db_err)?;
+            if prior.is_some(){
+                let snap=child_snapshot(conn,&spec.tenant_id,&spec.parent_session_id,&spec.run_id).await?;
+                if snap.spec!=spec{return Err(StoreError::DuplicateIdempotencyKey("conflicting child dispatch".into()));}
+                return Ok(snap);
+            }
+            let other:Option<i64>=sqlx::query_scalar("SELECT 1 FROM sessions WHERE session_id=?1 UNION ALL SELECT 1 FROM session_entries WHERE entry_id=?2 LIMIT 1").bind(spec.child_session_id.as_str()).bind(spec.descriptor_entry_id.as_str()).fetch_optional(&mut *conn).await.map_err(db_err)?;
+            if other.is_some(){return Err(StoreError::DuplicateIdempotencyKey("child session or descriptor ID already exists".into()));}
+            let occupied:i64=sqlx::query_scalar("SELECT count(*) FROM runs r JOIN sessions s ON s.session_id=r.session_id JOIN session_entries e ON e.session_id=s.session_id AND e.run_id=r.run_id AND e.parent_entry_id IS NULL WHERE r.tenant_id=?1 AND s.tenant_id=?1 AND s.parent_session_id=?2 AND r.status IN ('queued','running','waiting_approval') AND json_extract(e.payload_json,'$.custom_type')=?3").bind(spec.tenant_id.as_str()).bind(spec.parent_session_id.as_str()).bind(allen_store::children::CHILD_JOB_ENTRY).fetch_one(&mut *conn).await.map_err(db_err)?;
+            if occupied>=i64::from(spec.max_outstanding){return Err(StoreError::Backend("child queue backpressure limit reached".into()));}
+            let now=now_ms();
+            sqlx::query("INSERT INTO sessions(tenant_id,session_id,parent_session_id,revision,branch_epoch,activity_epoch,active_leaf,created_at_ms) VALUES(?1,?2,?3,1,0,0,?4,?5)").bind(spec.tenant_id.as_str()).bind(spec.child_session_id.as_str()).bind(spec.parent_session_id.as_str()).bind(spec.descriptor_entry_id.as_str()).bind(now).execute(&mut *conn).await.map_err(db_err)?;
+            sqlx::query("INSERT INTO runs(tenant_id,run_id,session_id,pool_name,status,owner_id,owner_epoch,expires_at_ms,summary_code,created_at_ms) VALUES(?1,?2,?3,?4,'queued',NULL,0,0,NULL,?5)").bind(spec.tenant_id.as_str()).bind(spec.run_id.as_str()).bind(spec.child_session_id.as_str()).bind(pool.as_str()).bind(now).execute(&mut *conn).await.map_err(db_err)?;
+            sqlx::query("INSERT INTO session_entries(tenant_id,session_id,entry_id,parent_entry_id,run_id,created_at_ms,payload_json) VALUES(?1,?2,?3,NULL,?4,?5,?6)").bind(spec.tenant_id.as_str()).bind(spec.child_session_id.as_str()).bind(spec.descriptor_entry_id.as_str()).bind(spec.run_id.as_str()).bind(now).bind(encoded).execute(&mut *conn).await.map_err(db_err)?;
+            child_snapshot(conn,&spec.tenant_id,&spec.parent_session_id,&spec.run_id).await
+        })).await
+    }
+
+    async fn list_children(
+        &mut self,
+        tenant: TenantId,
+        parent: SessionId,
+        after: Option<RunId>,
+        limit: u32,
+    ) -> Result<Vec<ChildJobSnapshot>, StoreError> {
+        if !(1..=100).contains(&limit) {
+            return Err(StoreError::Backend("invalid child page limit".into()));
+        }
+        self.with_immediate_tx(move|conn|Box::pin(async move{
+            let owner:Option<String>=sqlx::query_scalar("SELECT tenant_id FROM sessions WHERE session_id=?1").bind(parent.as_str()).fetch_optional(&mut *conn).await.map_err(db_err)?;
+            match owner{None=>return Err(StoreError::NotFound("parent session not found".into())),Some(o) if o!=tenant.as_str()=>return Err(StoreError::TenantMismatch),Some(_)=>{}}
+            let ids:Vec<String>=sqlx::query_scalar("SELECT DISTINCT r.run_id FROM runs r JOIN sessions s ON s.session_id=r.session_id JOIN session_entries e ON e.session_id=s.session_id AND e.run_id=r.run_id AND e.parent_entry_id IS NULL WHERE r.tenant_id=?1 AND s.tenant_id=?1 AND s.parent_session_id=?2 AND e.tenant_id=?1 AND json_extract(e.payload_json,'$.custom_type')=?3 AND (?4 IS NULL OR r.run_id>?4) ORDER BY r.run_id LIMIT ?5").bind(tenant.as_str()).bind(parent.as_str()).bind(allen_store::children::CHILD_JOB_ENTRY).bind(after.as_ref().map(RunId::as_str)).bind(i64::from(limit)).fetch_all(&mut *conn).await.map_err(db_err)?;
+            let mut result=Vec::with_capacity(ids.len());
+            for id in ids{let run=RunId::try_new(id).map_err(|e|StoreError::Backend(e.to_string()))?;result.push(child_snapshot(conn,&tenant,&parent,&run).await?);}
+            Ok(result)
+        })).await
+    }
+
+    async fn child_events(
+        &mut self,
+        tenant: TenantId,
+        parent: SessionId,
+        after: Option<u64>,
+        limit: u32,
+    ) -> Result<Vec<ChildResultEvent>, StoreError> {
+        if !(1..=100).contains(&limit) {
+            return Err(StoreError::Backend("invalid event page limit".into()));
+        }
+        self.with_immediate_tx(move|conn|Box::pin(async move{
+            scoped_parent_sql(conn,&tenant,&parent).await?;
+            let cursor=i64::try_from(after.unwrap_or(0)).map_err(|e|StoreError::Backend(e.to_string()))?;
+            let rows=sqlx::query("SELECT * FROM child_result_events WHERE tenant_id=?1 AND parent_session_id=?2 AND acknowledged=0 AND sequence>?3 ORDER BY sequence LIMIT ?4").bind(tenant.as_str()).bind(parent.as_str()).bind(cursor).bind(i64::from(limit)).fetch_all(&mut *conn).await.map_err(db_err)?;
+            rows.iter().map(child_event_row).collect()
+        })).await
+    }
+
+    async fn reserve_child_wake(
+        &mut self,
+        tenant: TenantId,
+        parent: SessionId,
+        sequence: u64,
+        run: RunId,
+    ) -> Result<ChildResultEvent, StoreError> {
+        self.with_immediate_tx(move|conn|Box::pin(async move{
+            scoped_parent_sql(conn,&tenant,&parent).await?;
+            let pending:Option<i64>=sqlx::query_scalar("SELECT 1 FROM child_result_events WHERE tenant_id=?1 AND parent_session_id=?2 AND wake_reserved=1 AND acknowledged=0 LIMIT 1").bind(tenant.as_str()).bind(parent.as_str()).fetch_optional(&mut *conn).await.map_err(db_err)?;
+            if pending.is_some(){return Err(StoreError::Backend("parent has a pending wake; reconcile its receipt".into()));}
+            let seq=i64::try_from(sequence).map_err(|e|StoreError::Backend(e.to_string()))?;
+            let row=sqlx::query("SELECT * FROM child_result_events WHERE tenant_id=?1 AND parent_session_id=?2 AND sequence=?3 AND run_id=?4").bind(tenant.as_str()).bind(parent.as_str()).bind(seq).bind(run.as_str()).fetch_optional(&mut *conn).await.map_err(db_err)?.ok_or_else(||StoreError::NotFound("scoped child event not found".into()))?;
+            let mut event=child_event_row(&row)?;
+            if event.acknowledged||event.wake_reserved{return Err(StoreError::Backend("event already consumed or wake reserved".into()));}
+            sqlx::query("UPDATE child_result_events SET wake_reserved=1 WHERE sequence=?1").bind(seq).execute(&mut *conn).await.map_err(db_err)?;
+            event.wake_reserved=true;Ok(event)
+        })).await
+    }
+
+    async fn ack_child_event(
+        &mut self,
+        tenant: TenantId,
+        parent: SessionId,
+        sequence: u64,
+        run: RunId,
+        reserved_wake: bool,
+    ) -> Result<ChildResultEvent, StoreError> {
+        self.with_immediate_tx(move|conn|Box::pin(async move{
+            scoped_parent_sql(conn,&tenant,&parent).await?;
+            let seq=i64::try_from(sequence).map_err(|e|StoreError::Backend(e.to_string()))?;
+            let row=sqlx::query("SELECT * FROM child_result_events WHERE tenant_id=?1 AND parent_session_id=?2 AND sequence=?3 AND run_id=?4").bind(tenant.as_str()).bind(parent.as_str()).bind(seq).bind(run.as_str()).fetch_optional(&mut *conn).await.map_err(db_err)?.ok_or_else(||StoreError::NotFound("scoped child event not found".into()))?;
+            let mut event=child_event_row(&row)?;
+            if event.wake_reserved!=reserved_wake{return Err(StoreError::Backend("child event reservation mode changed".into()));}
+            if !event.acknowledged{sqlx::query("UPDATE child_result_events SET acknowledged=1 WHERE sequence=?1").bind(seq).execute(&mut *conn).await.map_err(db_err)?;event.acknowledged=true;}
+            Ok(event)
+        })).await
+    }
+
+    async fn cancel_queued_child(
+        &mut self,
+        tenant: TenantId,
+        parent: SessionId,
+        run: RunId,
+    ) -> Result<ChildJobSnapshot, StoreError> {
+        self.with_immediate_tx(move|conn|Box::pin(async move{
+            let mut snap=child_snapshot(conn,&tenant,&parent,&run).await?;
+            if snap.status==RunStatus::Cancelled{return Ok(snap);}
+            if snap.status!=RunStatus::Queued{return Err(StoreError::Backend("child is not queued; use active runtime cancellation".into()));}
+            let changed=sqlx::query("UPDATE runs SET status='cancelled',summary_code='cancelled-before-claim' WHERE tenant_id=?1 AND run_id=?2 AND status='queued'").bind(tenant.as_str()).bind(run.as_str()).execute(&mut *conn).await.map_err(db_err)?.rows_affected();
+            if changed!=1{return Err(StoreError::Backend("child cancellation lost queue claim race".into()));}
+            snap.status=RunStatus::Cancelled;snap.summary_code=Some("cancelled-before-claim".into());append_child_event(conn,&snap).await?;Ok(snap)
+        })).await
+    }
+
     #[tracing::instrument(
         name = "allen_sqlite.create_session",
         skip_all,
@@ -859,6 +1209,9 @@ impl SqliteActor {
         let tenant = tenant_id.as_str().to_owned();
         let sess = session_id.as_str().to_owned();
         let run = run_id.as_str().to_owned();
+        if pool_name.as_str().starts_with("allen:child:") {
+            return Err(StoreError::Backend("reserved child queue pool".into()));
+        }
         let pool = pool_name.as_str().to_owned();
         self.with_immediate_tx(move |conn| {
             Box::pin(async move {
@@ -873,6 +1226,7 @@ impl SqliteActor {
                     Some(t) if t != tenant => return Err(StoreError::TenantMismatch),
                     Some(_) => {}
                 }
+                reject_managed_child(conn,&sess).await?;
                 let dup: Option<String> =
                     sqlx::query_scalar("SELECT run_id FROM runs WHERE run_id = ?1")
                         .bind(&run)
@@ -930,6 +1284,7 @@ impl SqliteActor {
                     Some(t) if t != tenant.as_str() => return Err(StoreError::TenantMismatch),
                     Some(_) => {}
                 }
+                reject_managed_child(conn,sess.as_str()).await?;
 
                 let now = now_ms();
                 let expires = expires_at_from(now, ttl);
@@ -1265,6 +1620,12 @@ impl SqliteActor {
                         "finish_run lost race on run {}",
                         lease_clone.run_id()
                     )));
+                }
+                let parent:Option<String>=sqlx::query_scalar("SELECT s.parent_session_id FROM sessions s JOIN session_entries e ON e.session_id=s.session_id WHERE s.session_id=?1 AND e.run_id=?2 AND e.parent_entry_id IS NULL AND json_extract(e.payload_json,'$.custom_type')=?3").bind(lease_clone.session_id().as_str()).bind(lease_clone.run_id().as_str()).bind(allen_store::children::CHILD_JOB_ENTRY).fetch_optional(&mut *conn).await.map_err(db_err)?;
+                if let Some(parent)=parent{
+                    let parent=SessionId::try_new(parent).map_err(|e|StoreError::Backend(e.to_string()))?;
+                    let snapshot=child_snapshot(conn,lease_clone.tenant_id(),&parent,lease_clone.run_id()).await?;
+                    append_child_event(conn,&snapshot).await?;
                 }
                 Ok(())
             })
@@ -2020,6 +2381,127 @@ impl SqliteActor {
         .map_err(db_err)?;
         let micros = parse_u64_col(sum, "cost_micro_usd")?;
         Ok(MicroUsd::from_micros_clamped(micros))
+    }
+}
+
+impl ChildJobStore for SqliteAgentStore {
+    fn enqueue_child<'a>(
+        &'a self,
+        spec: &'a ChildJobSpec,
+    ) -> BoxFuture<'a, Result<ChildJobSnapshot, StoreError>> {
+        Box::pin(async move {
+            self.call(|reply| ActorReq::EnqueueChild {
+                spec: spec.clone(),
+                reply,
+            })
+            .await
+        })
+    }
+    fn child_job<'a>(
+        &'a self,
+        tenant: &'a TenantId,
+        parent: &'a SessionId,
+        run: &'a RunId,
+    ) -> BoxFuture<'a, Result<ChildJobSnapshot, StoreError>> {
+        Box::pin(async move {
+            self.call(|reply| ActorReq::ChildJob {
+                tenant: tenant.clone(),
+                parent: parent.clone(),
+                run: run.clone(),
+                reply,
+            })
+            .await
+        })
+    }
+    fn list_child_jobs<'a>(
+        &'a self,
+        tenant: &'a TenantId,
+        parent: &'a SessionId,
+        after: Option<&'a RunId>,
+        limit: u32,
+    ) -> BoxFuture<'a, Result<Vec<ChildJobSnapshot>, StoreError>> {
+        Box::pin(async move {
+            self.call(|reply| ActorReq::ListChildren {
+                tenant: tenant.clone(),
+                parent: parent.clone(),
+                after: after.cloned(),
+                limit,
+                reply,
+            })
+            .await
+        })
+    }
+    fn child_result_events<'a>(
+        &'a self,
+        tenant: &'a TenantId,
+        parent: &'a SessionId,
+        after: Option<u64>,
+        limit: u32,
+    ) -> BoxFuture<'a, Result<Vec<ChildResultEvent>, StoreError>> {
+        Box::pin(async move {
+            self.call(|reply| ActorReq::ChildEvents {
+                tenant: tenant.clone(),
+                parent: parent.clone(),
+                after,
+                limit,
+                reply,
+            })
+            .await
+        })
+    }
+    fn reserve_child_wake<'a>(
+        &'a self,
+        tenant: &'a TenantId,
+        parent: &'a SessionId,
+        sequence: u64,
+        run: &'a RunId,
+    ) -> BoxFuture<'a, Result<ChildResultEvent, StoreError>> {
+        Box::pin(async move {
+            self.call(|reply| ActorReq::ReserveChildWake {
+                tenant: tenant.clone(),
+                parent: parent.clone(),
+                sequence,
+                run: run.clone(),
+                reply,
+            })
+            .await
+        })
+    }
+    fn acknowledge_child_event<'a>(
+        &'a self,
+        tenant: &'a TenantId,
+        parent: &'a SessionId,
+        sequence: u64,
+        run: &'a RunId,
+        reserved_wake: bool,
+    ) -> BoxFuture<'a, Result<ChildResultEvent, StoreError>> {
+        Box::pin(async move {
+            self.call(|reply| ActorReq::AckChildEvent {
+                tenant: tenant.clone(),
+                parent: parent.clone(),
+                sequence,
+                run: run.clone(),
+                reserved_wake,
+                reply,
+            })
+            .await
+        })
+    }
+    fn cancel_queued_child<'a>(
+        &'a self,
+        tenant: &'a TenantId,
+        parent: &'a SessionId,
+        run: &'a RunId,
+    ) -> BoxFuture<'a, Result<ChildJobSnapshot, StoreError>> {
+        Box::pin(async move {
+            self.call(|reply| ActorReq::CancelQueuedChild {
+                tenant: tenant.clone(),
+                parent: parent.clone(),
+                run: run.clone(),
+                reply,
+            })
+            .await
+        })
     }
 }
 

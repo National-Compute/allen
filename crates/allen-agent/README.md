@@ -79,3 +79,53 @@ cargo clippy --locked -p allen-agent --all-targets --all-features -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --locked -p allen-agent --no-deps --all-features
 RUSTDOCFLAGS="-D warnings" cargo doc --locked -p allen-agent --no-deps --no-default-features
 ```
+
+## Opt-in queued read-only child jobs
+
+`queued_children::ReadOnlyChildCoordinator` exposes a provider-independent
+native queue for a single conversational parent. Supply an existing parent
+session, a shared spend ledger and one shared host admission semaphore (leave
+capacity for the interactive parent). The host approves 0–20 worker slots and
+named `ChildProfile` values with model/provider, protocol, role, reasoning,
+output/token/spend limits and shared resource admission. The model may select
+only a permitted profile, stable key and bounded assignment via the typed
+`submit_child` Delegate tool. A zero-worker coordinator rejects submission and
+dispatch but can inspect prior jobs.
+
+Each job atomically receives an independent child session and queued native run.
+The host calls `run_next` in its service loop; concurrent calls dispatch
+rolling jobs fairly across available profiles without waiting for an entire
+batch. `status`, `list`, `result` and `events` are parent-scoped. Results
+contain a bounded preview and immutable native entry ID and digest. Register
+`result_tool` separately under a read ceiling if the parent needs the answer;
+its contents remain untrusted. The host may cancel queued jobs durably or
+request cancellation of a running job it owns. Only recorded settlement
+confirms cancellation.
+
+For a completed child, an explicit host `prepare_wake` reservation creates a
+typed peer-origin follow-up. A host serializes idle wake delivery through
+`AgentSession::deliver_child_wake_and_wait` alongside human sends; the awaited
+driver drains output before accepting the next prompt. Enable
+`AgentBuilder::with_lease_heartbeat` to maintain the parent lease during idle
+periods. After completion,
+`acknowledge_wake` checks the exact stored parent command receipt; reading
+events or receiving a provisional notification never acknowledges a wake.
+The parent must independently review results. A crash with uncertain delivery
+or unknown spend must be reconciled by the host, not blindly restarted.
+The host owns parent writer exclusivity, scheduling, service lifetime,
+provider permits and any external notification or approval experience.
+
+This first implementation permits **no child tools**, no nested delegation,
+and bounds assignment text to 16 KiB. It is not a full multi-tool skill runner
+or a context-window extension; adding read tools requires explicit narrow
+allowlists and provenance policy. The coordinator assumes one process owns
+its parent and shares admission/ledger across its providers. It does not
+implement distributed aggregate admission or multi-tenant scheduling. It
+never infers provider capacity, and does not supply a daemon or GUI. Persistent
+stores are required for restart recovery; memory storage is process-local.
+
+Offline reproducible SDK and backend conformance:
+
+```sh
+cargo test --locked -p allen-agent --features sqlite --test queued_child_sdk --test queued_child_holdout
+```

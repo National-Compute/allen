@@ -110,10 +110,12 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+pub mod children;
 #[cfg(any(test, feature = "conformance"))]
 #[cfg_attr(docsrs, doc(cfg(feature = "conformance")))]
 pub mod conformance;
 pub mod memory;
+pub use children::{ChildJobSnapshot, ChildJobSpec, ChildJobStore, ChildResultEvent};
 
 /// Re-exports the core Layer 1 persistence traits, checkpoint payloads, [`StoreError`], and
 /// [`InMemoryStore`] for concise imports (`use allen_store::prelude::*;`).

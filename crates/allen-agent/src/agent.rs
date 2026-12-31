@@ -31,10 +31,10 @@ use allen_policy::spend::BudgetLimits;
 use allen_runtime::tools::{StaticToolRegistry, Tool, ToolRegistryError};
 use allen_runtime::{
     AfterModelCallContext, CompactionConfig, DecisionError, DecisionOptions, DecisionQuestion,
-    DecisionRequest, DecisionResult, EffectApprovalHook, EventSink, FinalAnswerCheck, PromptPrefix,
-    RunOutcome, RuntimeEvent, RuntimeHook, RuntimeOptions, SessionRuntime, SharedSpendLedger,
-    SteerInterruptPolicy, ToolLoopGuardConfig, ToolResultContext, TurnStopReason, UsageMetricsSink,
-    decide as runtime_decide,
+    DecisionRequest, DecisionResult, EffectApprovalHook, EventSink, FinalAnswerCheck,
+    LeaseHeartbeat, PromptPrefix, RunOutcome, RuntimeEvent, RuntimeHook, RuntimeOptions,
+    SessionRuntime, SharedSpendLedger, SteerInterruptPolicy, ToolLoopGuardConfig,
+    ToolResultContext, TurnStopReason, UsageMetricsSink, decide as runtime_decide,
 };
 use allen_store::{AgentStore, InMemoryStore, LeaseStore, OwnerId, SessionStore, StoreError};
 #[cfg(feature = "sqlite")]
@@ -420,6 +420,7 @@ pub struct AgentBuilder<S: AgentStore = InMemoryStore> {
     final_check: Option<Arc<dyn FinalAnswerCheck>>,
     shared_spend_ledger: Option<Arc<SharedSpendLedger>>,
     soft_stop_ratio: Option<f32>,
+    lease_heartbeat: Option<LeaseHeartbeat>,
     final_turn_prompt: Option<String>,
     skills_dirs: Vec<PathBuf>,
     todo_tool: bool,
@@ -481,6 +482,7 @@ impl AgentBuilder<InMemoryStore> {
             final_check: None,
             shared_spend_ledger: None,
             soft_stop_ratio: None,
+            lease_heartbeat: None,
             final_turn_prompt: None,
             skills_dirs: Vec::new(),
             todo_tool: false,
@@ -665,6 +667,7 @@ impl<S: AgentStore + 'static> AgentBuilder<S> {
             final_check: self.final_check,
             shared_spend_ledger: self.shared_spend_ledger,
             soft_stop_ratio: self.soft_stop_ratio,
+            lease_heartbeat: self.lease_heartbeat,
             final_turn_prompt: self.final_turn_prompt,
             skills_dirs: self.skills_dirs,
             todo_tool: self.todo_tool,
@@ -735,6 +738,7 @@ impl<S: AgentStore + 'static> AgentBuilder<S> {
             final_check: self.final_check,
             shared_spend_ledger: self.shared_spend_ledger,
             soft_stop_ratio: self.soft_stop_ratio,
+            lease_heartbeat: self.lease_heartbeat,
             final_turn_prompt: self.final_turn_prompt,
             skills_dirs: self.skills_dirs,
             todo_tool: self.todo_tool,
@@ -868,6 +872,14 @@ impl<S: AgentStore + 'static> AgentBuilder<S> {
     #[must_use]
     pub fn with_soft_stop_ratio(mut self, ratio: f32) -> Self {
         self.soft_stop_ratio = ratio.is_finite().then(|| ratio.clamp(0.50, 0.95));
+        self
+    }
+
+    /// Keep an opt-in long-lived parent session lease renewed, including idle
+    /// periods. The runtime cancels on stale fence rather than stealing a
+    /// lease. Ordinary short-lived sessions keep their existing default.
+    pub fn with_lease_heartbeat(mut self, heartbeat: LeaseHeartbeat) -> Self {
+        self.lease_heartbeat = Some(heartbeat);
         self
     }
 
@@ -1179,6 +1191,7 @@ impl<S: AgentStore + 'static> AgentBuilder<S> {
             final_check: self.final_check,
             shared_spend_ledger: self.shared_spend_ledger,
             soft_stop_ratio: self.soft_stop_ratio,
+            lease_heartbeat: self.lease_heartbeat,
             final_turn_prompt: self.final_turn_prompt,
             mcp_profile: self.mcp_profile,
             http_mcp_servers: self.http_mcp_servers,
@@ -1224,6 +1237,7 @@ pub struct Agent<S: AgentStore = InMemoryStore> {
     final_check: Option<Arc<dyn FinalAnswerCheck>>,
     shared_spend_ledger: Option<Arc<SharedSpendLedger>>,
     soft_stop_ratio: Option<f32>,
+    lease_heartbeat: Option<LeaseHeartbeat>,
     final_turn_prompt: Option<String>,
     mcp_profile: Option<(PathBuf, Option<String>)>,
     http_mcp_servers: Vec<(String, String, BTreeMap<String, String>, McpClientOptions)>,
@@ -1413,7 +1427,8 @@ impl<S: AgentStore + 'static> Agent<S> {
                 &self.tenant_id,
                 &session_id,
                 &owner_id,
-                Duration::from_secs(3600),
+                self.lease_heartbeat
+                    .map_or(Duration::from_secs(3600), |h| h.ttl().get()),
             )
             .await?;
 
@@ -1443,6 +1458,9 @@ impl<S: AgentStore + 'static> Agent<S> {
             .with_approval_hook(approval_hook)
             .with_runtime_hook(tracker_hook);
 
+        if let Some(heartbeat) = self.lease_heartbeat {
+            options = options.with_lease_heartbeat(heartbeat);
+        }
         if let Some(temp) = self.temperature {
             options = options.with_temperature(temp);
         }
@@ -1480,9 +1498,13 @@ impl<S: AgentStore + 'static> Agent<S> {
             options = options.with_runtime_hook(Arc::clone(hook));
         }
 
-        let mut runtime_builder =
-            SessionRuntime::builder(store, Arc::clone(&self.provider), gate, tool_registry)
-                .with_events(event_sink);
+        let mut runtime_builder = SessionRuntime::builder(
+            store.clone(),
+            Arc::clone(&self.provider),
+            gate,
+            tool_registry,
+        )
+        .with_events(event_sink);
         if let Some(ref check) = self.final_check {
             runtime_builder = runtime_builder.with_final_check(Arc::clone(check));
         }
@@ -1522,6 +1544,8 @@ impl<S: AgentStore + 'static> Agent<S> {
             tenant_id: self.tenant_id.clone(),
             usage_metrics_sink: self.usage_metrics_sink.clone(),
             todo_state: self.todo_state.clone(),
+            wake_store: store.clone(),
+            child_wake_in_flight: false,
             _store: std::marker::PhantomData,
         };
 
@@ -1588,6 +1612,8 @@ pub struct AgentSession<S: AgentStore = InMemoryStore> {
     tenant_id: TenantId,
     usage_metrics_sink: Option<Arc<dyn UsageMetricsSink>>,
     todo_state: Option<Arc<Mutex<Vec<TodoItem>>>>,
+    wake_store: Arc<dyn AgentStore>,
+    child_wake_in_flight: bool,
     _store: std::marker::PhantomData<fn() -> S>,
 }
 
@@ -1611,6 +1637,8 @@ impl<S: AgentStore> Drop for AgentSession<S> {
 #[derive(Clone)]
 pub struct SessionControlHandle {
     session_id: SessionId,
+    tenant_id: TenantId,
+    wake_store: Arc<dyn AgentStore>,
     cmd_tx: mpsc::Sender<SessionCommand>,
     cancel_tx: watch::Sender<bool>,
 }
@@ -1667,6 +1695,33 @@ impl SessionControlHandle {
             .map_err(|_| AgentError::SessionClosed)
     }
 
+    /// Sends a one-use, host-reserved child wake through this existing parent
+    /// lease, preserving exact peer origin and deterministic command ID.
+    /// This is a control-channel primitive, not an idle-session driver.
+    /// Hosts must use the awaited AgentSession method for idle automatic wakes
+    /// so events and tracker state are drained before a subsequent human turn.
+    /// # Errors
+    /// Rejects a different parent session or closed runtime channel.
+    pub(crate) async fn deliver_child_wake(
+        &self,
+        wake: crate::queued_children::ChildWake,
+    ) -> Result<CommandId, AgentError> {
+        if wake.parent != self.session_id
+            || wake.tenant != self.tenant_id
+            || !Arc::ptr_eq(&wake.store, &self.wake_store)
+        {
+            return Err(AgentError::InvalidConfiguration(
+                "child wake targets a different parent session".into(),
+            ));
+        }
+        let id = wake.command.command_id.clone();
+        self.cmd_tx
+            .send(wake.command)
+            .await
+            .map_err(|_| AgentError::SessionClosed)?;
+        Ok(id)
+    }
+
     /// Signals cancellation (`PriorityStop` + cancel watch) to stop the active turn immediately.
     ///
     /// # Errors
@@ -1696,6 +1751,8 @@ impl<S: AgentStore + 'static> AgentSession<S> {
     pub fn control_handle(&self) -> SessionControlHandle {
         SessionControlHandle {
             session_id: self.session_id.clone(),
+            tenant_id: self.tenant_id.clone(),
+            wake_store: self.wake_store.clone(),
             cmd_tx: self.cmd_tx.clone(),
             cancel_tx: self.cancel_tx.clone(),
         }
@@ -1802,6 +1859,9 @@ impl<S: AgentStore + 'static> AgentSession<S> {
         if self.closed {
             return Err(AgentError::SessionClosed);
         }
+        if self.child_wake_in_flight {
+            return Err(AgentError::InvalidConfiguration("child wake drive interrupted; close and reconcile its native receipt before continuing".into()));
+        }
         if let Some(ref pending) = self.pending_approval {
             return Err(AgentError::ApprovalPending {
                 approval_id: pending.public.approval_id.clone(),
@@ -1836,6 +1896,60 @@ impl<S: AgentStore + 'static> AgentSession<S> {
             self.disarm_soft_stop_timer();
         }
         result
+    }
+
+    /// Deliver an exact reserved child wake to an idle conversational parent
+    /// and drive its native turn to settlement before accepting another prompt.
+    /// Serialize this operation with human sends in the host's parent actor.
+    /// A returned approval pause or error is not a successful wake receipt.
+    /// # Errors
+    /// Rejects closed/paused sessions, foreign wake identity, or runtime errors.
+    pub async fn deliver_child_wake_and_wait(
+        &mut self,
+        wake: crate::queued_children::ChildWake,
+    ) -> Result<(CommandId, AgentOutput), AgentError> {
+        if self.closed {
+            return Err(AgentError::SessionClosed);
+        }
+        if self.child_wake_in_flight {
+            return Err(AgentError::InvalidConfiguration("child wake drive interrupted; close and reconcile its native receipt before continuing".into()));
+        }
+        if let Some(ref pending) = self.pending_approval {
+            return Err(AgentError::ApprovalPending {
+                approval_id: pending.public.approval_id.clone(),
+            });
+        }
+        // Scope validation precedes tracker changes or notification.
+        if wake.parent != self.session_id
+            || wake.tenant != self.tenant_id
+            || !Arc::ptr_eq(&wake.store, &self.wake_store)
+        {
+            return Err(AgentError::InvalidConfiguration(
+                "child wake targets a different parent session".into(),
+            ));
+        }
+        self.tracker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reset_for_submission();
+        self.arm_soft_stop_timer();
+        self.child_wake_in_flight = true;
+        let id = match self.control_handle().deliver_child_wake(wake).await {
+            Ok(id) => id,
+            Err(e) => {
+                self.disarm_soft_stop_timer();
+                return Err(e);
+            }
+        };
+        let result = self.drive_turn(&id).await;
+        if !matches!(
+            result.as_ref().map(|o| &o.stop_reason),
+            Ok(StopReason::AwaitingApproval(_))
+        ) {
+            self.disarm_soft_stop_timer();
+        }
+        self.child_wake_in_flight = result.is_err();
+        result.map(|output| (id, output))
     }
 
     fn arm_soft_stop_timer(&mut self) {
