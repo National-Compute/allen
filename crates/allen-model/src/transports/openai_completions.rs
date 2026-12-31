@@ -20,6 +20,52 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 use tokio::sync::mpsc;
 
+/// Tracks terminal metadata separately from tool calls. Null/absent finish
+/// reasons are common in intermediate chunks and some compatible servers.
+#[derive(Default)]
+struct CompletionsFinish {
+    reason: Option<StopReason>,
+    refused: bool,
+}
+
+impl CompletionsFinish {
+    fn observe_reason(&mut self, choice: &serde_json::Value) {
+        if let Some(value) = choice.get("finish_reason").filter(|v| !v.is_null()) {
+            let observed = match value.as_str() {
+                Some("stop") => StopReason::Stop,
+                Some("tool_calls" | "function_call") => StopReason::ToolUse,
+                Some("length") => StopReason::Length,
+                _ => StopReason::Aborted,
+            };
+            // Conflicting explicit terminal frames must not revive a rejected answer.
+            self.reason = Some(match self.reason {
+                Some(previous) if previous != observed => StopReason::Aborted,
+                _ => observed,
+            });
+        }
+    }
+
+    fn observe_message(&mut self, message: &serde_json::Value) {
+        if message
+            .get("refusal")
+            .is_some_and(|v| !v.is_null() && v.as_str() != Some(""))
+        {
+            self.refused = true;
+        }
+    }
+
+    fn resolve(&self, has_tools: bool) -> StopReason {
+        if self.refused {
+            return StopReason::Aborted;
+        }
+        match self.reason {
+            Some(StopReason::Stop) | None if has_tools => StopReason::ToolUse,
+            Some(reason) => reason,
+            None => StopReason::Aborted,
+        }
+    }
+}
+
 /// OpenAI and OpenRouter report `prompt_tokens` inclusive of `prompt_tokens_details.cached_tokens`.
 /// Subtract cached reads so `TokenUsage::input_tokens` represents non-cached input tokens and
 /// `TokenUsage::total()` / `ModelPricing::estimate()` never double-count cached reads.
@@ -70,7 +116,7 @@ pub(super) async fn stream_openai_completions_live(
     let mut decoder = SseFrameDecoder::new();
     let mut text_acc = String::new();
     let mut tool_calls: BTreeMap<u32, (String, String, String)> = BTreeMap::new();
-    let mut stop_reason = StopReason::Stop;
+    let mut finish = CompletionsFinish::default();
     let mut usage = TokenUsage::default();
     let mut reported_cost = None;
     let mut answering_provider: Option<String> = None;
@@ -184,6 +230,7 @@ pub(super) async fn stream_openai_completions_live(
                 .and_then(|a| a.first())
             {
                 if let Some(delta) = choice.get("delta") {
+                    finish.observe_message(delta);
                     if let Some(t) = delta.get("content").and_then(|v| v.as_str())
                         && !t.is_empty()
                     {
@@ -266,13 +313,7 @@ pub(super) async fn stream_openai_completions_live(
                         }
                     }
                 }
-                if let Some(fr) = choice.get("finish_reason").and_then(|v| v.as_str()) {
-                    stop_reason = match fr {
-                        "tool_calls" => StopReason::ToolUse,
-                        "length" => StopReason::Length,
-                        _ => StopReason::Stop,
-                    };
-                }
+                finish.observe_reason(choice);
             }
         }
     }
@@ -326,8 +367,12 @@ pub(super) async fn stream_openai_completions_live(
     }
     let _ = tx
         .send(StreamEvent::Done(CompletionResponse {
+            stop_reason: finish.resolve(
+                content
+                    .iter()
+                    .any(|b| matches!(b, ContentBlock::ToolCall { .. })),
+            ),
             content,
-            stop_reason,
             usage,
             reported_cost,
             answering_provider: resolved_provider,
@@ -540,7 +585,7 @@ pub(crate) fn parse_openai_completions_sse(
     let mut events = vec![StreamEvent::Start];
     let mut text_acc = String::new();
     let mut tool_calls: BTreeMap<u32, (String, String, String)> = BTreeMap::new();
-    let mut stop_reason = StopReason::Stop;
+    let mut finish = CompletionsFinish::default();
     let mut usage = TokenUsage::default();
     let mut reported_cost = None;
     let mut answering_provider = None;
@@ -587,6 +632,7 @@ pub(crate) fn parse_openai_completions_sse(
             .and_then(|a| a.first())
         {
             if let Some(delta) = choice.get("delta") {
+                finish.observe_message(delta);
                 if let Some(t) = delta.get("content").and_then(|v| v.as_str())
                     && !t.is_empty()
                 {
@@ -623,13 +669,7 @@ pub(crate) fn parse_openai_completions_sse(
                     }
                 }
             }
-            if let Some(fr) = choice.get("finish_reason").and_then(|v| v.as_str()) {
-                stop_reason = match fr {
-                    "tool_calls" => StopReason::ToolUse,
-                    "length" => StopReason::Length,
-                    _ => StopReason::Stop,
-                };
-            }
+            finish.observe_reason(choice);
         }
     }
 
@@ -653,8 +693,12 @@ pub(crate) fn parse_openai_completions_sse(
     Ok((
         events,
         CompletionResponse {
+            stop_reason: finish.resolve(
+                content
+                    .iter()
+                    .any(|b| matches!(b, ContentBlock::ToolCall { .. })),
+            ),
             content,
-            stop_reason,
             usage,
             reported_cost,
             answering_provider,
@@ -678,13 +722,14 @@ pub(super) fn parse_openai_completions_json(
     }
     let mut content = Vec::new();
     let mut events = vec![StreamEvent::Start];
-    let mut stop_reason = StopReason::Stop;
+    let mut finish = CompletionsFinish::default();
     if let Some(choice) = val
         .get("choices")
         .and_then(|v| v.as_array())
         .and_then(|a| a.first())
     {
         if let Some(msg) = choice.get("message") {
+            finish.observe_message(msg);
             if let Some(t) = msg.get("content").and_then(|v| v.as_str())
                 && !t.is_empty()
             {
@@ -722,21 +767,9 @@ pub(super) fn parse_openai_completions_json(
                 }
             }
         }
-        if let Some(fr) = choice.get("finish_reason").and_then(|v| v.as_str()) {
-            stop_reason = match fr {
-                "tool_calls" => StopReason::ToolUse,
-                "length" => StopReason::Length,
-                _ => StopReason::Stop,
-            };
-        }
+        finish.observe_reason(choice);
     }
-    if stop_reason != StopReason::Length
-        && content
-            .iter()
-            .any(|b| matches!(b, ContentBlock::ToolCall { .. }))
-    {
-        stop_reason = StopReason::ToolUse;
-    }
+
     let usage = val
         .get("usage")
         .filter(|v| v.is_object())
@@ -749,8 +782,12 @@ pub(super) fn parse_openai_completions_json(
     Ok((
         events,
         CompletionResponse {
+            stop_reason: finish.resolve(
+                content
+                    .iter()
+                    .any(|b| matches!(b, ContentBlock::ToolCall { .. })),
+            ),
             content,
-            stop_reason,
             usage,
             reported_cost: val
                 .pointer("/usage/cost")

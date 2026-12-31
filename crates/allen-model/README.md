@@ -18,3 +18,11 @@ cargo test -p allen-model --all-features
 cargo test -p allen-model --no-default-features
 cargo check -p allen-model --no-default-features --target wasm32-unknown-unknown
 ```
+
+Explicit unknown, refusal, cancelled or incomplete provider finish metadata
+is normalized to an aborted response, not a natural stop. Output-limit
+metadata remains Length. Available text is preserved for review; an SSE
+termination marker alone does not establish a complete answer. Chat
+Completions and Google responses with structured tool calls and no finish
+reason remain ToolUse; explicit unknown or filtered outcomes do not execute
+those calls.
