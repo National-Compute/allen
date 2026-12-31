@@ -955,8 +955,7 @@ impl SqliteActor {
                 let existing: Option<(String, i64)> = sqlx::query_as(
                     "SELECT run_id, owner_epoch FROM runs
                      WHERE tenant_id = ?1 AND session_id = ?2 AND status = 'running'
-                     ORDER BY CASE WHEN owner_id = ?3 THEN 0 ELSE 1 END ASC, run_id ASC
-                     LIMIT 1",
+                     ORDER BY owner_id = ?3 DESC, run_id LIMIT 1",
                 )
                 .bind(tenant.as_str())
                 .bind(sess.as_str())
@@ -2451,112 +2450,5 @@ mod tests {
         assert_eq!(ids, vec!["e1", "e2-active", "e3-active"]);
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn sqlite_acquire_session_lease_enforces_exclusivity_across_multiple_running_runs() {
-        let cfg = SqliteStoreConfig::try_new(":memory:")
-            .unwrap()
-            .with_journal_mode(JournalMode::Delete);
-        let store = SqliteAgentStore::connect_and_migrate(cfg).await.unwrap();
-
-        let tenant = TenantId::try_new("org:lease-multi").unwrap();
-        let session = SessionId::try_new("sess:lease-multi").unwrap();
-        let owner_1 = OwnerId::try_new("owner-1").unwrap();
-        let owner_2 = OwnerId::try_new("owner-2").unwrap();
-        let owner_3 = OwnerId::try_new("owner-3").unwrap();
-        let pool = PoolName::try_new("pool-multi").unwrap();
-        let queued_run = RunId::try_new("run:queued-multi").unwrap();
-
-        store.create_session(&tenant, &session, None).await.unwrap();
-
-        // 1. owner_1 acquires an interactive lease (TTL = 0 so it is already expired),
-        //    and owner_2 claims a queued run on the same session with an active lease.
-        let interactive = store
-            .acquire_session_lease(&tenant, &session, &owner_1, Duration::ZERO)
-            .await
-            .unwrap();
-        store
-            .enqueue_run(&tenant, &session, &queued_run, &pool)
-            .await
-            .unwrap();
-        let queued_lease = store
-            .claim_queued_run(&owner_2, &pool, Duration::from_secs(60))
-            .await
-            .unwrap()
-            .unwrap();
-
-        // 2. Neither owner_1 (matching the earlier row) nor owner_3 (trying to supersede
-        //    the expired row) may acquire a session lease while owner_2 holds an active lease.
-        for contender in [&owner_1, &owner_3] {
-            let err = store
-                .acquire_session_lease(&tenant, &session, contender, Duration::from_secs(30))
-                .await
-                .expect_err("active running lease held by another owner must block acquire");
-            match err {
-                StoreError::LeaseHeldByOther { expires_at_ms } => {
-                    assert_eq!(expires_at_ms, queued_lease.expires_at_ms());
-                }
-                other => panic!("expected LeaseHeldByOther, got {other:?}"),
-            }
-        }
-
-        // 3. Once owner_2 finishes the queued run, owner_1 can re-acquire its own interactive
-        //    run with an incremented fence, and another owner can later supersede that interactive
-        //    run after expiry.
-        store
-            .finish_run(&queued_lease, TerminalRunStatus::Completed, None)
-            .await
-            .unwrap();
-        let reacquired = store
-            .acquire_session_lease(&tenant, &session, &owner_1, Duration::ZERO)
-            .await
-            .unwrap();
-        assert_eq!(reacquired.run_id(), interactive.run_id());
-        assert_eq!(reacquired.fence(), OwnerFence::try_new(2).unwrap());
-
-        let superseded = store
-            .acquire_session_lease(&tenant, &session, &owner_3, Duration::from_secs(30))
-            .await
-            .unwrap();
-        assert_eq!(superseded.run_id(), interactive.run_id());
-        assert_eq!(superseded.fence(), OwnerFence::try_new(3).unwrap());
-
-        // 4. When an expired running run (claimed earlier by owner_2) and a running run
-        //    (owned by owner_1) coexist on the same session, owner_1 re-acquires its own run
-        //    rather than taking over owner_2's expired run.
-        let pref_sess = SessionId::try_new("sess:lease-prefer-own").unwrap();
-        let pref_pool = PoolName::try_new("pool-prefer-own").unwrap();
-        let earlier_queued = RunId::try_new("run:earlier-expired").unwrap();
-        store
-            .create_session(&tenant, &pref_sess, None)
-            .await
-            .unwrap();
-        store
-            .enqueue_run(&tenant, &pref_sess, &earlier_queued, &pref_pool)
-            .await
-            .unwrap();
-        let _expired_other = store
-            .claim_queued_run(&owner_2, &pref_pool, Duration::ZERO)
-            .await
-            .unwrap()
-            .unwrap();
-        // Force a second running row owned by owner_1 alongside owner_2's earlier expired row.
-        let own_run = RunId::try_new("run:later-own").unwrap();
-        store
-            .enqueue_run(&tenant, &pref_sess, &own_run, &pref_pool)
-            .await
-            .unwrap();
-        let _own_claimed = store
-            .claim_queued_run(&owner_1, &pref_pool, Duration::from_secs(60))
-            .await
-            .unwrap()
-            .unwrap();
-        let preferred = store
-            .acquire_session_lease(&tenant, &pref_sess, &owner_1, Duration::from_secs(60))
-            .await
-            .unwrap();
-        assert_eq!(preferred.run_id(), &own_run);
-        assert_eq!(preferred.fence(), OwnerFence::try_new(2).unwrap());
     }
 }

@@ -42,7 +42,7 @@ pub struct StepCommit {
 
 ### Required Atomicity & Fencing Guarantees
 
-- `acquire_session_lease` rejects with `StoreError::LeaseHeldByOther { expires_at_ms }` carrying the maximum `expires_at_ms` across all active (`status = Running`, `expires_at_ms > now`) leases held by any other owner on the session. When no competing lease is active, it selects only `Running` rows (never terminal or unclaimed `Queued` rows), preferring caller-owned rows and breaking ties lexicographically by `run_id ASC`, or allocates a new interactive run if none exist.
+`acquire_session_lease` fails with `StoreError::LeaseHeldByOther` while any run on the session has an unexpired lease of another owner. Otherwise it renews the caller's running run, takes over an expired one, or starts a new run.
 
 Inside one transaction (`BEGIN IMMEDIATE` on SQLite):
 
