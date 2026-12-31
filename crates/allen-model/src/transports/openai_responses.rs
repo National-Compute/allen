@@ -68,10 +68,16 @@ fn responses_terminal_override(event_type: &str, value: &serde_json::Value) -> O
             },
         );
     }
-    if status.is_some_and(|s| s != "completed") {
-        return Some(StopReason::Aborted);
+    // Only a named completed event (including older envelopes without a
+    // status), or a done event explicitly marked completed, establishes
+    // natural completion. A bare [DONE] is transport-only.
+    if (event_type == "response.completed" && status.is_none_or(|s| s == "completed"))
+        || (event_type == "response.done" && status == Some("completed"))
+    {
+        None
+    } else {
+        Some(StopReason::Aborted)
     }
-    None
 }
 pub(super) async fn stream_openai_responses_live(
     provider_name: &str,
@@ -103,7 +109,7 @@ pub(super) async fn stream_openai_responses_live(
     let mut tool_calls: BTreeMap<u32, (String, String, String)> = BTreeMap::new();
     let mut usage = TokenUsage::default();
     let mut model_id = request.model_id.clone();
-    let mut stop_reason_override: Option<StopReason> = None;
+    let mut stop_reason_override: Option<StopReason> = Some(StopReason::Aborted);
     let mut done_seen = false;
     let sent_reasoning = carries_reasoning(request);
 
@@ -330,11 +336,10 @@ pub(super) async fn stream_openai_responses_live(
                     if let Some(u) = val.pointer("/response/usage") {
                         usage = parse_openai_responses_usage(u);
                     }
-                    if let Some(reason) = responses_terminal_override(event_type, &val) {
-                        stop_reason_override = Some(reason);
-                    }
+                    stop_reason_override = responses_terminal_override(event_type, &val);
                     let _ = fsm.consume(&ProviderStreamEvent::Complete);
                     done_seen = true;
+                    break;
                 }
                 _ => {
                     let _ = fsm.consume(&ProviderStreamEvent::Chunk);
@@ -973,7 +978,7 @@ pub(crate) fn parse_openai_responses_sse(
     let mut tool_calls: BTreeMap<u32, (String, String, String)> = BTreeMap::new();
     let mut usage = TokenUsage::default();
     let mut model_id = fallback_model.to_owned();
-    let mut stop_reason_override: Option<StopReason> = None;
+    let mut stop_reason_override: Option<StopReason> = Some(StopReason::Aborted);
 
     for (ev_name, data) in parse_sse_frames(body) {
         if data == "[DONE]" {
@@ -1137,10 +1142,9 @@ pub(crate) fn parse_openai_responses_sse(
                 if let Some(u) = val.pointer("/response/usage") {
                     usage = parse_openai_responses_usage(u);
                 }
-                if let Some(reason) = responses_terminal_override(event_type, &val) {
-                    stop_reason_override = Some(reason);
-                }
+                stop_reason_override = responses_terminal_override(event_type, &val);
                 let _ = fsm.consume(&ProviderStreamEvent::Complete);
+                break;
             }
             _ => {
                 let _ = fsm.consume(&ProviderStreamEvent::Chunk);

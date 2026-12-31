@@ -1742,6 +1742,63 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn responses_transport_done_marker_without_natural_status_is_incomplete() {
+        let delta = serde_json::json!({"type":"response.output_text.delta","delta":"Partial text"});
+        for (event, status, expected) in [
+            (None, None, StopReason::Aborted),
+            (Some("response.done"), None, StopReason::Aborted),
+            (Some("response.done"), Some("completed"), StopReason::Stop),
+            (Some("response.completed"), None, StopReason::Stop),
+            (
+                Some("response.completed"),
+                Some("incomplete"),
+                StopReason::Aborted,
+            ),
+        ] {
+            let mut sse = format!("event: response.output_text.delta\ndata: {delta}\n\n");
+            if let Some(event) = event {
+                let mut response = serde_json::json!({});
+                if let Some(status) = status {
+                    response["status"] = serde_json::json!(status);
+                }
+                let final_frame = serde_json::json!({"type":event,"response":response});
+                sse.push_str(&format!("event: {event}\ndata: {final_frame}\n\n"));
+            }
+            sse.push_str("data: [DONE]\n\n");
+            let buffered = parse_openai_responses_sse(sse.as_bytes(), "gpt-5", "fixture")
+                .unwrap()
+                .1;
+            assert_eq!(buffered.stop_reason, expected);
+            assert_eq!(buffered.text(), "Partial text");
+            for (name, protocol) in [
+                ("openai", WireProtocol::OpenAiResponses),
+                ("openai-codex", WireProtocol::OpenAiCodexResponses),
+            ] {
+                let (url, server) =
+                    spawn_mock_response("200 OK", "text/event-stream", sse.clone()).await;
+                let provider = MultiProtocolHttpProvider::new(name, url, test_key("sk"));
+                let events: Vec<_> = provider
+                    .stream(base_request(protocol, "gpt-5"))
+                    .collect()
+                    .await;
+                let done = events
+                    .iter()
+                    .find_map(|e| {
+                        if let StreamEvent::Done(answer) = e {
+                            Some(answer)
+                        } else {
+                            None
+                        }
+                    })
+                    .expect("response");
+                assert_eq!(done.stop_reason, expected, "{name} {event:?} {status:?}");
+                assert_eq!(done.text(), "Partial text");
+                server.abort();
+            }
+        }
+    }
+
     #[test]
     fn premature_eof_http_error_classification_and_cache_warming_work() {
         // Premature EOF without [DONE] fails closed via ProviderStreamMachine
