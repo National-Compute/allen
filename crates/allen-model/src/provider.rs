@@ -222,7 +222,7 @@ pub enum StopReason {
     Length,
     /// The model emitted one or more tool calls and awaits tool results.
     ToolUse,
-    /// Generation was aborted by the caller or a content/safety filter.
+    /// Generation was aborted by the caller, a content/safety filter, or unrecognized/incomplete provider finish metadata.
     Aborted,
 }
 

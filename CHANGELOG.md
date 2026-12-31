@@ -4,6 +4,9 @@ All notable changes to the Allen workspace (`allen-types` through `allen-agent`)
 
 ## [Unreleased]
 
+### Fixed
+- **Provider finish reasons (`allen-model`):** Preserve output-limit and tool-use classifications, including compatible Chat Completions and Google responses that omit a finish reason but provide tool calls. Refusal, filtering, and unknown or incomplete terminal metadata no longer become a natural stop.
+
 ## [1.7.4] - 2026-12-30
 
 ### Fixed

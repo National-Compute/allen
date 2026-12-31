@@ -193,15 +193,16 @@ pub(crate) fn parse_google_genai_json(
         cache_read_tokens,
         0,
     );
-    let finish_reason = val
-        .pointer("/candidates/0/finishReason")
-        .and_then(|v| v.as_str());
-    let stop_reason = if finish_reason == Some("MAX_TOKENS") {
-        StopReason::Length
-    } else if saw_tool {
-        StopReason::ToolUse
-    } else {
-        StopReason::Stop
+    let finish_value = val.pointer("/candidates/0/finishReason");
+    let finish_reason = finish_value.and_then(|v| v.as_str());
+    let stop_reason = match finish_reason {
+        Some("MAX_TOKENS") => StopReason::Length,
+        // Some legacy provider fixtures return only a structured function
+        // call. This remains tool-use, never a certifiable natural answer.
+        Some("STOP") if saw_tool => StopReason::ToolUse,
+        None if saw_tool && finish_value.is_none_or(|v| v.is_null()) => StopReason::ToolUse,
+        Some("STOP") => StopReason::Stop,
+        _ => StopReason::Aborted,
     };
     Ok((
         events,
