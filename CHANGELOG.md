@@ -4,6 +4,12 @@ All notable changes to the Allen workspace (`allen-types` through `allen-agent`)
 
 ## [Unreleased]
 
+### Added
+- **Bounded durable read-only child orchestration (`allen-agent`, `allen-store`, `allen-store-sqlite`, `allen-runtime`, `allen-policy`):** Adds an optional `ChildJobStore` extension and host-owned `ReadOnlyChildCoordinator` for native child sessions, atomic queue admission, immutable profile bindings, terminal result events, scoped cancellation, and receipt-bound parent peer wake delivery. Disabled by default; hosts supply admission permits, explicit charging authority, and narrowed effective parent policy. Child work is tool-free with bounded assignments; queue limits do not create an atomic shared spend reservation.
+
+### Fixed
+- **Incomplete provider answers (`allen-model`, `allen-runtime`, `allen-agent`):** Natural completion requires explicit provider finish metadata. Managed child output must additionally have a nonblank final assistant answer with natural stop and no pending tool calls. Interrupted, truncated, and unknown terminal responses cannot become successful child result receipts or wake a parent.
+
 ## [1.7.3] - 2026-12-29
 
 ### Added

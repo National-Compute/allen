@@ -916,6 +916,95 @@ async fn mixed_profile_coordinator_routing_capacity_and_disable() -> Result<()> 
 }
 
 #[tokio::test]
+async fn independent_provider_progress_when_another_provider_is_saturated() -> Result<()> {
+    use allen_agent::queued_children::{ChildProfile, ReadOnlyChildCoordinator};
+    let store = Arc::new(allen_store::InMemoryStore::new());
+    let mut a_cfg = config()?;
+    a_cfg.profile_id = "alpha".into();
+    a_cfg.workers = 20;
+    a_cfg.max_outstanding = 32;
+    store
+        .create_session(&a_cfg.tenant_id, &a_cfg.parent_session_id, None)
+        .await?;
+    let mut b_cfg = a_cfg.clone();
+    b_cfg.profile_id = "beta".into();
+    let a = Arc::new(ScriptedProvider::new());
+    let b = Arc::new(ScriptedProvider::new());
+    let a_capacity = Arc::new(Semaphore::new(1));
+    let b_capacity = Arc::new(Semaphore::new(1));
+    let global = Arc::new(Semaphore::new(4));
+    // The host reserves one of its four permits for the parent.
+    let _parent = global.clone().try_acquire_owned()?;
+    // An unrelated request on alpha occupies its provider slot.
+    let occupied_alpha = a_capacity.clone().try_acquire_owned()?;
+    let q = ReadOnlyChildCoordinator::new(
+        store,
+        20,
+        vec![
+            ChildProfile {
+                config: a_cfg,
+                provider: a.clone(),
+                admission: a_capacity,
+            },
+            ChildProfile {
+                config: b_cfg,
+                provider: b.clone(),
+                admission: b_capacity,
+            },
+        ],
+        Arc::new(SharedSpendLedger::new()),
+        global.clone(),
+    )?;
+    let alpha = q.submit("alpha", assignment("alpha-first")).await?;
+    let beta = q.submit("beta", assignment("beta-second")).await?;
+    b.push_response(response(
+        vec![ContentBlock::text("independent beta")],
+        ModelStop::Stop,
+    ));
+    let owner = OwnerId::try_new("provider-isolation")?;
+    let (_tx, rx) = watch::channel(false);
+    assert_eq!(
+        q.run_next(&owner, rx.clone())
+            .await?
+            .expect("beta not blocked")
+            .spec
+            .run_id,
+        beta.spec.run_id
+    );
+    assert_eq!(
+        q.status(&alpha.spec.run_id).await?.status,
+        RunStatus::Queued
+    );
+    assert!(a.recorded_requests().is_empty());
+    assert_eq!(b.recorded_requests().len(), 1);
+    assert_eq!(
+        q.result(&beta.spec.run_id).await?.preview,
+        "independent beta"
+    );
+    assert_eq!(global.available_permits(), 3);
+    assert!(q.run_next(&owner, rx.clone()).await?.is_none());
+    drop(occupied_alpha);
+    a.push_response(response(
+        vec![ContentBlock::text("alpha recovered")],
+        ModelStop::Stop,
+    ));
+    assert_eq!(
+        q.run_next(&owner, rx)
+            .await?
+            .expect("alpha resumed")
+            .spec
+            .run_id,
+        alpha.spec.run_id
+    );
+    assert_eq!(
+        q.result(&alpha.spec.run_id).await?.preview,
+        "alpha recovered"
+    );
+    assert_eq!(global.available_permits(), 3);
+    Ok(())
+}
+
+#[tokio::test]
 async fn dropped_worker_future_blocks_uncertain_settlement() -> Result<()> {
     let store = Arc::new(allen_store::InMemoryStore::new());
     let c = config()?;

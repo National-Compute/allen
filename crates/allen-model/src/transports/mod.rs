@@ -1614,6 +1614,7 @@ mod tests {
             (Some("end_turn"), StopReason::Stop),
             (Some("max_tokens"), StopReason::Length),
             (Some("refusal"), StopReason::Aborted),
+            (Some("pause_turn"), StopReason::Aborted),
             (None, StopReason::Aborted),
         ] {
             let delta = serde_json::json!({"type":"message_delta","delta":{"stop_reason":finish}});
@@ -1686,6 +1687,7 @@ mod tests {
         }
         for (event, status, reason, expected) in [
             ("response.completed", "completed", None, StopReason::Stop),
+            ("response.done", "paused", None, StopReason::Aborted),
             (
                 "response.incomplete",
                 "incomplete",

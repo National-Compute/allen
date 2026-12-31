@@ -17,6 +17,8 @@ This document specifies the threat model, automated boundary checks, conformance
 | **Secret leakage in logs, errors, or trajectories** | Layer 0 (`allen-types::secret`) + Layer 2 (`allen-credentials`) + Layer 3 (`allen-runtime::atif`) | `SecretString` redacts `Debug`/`Display` as `"[REDACTED]"` and omits `Serialize`; `LayeredCredentialProvider` avoids shell interpolation; ATIF export scrubs known token formats | `allen-types`, `allen-credentials`, and `allen-runtime` tests |
 | **Client schema drift / invalid TS identifiers** | Layer 1 (`allen-protocol`) + Layer 3 (`allen-runtime::events`) | `FactKind::ALL` closed-set parity check, `#[serde(deny_unknown_fields)]`, `#[schemars(rename = "...")]` on generic envelopes, and golden wire tests | `crates/allen-protocol/tests/fact_kinds.rs`, `crates/allen-runtime/tests/wire_format_golden.rs` |
 
+| **Untrusted child results or duplicate background effects** | Layer 1 (`ChildJobStore`) + Layer 4 (`ReadOnlyChildCoordinator`) | Native session/revision/leaf binding, immutable dispatch, fenced terminal event, bounded result text and exact peer wake receipt. Expired or unsettled work is parked, not replayed. Child profiles must have no tools or recursive delegation. Host owns admission, explicit charging authority and one parent actor; committed spend thresholds are not concurrent hard reservations. | `queued_child_sdk.rs`, `queued_child_holdout.rs` |
+
 ---
 
 ## 2. Automated Layer Boundary Enforcement

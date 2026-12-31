@@ -899,3 +899,8 @@ async fn classify_out_of_band() -> Result<(), AgentError> {
     Ok(())
 }
 ```
+
+
+## Optional native read-only child queue
+
+See crates/allen-agent/README.md and docs/standard/layer-3-runtime-harness.md for ReadOnlyChildCoordinator, the optional ChildJobStore extension, and host-owned parent wake delivery. The host supplies one exclusive parent actor, authorized model profiles, shared admission and explicit charging authority. Children cannot execute tools or delegate recursively; assignments and visible result previews are bounded. A successful child result requires a natural final stop, exact fenced terminal branch, and nonblank answer. The queue does not implement distributed scheduling, automatic approval, or a concurrent hard spend reservation.

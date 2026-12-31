@@ -397,6 +397,10 @@ assert_eq!(result.get_str("tier"), Some("p1"));
 
 ---
 
+### Opt-in durable child work
+
+For read-only background assignments, use the [queued child SDK](../crates/allen-agent/README.md#opt-in-queued-read-only-child-jobs) with a host-approved profile, scoped parent policy, shared spend ledger and host admission permits. The host owns scheduling, exclusive parent session access, cancellation, and validated peer-wake delivery. Do not expose provider credentials or tool authority to children. Successful child output is evidence to review, not user approval. The queue is optional and does not replace the general `ChildOrchestrator` runtime port, which can support different host delegation and approval semantics.
+
 ## 5. Verification Checklist Before Shipping
 
 Run these commands locally from your service repository:

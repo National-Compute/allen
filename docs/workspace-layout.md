@@ -9,7 +9,7 @@ Dependencies flow strictly downward from Layer 4 to Layer 0, verified automatica
 ```mermaid
 flowchart TB
     subgraph L4["Layer 4 — Fluent Agent SDK"]
-        Agent["allen-agent (Agent/AgentBuilder/AgentSession, decide, WorkspaceFs coding tools, Pi prompt, GuardApprovalHook)"]
+        Agent["allen-agent (Agent/AgentBuilder/AgentSession, decide, WorkspaceFs coding tools, Pi prompt, GuardApprovalHook, optional queued child coordinator)"]
     end
 
     subgraph L3["Layer 3 — Headless Runtime & Client-Agnostic Harness"]
@@ -24,7 +24,7 @@ flowchart TB
 
     subgraph L1["Layer 1 — Persistence, Wire Transport & Protocol"]
         Sqlite["allen-store-sqlite (SqliteAgentStore, optional durable sessions_index)"]
-        Store["allen-store (AgentStore typeclass, InMemoryStore, conformance)"]
+        Store["allen-store (AgentStore typeclass, optional ChildJobStore, InMemoryStore, conformance)"]
         Http["allen-http (HTTP/1.1 + HTTP/2 + rustls pool, CONNECT proxy, SSRF egress, CredentialGrant)"]
         Protocol["allen-protocol (ProtocolSchema<ExtReq, ExtRes>, Request/Response<Ext>, Fact/Delta)"]
     end
