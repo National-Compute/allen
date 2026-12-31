@@ -213,6 +213,20 @@ enum ActorReq {
         limit: u32,
         reply: oneshot::Sender<Result<Vec<ChildResultEvent>, StoreError>>,
     },
+    ChildTerminalEvent {
+        tenant: TenantId,
+        parent: SessionId,
+        run: RunId,
+        reply: oneshot::Sender<Result<ChildResultEvent, StoreError>>,
+    },
+    AbandonChildWake {
+        tenant: TenantId,
+        parent: SessionId,
+        sequence: u64,
+        run: RunId,
+        command: CommandId,
+        reply: oneshot::Sender<Result<ChildResultEvent, StoreError>>,
+    },
     ReserveChildWake {
         tenant: TenantId,
         parent: SessionId,
@@ -769,6 +783,7 @@ fn child_event_row(row: &sqlx::sqlite::SqliteRow) -> Result<ChildResultEvent, St
             .map_err(|e| StoreError::Backend(e.to_string()))?,
         acknowledged: row.try_get::<i64, _>("acknowledged").map_err(db_err)? != 0,
         wake_reserved: row.try_get::<i64, _>("wake_reserved").map_err(db_err)? != 0,
+        wake_abandoned: row.try_get::<i64, _>("wake_abandoned").map_err(db_err)? != 0,
     })
 }
 
@@ -821,6 +836,27 @@ impl SqliteActor {
                 reply,
             } => {
                 let _ = reply.send(self.child_events(tenant, parent, after, limit).await);
+            }
+            ActorReq::ChildTerminalEvent {
+                tenant,
+                parent,
+                run,
+                reply,
+            } => {
+                let _ = reply.send(self.child_terminal_event(tenant, parent, run).await);
+            }
+            ActorReq::AbandonChildWake {
+                tenant,
+                parent,
+                sequence,
+                run,
+                command,
+                reply,
+            } => {
+                let _ = reply.send(
+                    self.abandon_child_wake(tenant, parent, sequence, run, command)
+                        .await,
+                );
             }
             ActorReq::ReserveChildWake {
                 tenant,
@@ -1092,6 +1128,46 @@ impl SqliteActor {
         })).await
     }
 
+    async fn child_terminal_event(
+        &mut self,
+        tenant: TenantId,
+        parent: SessionId,
+        run: RunId,
+    ) -> Result<ChildResultEvent, StoreError> {
+        self.with_immediate_tx(move|conn|Box::pin(async move{
+            scoped_parent_sql(conn,&tenant,&parent).await?;
+            let row=sqlx::query("SELECT * FROM child_result_events WHERE tenant_id=?1 AND parent_session_id=?2 AND run_id=?3").bind(tenant.as_str()).bind(parent.as_str()).bind(run.as_str()).fetch_optional(&mut *conn).await.map_err(db_err)?.ok_or_else(||StoreError::NotFound("terminal child event not found".into()))?;
+            child_event_row(&row)
+        })).await
+    }
+    async fn abandon_child_wake(
+        &mut self,
+        tenant: TenantId,
+        parent: SessionId,
+        sequence: u64,
+        run: RunId,
+        command: CommandId,
+    ) -> Result<ChildResultEvent, StoreError> {
+        if allen_store::children::child_wake_command_id(&tenant, &parent, sequence, &run)?
+            != command
+        {
+            return Err(StoreError::Backend("wrong wake command identity".into()));
+        }
+        self.with_immediate_tx(move|conn|Box::pin(async move{
+            scoped_parent_sql(conn,&tenant,&parent).await?;
+            let seq=i64::try_from(sequence).map_err(|e|StoreError::Backend(e.to_string()))?;
+            let row=sqlx::query("SELECT * FROM child_result_events WHERE tenant_id=?1 AND parent_session_id=?2 AND sequence=?3 AND run_id=?4").bind(tenant.as_str()).bind(parent.as_str()).bind(seq).bind(run.as_str()).fetch_optional(&mut *conn).await.map_err(db_err)?.ok_or_else(||StoreError::NotFound("scoped child event not found".into()))?;
+            let mut event=child_event_row(&row)?;
+            if event.wake_abandoned{return Ok(event);}
+            if !event.wake_reserved||event.acknowledged{return Err(StoreError::Backend("wake not reserved".into()));}
+            let active:Option<i64>=sqlx::query_scalar("SELECT 1 FROM runs WHERE tenant_id=?1 AND session_id=?2 AND status IN ('running','waiting_approval','queued') LIMIT 1").bind(tenant.as_str()).bind(parent.as_str()).fetch_optional(&mut *conn).await.map_err(db_err)?;
+            let receipt:Option<i64>=sqlx::query_scalar("SELECT 1 FROM command_receipts WHERE tenant_id=?1 AND session_id=?2 AND command_id=?3").bind(tenant.as_str()).bind(parent.as_str()).bind(command.as_str()).fetch_optional(&mut *conn).await.map_err(db_err)?;
+            let peer:Option<i64>=sqlx::query_scalar("SELECT 1 FROM session_entries WHERE tenant_id=?1 AND session_id=?2 AND json_extract(payload_json,'$.origin.kind')='session' AND json_extract(payload_json,'$.origin.session_id')=?3 AND json_extract(payload_json,'$.origin.label')=?4 LIMIT 1").bind(tenant.as_str()).bind(parent.as_str()).bind(event.child_session_id.as_str()).bind(format!("queued-child-event:{sequence}")).fetch_optional(&mut *conn).await.map_err(db_err)?;
+            if active.is_some()||receipt.is_some()||peer.is_some(){return Err(StoreError::Backend("parent active or delivery evidence exists; reconcile".into()));}
+            sqlx::query("UPDATE child_result_events SET acknowledged=1,wake_abandoned=1 WHERE sequence=?1").bind(seq).execute(&mut *conn).await.map_err(db_err)?;
+            event.acknowledged=true;event.wake_abandoned=true;Ok(event)
+        })).await
+    }
     async fn reserve_child_wake(
         &mut self,
         tenant: TenantId,
@@ -1125,7 +1201,7 @@ impl SqliteActor {
             let seq=i64::try_from(sequence).map_err(|e|StoreError::Backend(e.to_string()))?;
             let row=sqlx::query("SELECT * FROM child_result_events WHERE tenant_id=?1 AND parent_session_id=?2 AND sequence=?3 AND run_id=?4").bind(tenant.as_str()).bind(parent.as_str()).bind(seq).bind(run.as_str()).fetch_optional(&mut *conn).await.map_err(db_err)?.ok_or_else(||StoreError::NotFound("scoped child event not found".into()))?;
             let mut event=child_event_row(&row)?;
-            if event.wake_reserved!=reserved_wake{return Err(StoreError::Backend("child event reservation mode changed".into()));}
+            if event.wake_reserved!=reserved_wake||event.wake_abandoned{return Err(StoreError::Backend("child event reservation mode changed".into()));}
             if !event.acknowledged{sqlx::query("UPDATE child_result_events SET acknowledged=1 WHERE sequence=?1").bind(seq).execute(&mut *conn).await.map_err(db_err)?;event.acknowledged=true;}
             Ok(event)
         })).await
@@ -2444,6 +2520,42 @@ impl ChildJobStore for SqliteAgentStore {
                 parent: parent.clone(),
                 after,
                 limit,
+                reply,
+            })
+            .await
+        })
+    }
+    fn child_terminal_event<'a>(
+        &'a self,
+        tenant: &'a TenantId,
+        parent: &'a SessionId,
+        run: &'a RunId,
+    ) -> BoxFuture<'a, Result<ChildResultEvent, StoreError>> {
+        Box::pin(async move {
+            self.call(|reply| ActorReq::ChildTerminalEvent {
+                tenant: tenant.clone(),
+                parent: parent.clone(),
+                run: run.clone(),
+                reply,
+            })
+            .await
+        })
+    }
+    fn abandon_child_wake<'a>(
+        &'a self,
+        tenant: &'a TenantId,
+        parent: &'a SessionId,
+        sequence: u64,
+        run: &'a RunId,
+        command: &'a CommandId,
+    ) -> BoxFuture<'a, Result<ChildResultEvent, StoreError>> {
+        Box::pin(async move {
+            self.call(|reply| ActorReq::AbandonChildWake {
+                tenant: tenant.clone(),
+                parent: parent.clone(),
+                sequence,
+                run: run.clone(),
+                command: command.clone(),
                 reply,
             })
             .await

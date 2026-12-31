@@ -106,3 +106,8 @@ stateDiagram-v2
 ## 5. Wire Format Stability
 
 `allen_types::session` (`ContentBlock`, `SessionEntryPayload`, `SessionCommand`, `SessionCommandBody`, `ControlAction`, `RunStatus`, `RuntimeEvent` wiring), `allen_types::lifecycle`, `allen_types::journal`, and `allen_policy::{policy, spend}` use explicit `#[serde(tag = ..., rename_all = "snake_case")]` discriminators locked by [allen-types/tests/wire_format_golden.rs](../../crates/allen-types/tests/wire_format_golden.rs) and [allen-policy/tests/wire_format_golden.rs](../../crates/allen-policy/tests/wire_format_golden.rs). Enabling `--features schemars` derives JSON Schema directly for client code generation.
+
+Optional delegation consumers may query a gate's effective immutable
+ceiling. A gate that provides no effective ceiling cannot authorize the
+queued-child typed submission tool; that tool verifies the exact host
+binding before creating a native child.

@@ -64,6 +64,7 @@ fn config() -> Result<ReadOnlyChildConfig> {
         thinking_level: ThinkingLevel::Off,
         max_output_tokens: std::num::NonZeroU32::new(1024).expect("nonzero"),
         hard_token_cap: None,
+        cost_authority: Some(allen_agent::queued_children::ChildCostAuthority::NoCharge),
         child_max_spend: MicroUsd::try_from_micros(1_000_000)?,
     })
 }
@@ -231,6 +232,22 @@ async fn store_conformance(store: impl AgentStore + ChildJobStore) -> Result<()>
     store
         .finish_run(&last, TerminalRunStatus::Completed, Some("fixture"))
         .await?;
+    let exact = store
+        .child_terminal_event(&a.tenant_id, &a.parent_session_id, last.run_id())
+        .await?;
+    let mut changed = allen_store::StepCommit::empty(exact.revision);
+    changed.bump_branch_epoch = true;
+    assert!(
+        store.commit_step(&last, changed).await.is_err(),
+        "terminal lease cannot switch branch"
+    );
+    assert_eq!(
+        store
+            .child_terminal_event(&a.tenant_id, &a.parent_session_id, last.run_id())
+            .await?,
+        exact
+    );
+
     assert!(
         store
             .claim_queued_run(&owner, &a.pool_name()?, Duration::from_secs(60))
@@ -1108,5 +1125,295 @@ async fn same_parent_and_tenant_identifiers_in_other_store_do_not_receive_wake()
             .is_err()
     );
     session.close().await?;
+    Ok(())
+}
+
+async fn abandon_wake_conformance<S: AgentStore + ChildJobStore + 'static>(
+    store: Arc<S>,
+) -> Result<()> {
+    use allen_store::StepCommit;
+    use allen_types::session::{InputBehavior, MessageOrigin, SessionEntry, SessionEntryPayload};
+    let c = config()?;
+    store
+        .create_session(&c.tenant_id, &c.parent_session_id, None)
+        .await?;
+    let p = Arc::new(ScriptedProvider::new());
+    for _ in 0..2 {
+        p.push_response(response(
+            vec![ContentBlock::text("synthetic result")],
+            ModelStop::Stop,
+        ));
+    }
+    let q = ReadOnlyChildQueue::new(
+        store.clone(),
+        c.clone(),
+        p,
+        Arc::new(SharedSpendLedger::new()),
+        Arc::new(Semaphore::new(1)),
+    )?;
+    q.submit(assignment("pre-send")).await?;
+    q.submit(assignment("partial-delivery")).await?;
+    let (_tx, rx) = watch::channel(false);
+    let owner = OwnerId::try_new("wake-recovery-owner")?;
+    q.run_next(&owner, rx.clone()).await?;
+    q.run_next(&owner, rx).await?;
+    let events = q.events(None, 10).await?;
+    let first = &events[0];
+    let second = &events[1];
+    let wake = q.prepare_wake(first.sequence, &first.run_id).await?;
+    let command = wake.command_id().clone();
+    drop(wake);
+    let lease = store
+        .acquire_session_lease(
+            &c.tenant_id,
+            &c.parent_session_id,
+            &owner,
+            Duration::from_secs(60),
+        )
+        .await?;
+    assert!(q.abandon_wake(first.sequence, &first.run_id).await.is_err());
+    store
+        .finish_run(&lease, TerminalRunStatus::Completed, None)
+        .await?;
+    assert!(
+        store
+            .abandon_child_wake(
+                &c.tenant_id,
+                &c.parent_session_id,
+                first.sequence,
+                &first.run_id,
+                &allen_types::ids::CommandId::try_new("wrong")?
+            )
+            .await
+            .is_err()
+    );
+    let abandoned = q.abandon_wake(first.sequence, &first.run_id).await?;
+    assert!(abandoned.acknowledged && abandoned.wake_abandoned);
+    assert_eq!(
+        q.abandon_wake(first.sequence, &first.run_id).await?,
+        abandoned
+    );
+    assert!(
+        store
+            .lookup_receipt(&c.tenant_id, &c.parent_session_id, &command)
+            .await?
+            .is_none()
+    );
+    assert!(
+        q.acknowledge_wake(first.sequence, &first.run_id)
+            .await
+            .is_err()
+    );
+    assert_eq!(q.result(&first.run_id).await?.preview, "synthetic result");
+    let pending = q.prepare_wake(second.sequence, &second.run_id).await?;
+    drop(pending);
+    let lease = store
+        .acquire_session_lease(
+            &c.tenant_id,
+            &c.parent_session_id,
+            &owner,
+            Duration::from_secs(60),
+        )
+        .await?;
+    let branch = store
+        .load_branch(&c.tenant_id, &c.parent_session_id, None)
+        .await?;
+    let mut step = StepCommit::empty(branch.revision);
+    step.entries.push(SessionEntry {
+        tenant_id: c.tenant_id.clone(),
+        session_id: c.parent_session_id.clone(),
+        entry_id: EntryId::try_new("partial-peer-input")?,
+        parent_entry_id: branch.entries.last().map(|e| e.entry_id.clone()),
+        run_id: Some(lease.run_id().clone()),
+        created_at_ms: 0,
+        payload: SessionEntryPayload::UserMessage {
+            blocks: vec![ContentBlock::text("partially delivered")],
+            origin: Some(MessageOrigin::Session {
+                session_id: second.child_session_id.clone(),
+                label: format!("queued-child-event:{}", second.sequence),
+            }),
+            delivery: Some(InputBehavior::FollowUp),
+        },
+    });
+    store.commit_step(&lease, step).await?;
+    store
+        .finish_run(&lease, TerminalRunStatus::Parked, None)
+        .await?;
+    assert!(
+        q.abandon_wake(second.sequence, &second.run_id)
+            .await
+            .is_err(),
+        "committed input without receipt is ambiguous"
+    );
+    assert!(q.events(None, 10).await?[0].wake_reserved);
+    Ok(())
+}
+#[tokio::test]
+async fn memory_abandon_wake_only_after_no_delivery_proof() -> Result<()> {
+    abandon_wake_conformance(Arc::new(InMemoryStore::new())).await
+}
+#[tokio::test]
+async fn sqlite_abandon_wake_only_after_no_delivery_proof() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    abandon_wake_conformance(Arc::new(
+        SqliteAgentStore::connect_and_migrate(SqliteStoreConfig::try_new(
+            d.path().join("abandon.sqlite"),
+        )?)
+        .await?,
+    ))
+    .await
+}
+
+#[tokio::test]
+async fn typed_submit_refuses_different_effective_parent_ceiling() -> Result<()> {
+    let store = Arc::new(InMemoryStore::new());
+    let c = config()?;
+    let child = Arc::new(ScriptedProvider::new());
+    let parent = Arc::new(ScriptedProvider::new());
+    let mut narrowed = c.parent_ceiling.clone();
+    narrowed.max_spend = Some(MicroUsd::try_from_micros(500_000)?);
+    let q = Arc::new(ReadOnlyChildQueue::new(
+        store.clone(),
+        c.clone(),
+        child.clone(),
+        Arc::new(SharedSpendLedger::new()),
+        Arc::new(Semaphore::new(1)),
+    )?);
+    parent.push_response(response(
+        vec![ContentBlock::ToolCall {
+            id: "request".into(),
+            name: "submit_child".into(),
+            arguments: json!({"key":"mismatch","prompt":"test"}),
+        }],
+        ModelStop::ToolUse,
+    ));
+    parent.push_response(response(
+        vec![ContentBlock::text("refused")],
+        ModelStop::Stop,
+    ));
+    let d = tempfile::tempdir()?;
+    let agent = Agent::builder()
+        .in_dir(d.path())
+        .with_store(store)
+        .with_tenant_id(c.tenant_id.clone())
+        .with_session_id(c.parent_session_id.clone())
+        .with_model(format!("anthropic/{MODEL}"))
+        .with_provider(parent)
+        .with_policy_gate(Arc::new(StaticPolicyGate::new(narrowed, 1)))
+        .with_tool(q.submission_tool())
+        .build()?;
+    let mut session = agent.start().await?;
+    let out = session.send("Attempt one delegation").await?;
+    assert_eq!(out.tool_calls.len(), 1);
+    assert!(out.tool_calls[0].is_error);
+    assert!(q.list(None, 10).await?.is_empty());
+    assert!(child.recorded_requests().is_empty());
+    session.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn restart_parent_tokens_trigger_shared_committed_stop_threshold() -> Result<()> {
+    let store = Arc::new(InMemoryStore::new());
+    let mut c = config()?;
+    let parent = Arc::new(ScriptedProvider::new());
+    let mut prior = response(vec![ContentBlock::text("prior parent")], ModelStop::Stop);
+    prior.usage.input_tokens = 80;
+    prior.usage.output_tokens = 20;
+    parent.push_response(prior);
+    let d = tempfile::tempdir()?;
+    let agent = Agent::builder()
+        .in_dir(d.path())
+        .with_store(store.clone())
+        .with_tenant_id(c.tenant_id.clone())
+        .with_session_id(c.parent_session_id.clone())
+        .with_model(format!("anthropic/{MODEL}"))
+        .with_provider(parent)
+        .build()?;
+    let mut session = agent.start().await?;
+    session.send("Prior work").await?;
+    session.close().await?;
+    c.hard_token_cap = Some(70);
+    let child = Arc::new(ScriptedProvider::new());
+    let ledger = Arc::new(SharedSpendLedger::new());
+    let mut unauth = c.clone();
+    unauth.cost_authority = None;
+    assert!(
+        ReadOnlyChildQueue::new(
+            store.clone(),
+            unauth,
+            child.clone(),
+            ledger.clone(),
+            Arc::new(Semaphore::new(1))
+        )
+        .is_err()
+    );
+    let q = ReadOnlyChildQueue::new(
+        store,
+        c,
+        child.clone(),
+        ledger.clone(),
+        Arc::new(Semaphore::new(1)),
+    )?;
+    let job = q.submit(assignment("threshold")).await?;
+    let (_tx, rx) = watch::channel(false);
+    q.run_next(&OwnerId::try_new("budget")?, rx).await?;
+    assert!(ledger.checked_totals().1.unwrap() >= 100);
+    assert!(child.recorded_requests().is_empty());
+    assert!(q.result(&job.spec.run_id).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn concurrent_committed_token_threshold_is_not_a_reservation() -> Result<()> {
+    let store = Arc::new(InMemoryStore::new());
+    let mut c = config()?;
+    c.hard_token_cap = Some(50);
+    store
+        .create_session(&c.tenant_id, &c.parent_session_id, None)
+        .await?;
+    let p = Arc::new(ScriptedProvider::new());
+    for _ in 0..2 {
+        let mut r = response(vec![ContentBlock::text("token usage")], ModelStop::Stop);
+        r.usage.input_tokens = 30;
+        r.usage.output_tokens = 10;
+        p.push_response(r);
+    }
+    let delayed = Arc::new(Delayed {
+        inner: p.clone(),
+        active: Arc::new(AtomicUsize::new(0)),
+        peak: Arc::new(AtomicUsize::new(0)),
+    });
+    let ledger = Arc::new(SharedSpendLedger::new());
+    let q = ReadOnlyChildQueue::new(
+        store,
+        c,
+        delayed,
+        ledger.clone(),
+        Arc::new(Semaphore::new(2)),
+    )?;
+    q.submit(assignment("token1")).await?;
+    q.submit(assignment("token2")).await?;
+    let (_tx, rx) = watch::channel(false);
+    let owner = OwnerId::try_new("threshold-test")?;
+    let (a, b) = tokio::join!(
+        q.run_next(&owner, rx.clone()),
+        q.run_next(&owner, rx.clone())
+    );
+    a?;
+    b?;
+    assert_eq!(p.recorded_requests().len(), 2);
+    assert!(
+        ledger.checked_totals().1.unwrap() >= 80,
+        "explicitly not hard aggregate cap"
+    );
+    let third = q.submit(assignment("token3")).await?;
+    q.run_next(&owner, rx).await?;
+    assert_eq!(
+        p.recorded_requests().len(),
+        2,
+        "next call blocked after settled threshold"
+    );
+    assert!(q.result(&third.spec.run_id).await.is_err());
     Ok(())
 }

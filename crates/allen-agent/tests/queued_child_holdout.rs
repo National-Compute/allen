@@ -239,6 +239,7 @@ fn config() -> Result<ReadOnlyChildConfig> {
         thinking_level: ThinkingLevel::Off,
         max_output_tokens: NonZeroU32::new(256).expect("nonzero"),
         hard_token_cap: Some(5000),
+        cost_authority: Some(allen_agent::queued_children::ChildCostAuthority::NoCharge),
         child_max_spend: MicroUsd::try_from_micros(50_000)?,
     })
 }

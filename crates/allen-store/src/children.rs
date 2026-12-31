@@ -1,7 +1,7 @@
 //! Optional, storage-agnostic atomic child job admission over the existing run queue.
 //! This layer stores an opaque host-validated descriptor; policy belongs to the runtime.
 use crate::{PoolName, StoreError};
-use allen_types::ids::{EntryId, RunId, SessionId, SessionRevision, TenantId};
+use allen_types::ids::{CommandId, EntryId, RunId, SessionId, SessionRevision, TenantId};
 use allen_types::session::{RunStatus, SessionEntryPayload};
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
@@ -145,8 +145,27 @@ pub struct ChildResultEvent {
     pub acknowledged: bool,
     /// Whether a host has reserved this event for a single parent wake.
     pub wake_reserved: bool,
+    /// Host abandoned a provably undelivered reserved wake; no synthesis implied.
+    pub wake_abandoned: bool,
 }
 
+/// Stable host wake command identity derived from the exact scoped event.
+/// # Errors
+/// Returns encoding or invalid ID failure.
+pub fn child_wake_command_id(
+    tenant: &TenantId,
+    parent: &SessionId,
+    sequence: u64,
+    run: &RunId,
+) -> Result<CommandId, StoreError> {
+    let encoded = serde_json::to_vec(&(tenant, parent, sequence, run))
+        .map_err(|e| StoreError::Backend(e.to_string()))?;
+    CommandId::try_new(format!(
+        "child-wake:{}",
+        allen_types::text::sha256_hex(&encoded)
+    ))
+    .map_err(|e| StoreError::Backend(e.to_string()))
+}
 /// Optional extension to the native store. No new method is required of
 /// existing custom AgentStore implementations.
 pub trait ChildJobStore: Send + Sync {
@@ -194,6 +213,28 @@ pub trait ChildJobStore: Send + Sync {
         limit: u32,
     ) -> BoxFuture<'a, Result<Vec<ChildResultEvent>, StoreError>>;
 
+    /// Exact terminal event including acknowledged history.
+    /// # Errors
+    /// Refuses foreign or nonterminal jobs.
+    fn child_terminal_event<'a>(
+        &'a self,
+        tenant: &'a TenantId,
+        parent: &'a SessionId,
+        run: &'a RunId,
+    ) -> BoxFuture<'a, Result<ChildResultEvent, StoreError>>;
+    /// Atomically abandon only an undelivered reserved wake. Parent must be
+    /// closed, no matching receipt or peer-origin input may exist. Host must
+    /// reconcile uncertain parent/provider state before invoking.
+    /// # Errors
+    /// Refuses active parents, consumed events or possible delivery.
+    fn abandon_child_wake<'a>(
+        &'a self,
+        tenant: &'a TenantId,
+        parent: &'a SessionId,
+        sequence: u64,
+        run: &'a RunId,
+        command: &'a CommandId,
+    ) -> BoxFuture<'a, Result<ChildResultEvent, StoreError>>;
     /// Reserves one unacknowledged event for a parent wake, atomically
     /// refusing multiple outstanding wake reservations or repeat dispatch.
     /// Recovery checks the durable parent command receipt before acknowledging.
@@ -263,6 +304,24 @@ impl<T: ChildJobStore + ?Sized> ChildJobStore for std::sync::Arc<T> {
         limit: u32,
     ) -> BoxFuture<'a, Result<Vec<ChildResultEvent>, StoreError>> {
         (**self).child_result_events(tenant, parent, after, limit)
+    }
+    fn child_terminal_event<'a>(
+        &'a self,
+        tenant: &'a TenantId,
+        parent: &'a SessionId,
+        run: &'a RunId,
+    ) -> BoxFuture<'a, Result<ChildResultEvent, StoreError>> {
+        (**self).child_terminal_event(tenant, parent, run)
+    }
+    fn abandon_child_wake<'a>(
+        &'a self,
+        tenant: &'a TenantId,
+        parent: &'a SessionId,
+        sequence: u64,
+        run: &'a RunId,
+        command: &'a CommandId,
+    ) -> BoxFuture<'a, Result<ChildResultEvent, StoreError>> {
+        (**self).abandon_child_wake(tenant, parent, sequence, run, command)
     }
     fn reserve_child_wake<'a>(
         &'a self,

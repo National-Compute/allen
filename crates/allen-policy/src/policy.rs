@@ -905,6 +905,12 @@ impl std::error::Error for PolicyError {}
 /// Hosted deployments reload policy snapshots at turn or command boundaries
 /// rather than performing blocking I/O inside [`Self::authorize`].
 pub trait PolicyGate: Send + Sync {
+    /// Effective immutable ceiling for consumers that must prove monotonic
+    /// delegation. Gates that cannot expose one deny such delegation by default.
+    fn effective_ceiling(&self) -> Option<&PolicyCeiling> {
+        None
+    }
+
     /// Returns the monotonic revision of the policy snapshot enforced by this gate.
     fn revision(&self) -> u64;
 
@@ -997,6 +1003,10 @@ impl StaticPolicyGate {
 }
 
 impl PolicyGate for StaticPolicyGate {
+    fn effective_ceiling(&self) -> Option<&PolicyCeiling> {
+        Some(&self.ceiling)
+    }
+
     fn revision(&self) -> u64 {
         self.revision
     }

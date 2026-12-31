@@ -112,6 +112,10 @@ periods. After completion,
 events or receiving a provisional notification never acknowledges a wake.
 The parent must independently review results. A crash with uncertain delivery
 or unknown spend must be reconciled by the host, not blindly restarted.
+A reserved wake may be explicitly abandoned only after the parent run is
+closed and the store atomically verifies no matching command receipt or
+peer-origin input in any branch. The abandoned marker does not imply
+delivery or parent review; stale in-memory handles cannot subsequently send.
 The host owns parent writer exclusivity, scheduling, service lifetime,
 provider permits and any external notification or approval experience.
 
@@ -129,3 +133,14 @@ Offline reproducible SDK and backend conformance:
 ```sh
 cargo test --locked -p allen-agent --features sqlite --test queued_child_sdk --test queued_child_holdout
 ```
+
+The current runtime's normal model-turn cost/token limits are checks against
+committed totals, not atomic reservations of a provider's maximum possible
+charge. Concurrent calls can overshoot a committed threshold. Each active profile must declare explicit host charging authority:
+`NoCharge` certifies a local or mock route; `HostEnforcedReservation` certifies
+a host-provided conservative reservation adapter across parent and child paid
+calls. Missing authority rejects the profile; the SDK does not itself prove
+a host adapter's external provider maximum. Profile token thresholds use the shared committed ledger, not
+separate multiplied budgets. A recovered parent must reconcile its full
+prior spend and token history, including any abandoned branches and unknown
+provider usage, before resuming.

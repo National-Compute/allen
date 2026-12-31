@@ -57,6 +57,16 @@ pub struct ChildAssignment {
     pub prompt: String,
 }
 
+/// Explicit host authority for provider charging. The normal runtime checks
+/// settled totals; it does not reserve a provider maximum atomically.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ChildCostAuthority {
+    /// Host certifies this route does not incur provider charges (local or mock).
+    NoCharge,
+    /// Host certifies a conservative reservation adapter governs all parent
+    /// and child paid calls; the coordinator does not construct that adapter.
+    HostEnforcedReservation,
+}
 /// Host configuration. The provider policy must be the parent's effective
 /// policy; it is copied exactly, never selected or loosened by model arguments.
 #[derive(Clone, Debug)]
@@ -85,10 +95,12 @@ pub struct ReadOnlyChildConfig {
     pub thinking_level: ThinkingLevel,
     /// Host-selected per-call output limit.
     pub max_output_tokens: NonZeroU32,
-    /// Optional conservative shared token cap.
+    /// Optional shared committed-token stop threshold, not a reservation.
     pub hard_token_cap: Option<u64>,
-    /// Child monetary ceiling, no greater than the parent's.
+    /// Shared committed-cost stop threshold, no greater than the parent's.
     pub child_max_spend: MicroUsd,
+    /// Explicit host charging authority; absent authority rejects active profiles.
+    pub cost_authority: Option<ChildCostAuthority>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -101,6 +113,7 @@ struct Envelope {
     thinking_level: ThinkingLevel,
     max_output_tokens: NonZeroU32,
     hard_token_cap: Option<u64>,
+    cost_authority: Option<ChildCostAuthority>,
 }
 
 /// Exact terminal answer reference and bounded preview. This verifies identity
@@ -165,9 +178,22 @@ pub struct ChildWake {
     pub(crate) parent: SessionId,
     pub(crate) tenant: TenantId,
     pub(crate) store: Arc<dyn AgentStore>,
+    child_store: Arc<dyn ChildJobStore>,
+    sequence: u64,
+    run: RunId,
     pub(crate) command: SessionCommand,
 }
 impl ChildWake {
+    pub(crate) async fn verify_pending(&self) -> Result<(), StoreError> {
+        let e = self
+            .child_store
+            .child_terminal_event(&self.tenant, &self.parent, &self.run)
+            .await?;
+        if e.sequence != self.sequence || !e.wake_reserved || e.acknowledged || e.wake_abandoned {
+            return Err(err("wake reservation no longer pending"));
+        }
+        Ok(())
+    }
     /// Deterministic ID of the bound native parent command.
     pub fn command_id(&self) -> &CommandId {
         &self.command.command_id
@@ -205,7 +231,8 @@ impl<S: AgentStore + ChildJobStore + 'static> ReadOnlyChildQueue<S> {
         ledger: Arc<SharedSpendLedger>,
         admission: Arc<Semaphore>,
     ) -> Result<Self, StoreError> {
-        if config.workers > 20
+        if (config.workers > 0 && config.cost_authority.is_none())
+            || config.workers > 20
             || !(1..=128).contains(&config.max_outstanding)
             || config.workers > config.max_outstanding as usize
             || config.model_id.trim().is_empty()
@@ -286,6 +313,7 @@ impl<S: AgentStore + ChildJobStore + 'static> ReadOnlyChildQueue<S> {
             thinking_level: self.config.thinking_level,
             max_output_tokens: self.config.max_output_tokens,
             hard_token_cap: self.config.hard_token_cap,
+            cost_authority: self.config.cost_authority,
         };
         Ok(ChildJobSpec {
             tenant_id: self.config.tenant_id.clone(),
@@ -429,15 +457,32 @@ impl<S: AgentStore + ChildJobStore + 'static> ReadOnlyChildQueue<S> {
     }
 
     fn wake_id(&self, sequence: u64, run: &RunId) -> Result<CommandId, StoreError> {
-        let binding = serde_json::to_vec(&(
+        allen_store::children::child_wake_command_id(
             &self.config.tenant_id,
             &self.config.parent_session_id,
             sequence,
             run,
-        ))
-        .map_err(|e| err(e.to_string()))?;
-        CommandId::try_new(format!("child-wake:{}", sha256_hex(&binding)))
-            .map_err(|e| err(e.to_string()))
+        )
+    }
+    /// Abandon only a provably undelivered wake after closing the parent.
+    /// This records a durable abandonment, not review or successful delivery.
+    /// # Errors
+    /// Rejects any active parent, receipt, or persisted peer-origin input.
+    pub async fn abandon_wake(
+        &self,
+        sequence: u64,
+        run: &RunId,
+    ) -> Result<ChildResultEvent, StoreError> {
+        let id = self.wake_id(sequence, run)?;
+        self.store
+            .abandon_child_wake(
+                &self.config.tenant_id,
+                &self.config.parent_session_id,
+                sequence,
+                run,
+                &id,
+            )
+            .await
     }
 
     /// Explicit host reservation of one successful child result for a parent
@@ -465,6 +510,9 @@ impl<S: AgentStore + ChildJobStore + 'static> ReadOnlyChildQueue<S> {
             parent: self.config.parent_session_id.clone(),
             tenant: self.config.tenant_id.clone(),
             store: self.store.clone(),
+            child_store: self.store.clone(),
+            sequence: event.sequence,
+            run: event.run_id.clone(),
             command: SessionCommand {
                 command_id: id,
                 expected_revision: None,
@@ -592,6 +640,27 @@ impl<S: AgentStore + ChildJobStore + 'static> ReadOnlyChildQueue<S> {
                         break;
                     }
                 }
+                let parent = self
+                    .store
+                    .load_branch(&self.config.tenant_id, &self.config.parent_session_id, None)
+                    .await?;
+                let mut parent_cost = MicroUsd::ZERO;
+                let mut parent_tokens = 0u64;
+                for entry in &parent.entries {
+                    if let SessionEntryPayload::AssistantTurn { usage, cost, .. } = &entry.payload {
+                        parent_cost = parent_cost
+                            .checked_add(*cost)
+                            .ok_or_else(|| err("parent cost overflow"))?;
+                        parent_tokens = parent_tokens
+                            .checked_add(usage.total())
+                            .ok_or_else(|| err("parent token overflow"))?;
+                    }
+                }
+                self.ledger.ensure_session_committed_floor(
+                    self.config.parent_session_id.as_str(),
+                    parent_cost,
+                    parent_tokens,
+                );
                 // Conservatively cover any other prior committed tenant spend
                 // (including the parent) not already represented in the host ledger.
                 // The host must use one ledger and one coordinator; unknown
@@ -810,6 +879,18 @@ impl<S: AgentStore + ChildJobStore + 'static> ReadOnlyChildQueue<S> {
         {
             return Err(err("child has no verified completed answer"));
         }
+        let settled = self
+            .store
+            .child_terminal_event(&self.config.tenant_id, &self.config.parent_session_id, run)
+            .await?;
+        if settled.status != snap.status
+            || settled.summary_code != snap.summary_code
+            || settled.revision != snap.revision
+            || settled.active_leaf != snap.active_leaf
+            || settled.child_session_id != snap.spec.child_session_id
+        {
+            return Err(err("child result differs from immutable terminal receipt"));
+        }
         let branch = self
             .store
             .load_branch(
@@ -1025,6 +1106,16 @@ impl<S: AgentStore + ChildJobStore + 'static> ReadOnlyChildCoordinator<S> {
     pub async fn prepare_wake(&self, sequence: u64, run: &RunId) -> Result<ChildWake, StoreError> {
         self.scope().prepare_wake(sequence, run).await
     }
+    /// Abandon only a provably undelivered reserved wake after closing parent.
+    /// # Errors
+    /// Refuses active parents or possible delivered wake.
+    pub async fn abandon_wake(
+        &self,
+        sequence: u64,
+        run: &RunId,
+    ) -> Result<ChildResultEvent, StoreError> {
+        self.scope().abandon_wake(sequence, run).await
+    }
     /// Acknowledge exact completed parent receipt.
     /// # Errors
     /// Rejects ambiguous or incomplete delivery.
@@ -1160,11 +1251,16 @@ impl<S: AgentStore + ChildJobStore + 'static> TypedTool for ProfileSubmissionToo
         &self,
         args: ProfileAssignment,
         _: Permit,
-        _: Arc<dyn PolicyGate>,
+        gate: Arc<dyn PolicyGate>,
         cancel: watch::Receiver<bool>,
     ) -> BoxFuture<'static, ToolOutput> {
         let q = self.0.clone();
         Box::pin(async move {
+            if gate.effective_ceiling() != Some(&q.scope().config.parent_ceiling) {
+                return ToolOutput::err(
+                    "effective parent policy does not match configured child ceiling",
+                );
+            }
             if *cancel.borrow() {
                 return ToolOutput::err("cancelled before submission");
             }
@@ -1220,11 +1316,16 @@ impl<S: AgentStore + ChildJobStore + 'static> TypedTool for SubmissionTool<S> {
         &self,
         args: ChildAssignment,
         _: Permit,
-        _: Arc<dyn PolicyGate>,
+        gate: Arc<dyn PolicyGate>,
         cancel: watch::Receiver<bool>,
     ) -> BoxFuture<'static, ToolOutput> {
         let q = Arc::clone(&self.0);
         Box::pin(async move {
+            if gate.effective_ceiling() != Some(&q.config.parent_ceiling) {
+                return ToolOutput::err(
+                    "effective parent policy does not match configured child ceiling",
+                );
+            }
             if *cancel.borrow() {
                 return ToolOutput::err("cancelled before submission");
             }
@@ -1291,7 +1392,7 @@ impl<S: AgentStore + ChildJobStore + 'static> TypedTool for ResultTool<S> {
             match q.result(&args.run_id).await {
                 Ok(result) => ToolOutput::ok(
                     json!({"trust":"untrusted_child_evidence","result":result}).to_string(),
-                    false,
+                    result.truncated,
                 ),
                 Err(e) => ToolOutput::err(e.to_string()),
             }

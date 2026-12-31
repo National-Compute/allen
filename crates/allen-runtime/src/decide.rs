@@ -210,6 +210,17 @@ impl SharedSpendLedger {
         guard.sessions.insert(session_id.to_owned(), (cost, tokens));
     }
 
+    /// Restore a verified historical active-branch lower bound without
+    /// reducing a concurrent session's already known committed totals.
+    pub fn ensure_session_committed_floor(&self, session_id: &str, cost: MicroUsd, tokens: u64) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let slot = guard
+            .sessions
+            .entry(session_id.to_owned())
+            .or_insert((MicroUsd::ZERO, 0));
+        slot.0 = slot.0.max(cost);
+        slot.1 = slot.1.max(tokens);
+    }
     /// Adds settled out-of-band spend and tokens (used by [`decide()`] even when post-response
     /// validation or hard-cap checks reject the output).
     pub fn record_out_of_band(&self, cost: MicroUsd, tokens: u64) {

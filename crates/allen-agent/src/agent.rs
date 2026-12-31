@@ -1714,6 +1714,7 @@ impl SessionControlHandle {
                 "child wake targets a different parent session".into(),
             ));
         }
+        wake.verify_pending().await?;
         let id = wake.command.command_id.clone();
         self.cmd_tx
             .send(wake.command)

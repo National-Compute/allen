@@ -11,6 +11,7 @@ CREATE TABLE IF NOT EXISTS child_result_events (
     active_leaf TEXT,
     acknowledged INTEGER NOT NULL DEFAULT 0,
     wake_reserved INTEGER NOT NULL DEFAULT 0,
+    wake_abandoned INTEGER NOT NULL DEFAULT 0,
     FOREIGN KEY (run_id) REFERENCES runs(run_id),
     FOREIGN KEY (child_session_id) REFERENCES sessions(session_id)
 );

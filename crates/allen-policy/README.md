@@ -14,3 +14,9 @@ Pure `wasm32`-ready governance, 7x7 separation-of-duties policy gates, monotonic
 cargo test -p allen-policy --all-features
 cargo check -p allen-policy --target wasm32-unknown-unknown
 ```
+
+Consumers that require a monotonic delegation proof can query
+`PolicyGate::effective_ceiling`. The static gate returns its effective
+ceiling. External gate implementations default to no exposed ceiling; the
+queued-child typed delegation tool rejects such a gate rather than assuming
+a wider host configuration is authorized.

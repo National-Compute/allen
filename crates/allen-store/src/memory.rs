@@ -262,6 +262,7 @@ fn child_event(st: &mut State, snap: ChildJobSnapshot, sequence: u64) {
         active_leaf: snap.active_leaf,
         acknowledged: false,
         wake_reserved: false,
+        wake_abandoned: false,
     };
     st.child_events.insert(
         sequence,
@@ -441,6 +442,64 @@ impl ChildJobStore for InMemoryStore {
                 .collect())
         })
     }
+    fn child_terminal_event<'a>(
+        &'a self,
+        tenant: &'a TenantId,
+        parent: &'a SessionId,
+        run: &'a RunId,
+    ) -> BoxFuture<'a, Result<ChildResultEvent, StoreError>> {
+        Box::pin(async move {
+            let st = self.lock_state();
+            scoped_parent(&st, tenant, parent)?;
+            st.child_events
+                .values()
+                .find(|(t, p, e)| t == tenant && p == parent && &e.run_id == run)
+                .map(|(_, _, e)| e.clone())
+                .ok_or_else(|| StoreError::NotFound("terminal child event not found".into()))
+        })
+    }
+    fn abandon_child_wake<'a>(
+        &'a self,
+        tenant: &'a TenantId,
+        parent: &'a SessionId,
+        sequence: u64,
+        run: &'a RunId,
+        command: &'a CommandId,
+    ) -> BoxFuture<'a, Result<ChildResultEvent, StoreError>> {
+        Box::pin(async move {
+            if &crate::children::child_wake_command_id(tenant, parent, sequence, run)? != command {
+                return Err(StoreError::Backend("wrong wake command identity".into()));
+            }
+            let mut st = self.lock_state();
+            scoped_parent(&st, tenant, parent)?;
+            let (t, p, e) = st
+                .child_events
+                .get(&sequence)
+                .ok_or_else(|| StoreError::NotFound("child event not found".into()))?;
+            if t != tenant || p != parent || &e.run_id != run {
+                return Err(StoreError::TenantMismatch);
+            }
+            if e.wake_abandoned {
+                return Ok(e.clone());
+            }
+            if !e.wake_reserved || e.acknowledged {
+                return Err(StoreError::Backend("wake not reserved".into()));
+            }
+            let label = format!("queued-child-event:{sequence}");
+            if st.runs.values().any(|r|&r.tenant_id==tenant&&&r.session_id==parent&&matches!(r.status,RunStatus::Running|RunStatus::WaitingApproval|RunStatus::Queued))
+                ||st.receipts.contains_key(&(tenant.clone(),parent.clone(),command.clone()))
+                ||st.sessions.get(parent).is_some_and(|s|s.entries.values().any(|entry|matches!(&entry.payload,allen_types::session::SessionEntryPayload::UserMessage{origin:Some(allen_types::session::MessageOrigin::Session{session_id,label:actual}),..} if session_id==&e.child_session_id&&actual==&label))){
+                return Err(StoreError::Backend("parent active or delivery evidence exists; reconcile".into()));
+            }
+            let (_, _, event) = st
+                .child_events
+                .get_mut(&sequence)
+                .ok_or_else(|| StoreError::NotFound("child event not found".into()))?;
+            event.wake_abandoned = true;
+            event.acknowledged = true;
+            Ok(event.clone())
+        })
+    }
     fn reserve_child_wake<'a>(
         &'a self,
         tenant: &'a TenantId,
@@ -494,7 +553,7 @@ impl ChildJobStore for InMemoryStore {
             if t != tenant || p != parent || &e.run_id != run {
                 return Err(StoreError::TenantMismatch);
             }
-            if e.wake_reserved != reserved_wake {
+            if e.wake_reserved != reserved_wake || e.wake_abandoned {
                 return Err(StoreError::Backend(
                     "child event reservation mode changed".into(),
                 ));
