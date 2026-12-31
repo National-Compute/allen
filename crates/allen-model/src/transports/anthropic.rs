@@ -18,14 +18,33 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 use tokio::sync::mpsc;
 
-fn anthropic_finish_reason(value: &str) -> StopReason {
-    match value {
-        "end_turn" | "stop_sequence" => StopReason::Stop,
-        "tool_use" => StopReason::ToolUse,
-        "max_tokens" => StopReason::Length,
-        _ => StopReason::Aborted,
+/// A stream can contain multiple message_delta events. Usage-only deltas
+/// do not change a previously observed terminal reason; conflicting or
+/// malformed explicit reasons cannot revive an aborted response.
+#[derive(Default)]
+struct AnthropicFinish(Option<StopReason>);
+
+impl AnthropicFinish {
+    fn observe(&mut self, value: &serde_json::Value) {
+        if let Some(reason) = value.pointer("/delta/stop_reason").filter(|v| !v.is_null()) {
+            let observed = match reason.as_str() {
+                Some("end_turn" | "stop_sequence") => StopReason::Stop,
+                Some("tool_use") => StopReason::ToolUse,
+                Some("max_tokens") => StopReason::Length,
+                _ => StopReason::Aborted,
+            };
+            self.0 = Some(match self.0 {
+                Some(previous) if previous != observed => StopReason::Aborted,
+                _ => observed,
+            });
+        }
+    }
+
+    fn resolve(&self) -> StopReason {
+        self.0.unwrap_or(StopReason::Aborted)
     }
 }
+
 pub(super) async fn stream_anthropic_live(
     provider_name: &str,
     residency_registry: &ProviderRegistry,
@@ -67,7 +86,7 @@ pub(super) async fn stream_anthropic_live(
     let mut decoder = SseFrameDecoder::new();
     let mut blocks: BTreeMap<u32, ActiveBlock> = BTreeMap::new();
     let mut usage = TokenUsage::default();
-    let mut stop_reason = StopReason::Aborted;
+    let mut finish = AnthropicFinish::default();
     let mut model_id = request.model_id.clone();
     let mut done_seen = false;
 
@@ -256,9 +275,7 @@ pub(super) async fn stream_anthropic_live(
                 }
                 "message_delta" => {
                     let _ = fsm.consume(&ProviderStreamEvent::Chunk);
-                    if let Some(sr) = val.pointer("/delta/stop_reason").and_then(|v| v.as_str()) {
-                        stop_reason = anthropic_finish_reason(sr);
-                    }
+                    finish.observe(&val);
                     if let Some(out) = val.pointer("/usage/output_tokens").and_then(|v| v.as_u64())
                     {
                         usage.output_tokens = out;
@@ -334,7 +351,7 @@ pub(super) async fn stream_anthropic_live(
     let _ = tx
         .send(StreamEvent::Done(CompletionResponse {
             content,
-            stop_reason,
+            stop_reason: finish.resolve(),
             usage,
             reported_cost: None,
             answering_provider: resolved_provider,
@@ -510,7 +527,7 @@ pub(crate) fn parse_anthropic_sse(
     let mut events = vec![StreamEvent::Start];
     let mut blocks: BTreeMap<u32, ActiveBlock> = BTreeMap::new();
     let mut usage = TokenUsage::default();
-    let mut stop_reason = StopReason::Aborted;
+    let mut finish = AnthropicFinish::default();
     let mut model_id = fallback_model.to_owned();
 
     for (ev_name, data) in parse_sse_frames(body) {
@@ -642,9 +659,7 @@ pub(crate) fn parse_anthropic_sse(
             }
             "message_delta" => {
                 let _ = fsm.consume(&ProviderStreamEvent::Chunk);
-                if let Some(sr) = val.pointer("/delta/stop_reason").and_then(|v| v.as_str()) {
-                    stop_reason = anthropic_finish_reason(sr);
-                }
+                finish.observe(&val);
                 if let Some(out) = val.pointer("/usage/output_tokens").and_then(|v| v.as_u64()) {
                     usage.output_tokens = out;
                 }
@@ -699,7 +714,7 @@ pub(crate) fn parse_anthropic_sse(
         events,
         CompletionResponse {
             content,
-            stop_reason,
+            stop_reason: finish.resolve(),
             usage,
             reported_cost: None,
             answering_provider: None,

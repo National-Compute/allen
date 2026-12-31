@@ -1963,6 +1963,80 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn anthropic_multiple_deltas_preserve_terminal_classification() {
+        use serde_json::json;
+        for (reasons, expected) in [
+            (
+                vec![json!("end_turn"), json!(null), json!("end_turn")],
+                StopReason::Stop,
+            ),
+            (
+                vec![json!("tool_use"), json!("tool_use")],
+                StopReason::ToolUse,
+            ),
+            (vec![json!("max_tokens"), json!(null)], StopReason::Length),
+            (
+                vec![json!("refusal"), json!("end_turn")],
+                StopReason::Aborted,
+            ),
+            (
+                vec![json!("end_turn"), json!("unknown")],
+                StopReason::Aborted,
+            ),
+            (
+                vec![json!("tool_use"), json!(42), json!("tool_use")],
+                StopReason::Aborted,
+            ),
+            (
+                vec![json!("end_turn"), json!("max_tokens")],
+                StopReason::Aborted,
+            ),
+            (
+                vec![json!("unknown"), json!("tool_use")],
+                StopReason::Aborted,
+            ),
+        ] {
+            let start =
+                json!({"type":"message_start","message":{"model":"fixture","stop_reason":null}});
+            let content = json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}});
+            let mut sse = format!(
+                "event: message_start\ndata: {start}\n\nevent: content_block_start\ndata: {content}\n\n"
+            );
+            let text = json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Available"}});
+            sse.push_str(&format!("event: content_block_delta\ndata: {text}\n\nevent: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n"));
+            for reason in reasons {
+                let delta = json!({"type":"message_delta","delta":{"stop_reason":reason}});
+                sse.push_str(&format!("event: message_delta\ndata: {delta}\n\n"));
+            }
+            let usage = json!({"type":"message_delta","delta":{},"usage":{"output_tokens":7}});
+            sse.push_str(&format!("event: message_delta\ndata: {usage}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"));
+            let parsed = parse_anthropic_sse(sse.as_bytes(), "fixture").unwrap().1;
+            assert_eq!(parsed.stop_reason, expected);
+            assert_eq!(parsed.text(), "Available");
+            assert_eq!(parsed.usage.output_tokens, 7);
+            let (url, server) = spawn_mock_response("200 OK", "text/event-stream", sse).await;
+            let provider = MultiProtocolHttpProvider::new("anthropic", url, test_key("sk"));
+            let events: Vec<_> = provider
+                .stream(base_request(WireProtocol::AnthropicMessages, "fixture"))
+                .collect()
+                .await;
+            let done = events
+                .iter()
+                .find_map(|e| {
+                    if let StreamEvent::Done(a) = e {
+                        Some(a)
+                    } else {
+                        None
+                    }
+                })
+                .expect("Anthropic terminal response");
+            assert_eq!(done.stop_reason, expected);
+            assert_eq!(done.usage.output_tokens, 7);
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
     async fn responses_refusal_is_aborted_even_when_response_completed() {
         let delta =
             serde_json::json!({"type":"response.output_text.delta","delta":"Available text"});
