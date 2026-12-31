@@ -212,8 +212,8 @@ impl LeaseStore for InMemoryStore {
                     "run {run_id} already exists"
                 )));
             }
-            st.next_run_seq = st.next_run_seq.saturating_add(1);
             let seq = st.next_run_seq;
+            st.next_run_seq = st.next_run_seq.saturating_add(1);
             st.runs.insert(
                 run_id.clone(),
                 RunRow {
@@ -1117,7 +1117,7 @@ mod tests {
         for session in [&queued, &interactive] {
             store.create_session(&tenant, session, None).await.unwrap();
         }
-        // Enqueueing takes sequence 1, so the next generated ID would be this one.
+        // The next generated ID would be this one.
         let run = RunId::try_new("run:interactive:2").unwrap();
         store
             .enqueue_run(&tenant, &queued, &run, &pool)

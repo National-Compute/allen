@@ -4,6 +4,16 @@ All notable changes to the Allen workspace (`allen-types` through `allen-agent`)
 
 ## [Unreleased]
 
+## [1.7.4] - 2026-12-30
+
+### Fixed
+- **Session lease with several running runs (`allen-store-sqlite`, `allen-store`):** `acquire_session_lease` now fails with `LeaseHeldByOther` while any running run on the session has a live lease of another owner. `SqliteAgentStore` checked a single row and could grant a second owner the session. Without a conflict, both stores renew the caller's own run first. Contributed by [@QuentinCody](https://github.com/QuentinCody) in [#26](https://github.com/National-Compute/allen/pull/26).
+- **`InMemoryStore` behaves like SQLite (`allen-store`):** An `entry_id` used in one session is refused in every other session, and a generated interactive run ID no longer overwrites a queued run with the same ID. The conformance suite now checks the lease and `entry_id` rules, so another `AgentStore` that breaks them fails it. Contributed by [@QuentinCody](https://github.com/QuentinCody) in [#26](https://github.com/National-Compute/allen/pull/26).
+
+### Security
+- **Public address checks (`allen-http`):** `is_public_ip` accepts IPv6 only from global unicast space (`2000::/3`) without its special-purpose blocks, so 6to4, Teredo, local-use NAT64, IPv4-translated, site-local and discard-only addresses are refused. `validate_public_http_url` and `safe_http_request` read an IP address with a trailing dot, such as `169.254.169.254.`, as that address. `validate_public_http_url` refuses hosts with percent-encoding or non-ASCII characters, which other clients can turn into an internal address; write international domain names in Punycode. Reported by [@QuentinCody](https://github.com/QuentinCody).
+- **Review records (`allen-policy`):** `FrozenQualification` ignores surrounding whitespace when it compares the evaluator with the subject, and a passing verdict needs at least one evidence path that is not blank. Reported by [@QuentinCody](https://github.com/QuentinCody).
+
 ## [1.7.3] - 2026-12-29
 
 ### Added

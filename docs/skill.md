@@ -22,7 +22,7 @@ Pick Layer 4 (`allen-agent`) as the primary entry point and layer in lower crate
 
 ### `Cargo.toml` for a Service Binary
 
-> **Crate versions:** Published `1.7.3` crates across all 11 workspace packages on crates.io cover `Agent` (with confined `read`/`write`/`edit`/`bash`/`ls`/`find`/`grep`, `JsonOutputCheck`, full `ProviderPolicy`/retry/pricing/sampling controls, and multi-session `SharedSpendLedger`), `SessionRuntime`, `GuardApprovalHook`, integer `MicroUsd` budgets (`UsageView` and `checked_estimate`), `allen_http::grants::CredentialGrant`, `allen_credentials::grants::load_grant_store_from_file`, out-of-band `decide()` with `SharedSpendLedger::try_reserve` / `SpendReservation`, one-shot `final_turn_prompt` synthesis at `max_turns`, `assert_prefix_stable`, and `RetryingModelProvider` / `RetryPolicy` with OpenAI Direct ZDR and `ToolDeclaration::strict` wire parity.
+> **Crate versions:** Published `1.7.4` crates across all 11 workspace packages on crates.io cover `Agent` (with confined `read`/`write`/`edit`/`bash`/`ls`/`find`/`grep`, `JsonOutputCheck`, full `ProviderPolicy`/retry/pricing/sampling controls, and multi-session `SharedSpendLedger`), `SessionRuntime`, `GuardApprovalHook`, integer `MicroUsd` budgets (`UsageView` and `checked_estimate`), `allen_http::grants::CredentialGrant`, `allen_credentials::grants::load_grant_store_from_file`, out-of-band `decide()` with `SharedSpendLedger::try_reserve` / `SpendReservation`, one-shot `final_turn_prompt` synthesis at `max_turns`, `assert_prefix_stable`, and `RetryingModelProvider` / `RetryPolicy` with OpenAI Direct ZDR and `ToolDeclaration::strict` wire parity.
 
 ```toml
 [package]
