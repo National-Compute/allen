@@ -251,10 +251,10 @@ impl SafeHttpResponse {
 ///
 /// Rejects IPv4 unspecified (`0.0.0.0/8`), RFC1918 (`10/8`, `172.16/12`, `192.168/16`),
 /// CGNAT (`100.64/10`), loopback (`127/8`), link-local and cloud metadata (`169.254/16`),
-/// documentation/benchmark ranges, multicast, and reserved ranges. For IPv6, rejects
-/// loopback, unspecified, multicast, unique-local (`fc00::/7`), link-local (`fe80::/10`),
-/// documentation (`2001:db8::/32`), deprecated IPv4-compatible (`::/96`), and inspects the
-/// embedded IPv4 address for IPv4-mapped (`::ffff:0:0/96`) and NAT64 (`64:ff9b::/96`) forms.
+/// documentation/benchmark ranges, multicast, and reserved ranges. For IPv6, accepts only
+/// global unicast (`2000::/3`) without its special-purpose blocks (`2001::/23`,
+/// `2001:db8::/32`, `2002::/16`, `3fff::/20`), and inspects the embedded IPv4 address for
+/// IPv4-mapped (`::ffff:0:0/96`) and NAT64 (`64:ff9b::/96`) forms.
 ///
 /// # Examples
 ///
@@ -324,26 +324,7 @@ fn is_public_ipv6(ip: Ipv6Addr) -> bool {
     if let Some(v4) = ip.to_ipv4_mapped() {
         return is_public_ipv4(v4);
     }
-    if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
-        return false;
-    }
     let segs = ip.segments();
-    // Unique local fc00::/7
-    if (segs[0] & 0xfe00) == 0xfc00 {
-        return false;
-    }
-    // Link-local fe80::/10
-    if (segs[0] & 0xffc0) == 0xfe80 {
-        return false;
-    }
-    // Documentation 2001:db8::/32
-    if segs[0] == 0x2001 && segs[1] == 0x0db8 {
-        return false;
-    }
-    // IPv4-compatible deprecated ::/96
-    if segs[0..6] == [0, 0, 0, 0, 0, 0] {
-        return false;
-    }
     // NAT64 well-known prefix 64:ff9b::/96 (check embedded IPv4)
     if segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6] == [0, 0, 0, 0] {
         let embedded = Ipv4Addr::new(
@@ -354,7 +335,13 @@ fn is_public_ipv6(ip: Ipv6Addr) -> bool {
         );
         return is_public_ipv4(embedded);
     }
-    true
+    // Only 2000::/3 is assigned for global unicast. Inside it, these blocks are special-purpose:
+    // 2001::/23 (Teredo, benchmarking, ORCHID), 2001:db8::/32 and 3fff::/20 (documentation),
+    // and 2002::/16 (6to4, which carries an arbitrary IPv4 address).
+    (segs[0] & 0xe000) == 0x2000
+        && !(segs[0] == 0x2001 && (segs[1] < 0x0200 || segs[1] == 0x0db8))
+        && segs[0] != 0x2002
+        && !(segs[0] == 0x3fff && segs[1] < 0x1000)
 }
 
 /// Returns `true` when `host` names a local or internal domain (`localhost`, `.localhost`,
@@ -367,6 +354,11 @@ pub fn is_forbidden_hostname(host: &str) -> bool {
         || lower.ends_with(".local")
         || lower.ends_with(".internal")
         || lower == "metadata.google.internal"
+}
+
+/// Parses a literal IP host. A trailing dot is the DNS root, so `127.0.0.1.` is an address too.
+fn parse_ip_host(host: &str) -> Option<IpAddr> {
+    host.trim_end_matches('.').parse().ok()
 }
 
 fn is_obfuscated_numeric_ipv4(host: &str) -> bool {
@@ -411,16 +403,22 @@ pub enum PublicUrlError {
 /// Validates that `raw` is a syntactically well-formed `http://` or `https://` [`HttpUrl`]
 /// whose host is not an internal hostname, obfuscated numeric IP, or literal non-public IP.
 ///
+/// The host must be ASCII without percent-encoding; write international names in Punycode.
+///
 /// # Errors
 ///
 /// Returns [`PublicUrlError`] if `raw` violates any scheme, host, or SSRF guard.
 pub fn validate_public_http_url(raw: &str) -> Result<HttpUrl, PublicUrlError> {
     let url = HttpUrl::try_new(raw)?;
     let host = url.host();
+    // Other clients decode or normalize such hosts, for example `%3127.0.0.1` to `127.0.0.1`.
+    if !host.is_ascii() || host.contains('%') {
+        return Err(InvalidUrlError::InvalidHost.into());
+    }
     if is_forbidden_hostname(&host) {
         return Err(PublicUrlError::PrivateHost { host });
     }
-    if let Ok(ip) = host.parse::<IpAddr>() {
+    if let Some(ip) = parse_ip_host(&host) {
         if !is_public_ip(ip) {
             return Err(PublicUrlError::NonPublicIp { ip });
         }
@@ -456,7 +454,7 @@ async fn resolve_and_check_addr(
             host: host.to_owned(),
         });
     }
-    if let Ok(ip) = host.parse::<IpAddr>() {
+    if let Some(ip) = parse_ip_host(host) {
         if public_only && !is_public_ip(ip) {
             return Err(SafeHttpError::NonPublicIpRefused { ip });
         }
@@ -741,14 +739,61 @@ mod tests {
             "::ffff:127.0.0.1",
             "::ffff:169.254.169.254",
             "64:ff9b::127.0.0.1",
+            "64:ff9b:1::a9fe:a9fe",
+            "::ffff:0:127.0.0.1",
+            "100::1",
+            "2001::1",
+            "2001:2::1",
+            "2001:db8::1",
+            "2002:7f00:1::1",
+            "2002:a9fe:a9fe::1",
+            "3fff:fff::1",
+            "5f00::1",
+            "fec0::1",
+            "ff02::1",
         ] {
             let ip: IpAddr = blocked.parse().unwrap();
             assert!(!is_public_ip(ip), "expected {blocked} to be blocked");
         }
-        for allowed in ["1.1.1.1", "8.8.8.8", "93.184.216.34", "2606:2800:220:1::"] {
+        for allowed in [
+            "1.1.1.1",
+            "8.8.8.8",
+            "93.184.216.34",
+            "2606:2800:220:1::",
+            "2001:4860:4860::8888",
+            "2a00:1450:4001::1",
+            "64:ff9b::8.8.8.8",
+        ] {
             let ip: IpAddr = allowed.parse().unwrap();
             assert!(is_public_ip(ip), "expected {allowed} to be public");
         }
+    }
+
+    #[test]
+    fn public_url_check_refuses_disguised_ip_hosts() {
+        for raw in [
+            "http://127.0.0.1./",
+            "http://169.254.169.254./latest/meta-data/",
+        ] {
+            assert!(
+                matches!(
+                    validate_public_http_url(raw),
+                    Err(PublicUrlError::NonPublicIp { .. })
+                ),
+                "{raw}"
+            );
+        }
+        for raw in [
+            "http://%3127.0.0.1/",
+            "http://\u{2460}27.0.0.1/",
+            "http://127\u{3002}0\u{3002}0\u{3002}1/",
+            "http://[fe80::1%25en0]/",
+        ] {
+            assert!(validate_public_http_url(raw).is_err(), "{raw}");
+        }
+        assert!(validate_public_http_url("https://xn--bcher-kva.example/").is_ok());
+        assert!(validate_public_http_url("http://1.1.1.1./").is_ok());
+        assert!(validate_public_http_url("https://example.com./").is_ok());
     }
 
     #[tokio::test]
@@ -758,6 +803,7 @@ mod tests {
             "http://127.0.0.1:8080/secret",
             "http://localhost/admin",
             "http://169.254.169.254/latest/meta-data/",
+            "http://169.254.169.254./latest/meta-data/",
             "http://[::1]:9000/",
             "http://[::ffff:127.0.0.1]/",
         ] {

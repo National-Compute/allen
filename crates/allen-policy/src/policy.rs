@@ -1137,10 +1137,11 @@ impl FrozenQualification {
     ///
     /// - [`PolicyError::InvalidArtifact`] if `subject_id`, `snapshot_digest`,
     ///   `subject_actor_id`, or `evaluator_id` is empty/whitespace, or if
-    ///   `verdict == QualificationVerdict::Pass` with empty `evidence_paths`.
+    ///   `verdict == QualificationVerdict::Pass` without a non-blank evidence path.
     /// - [`PolicyError::RoleViolation`] if `evaluator_role` is not an
     ///   independent gate role.
-    /// - [`PolicyError::SelfReviewRefused`] if `evaluator_id == subject_actor_id`.
+    /// - [`PolicyError::SelfReviewRefused`] if `evaluator_id` and `subject_actor_id` are equal,
+    ///   ignoring surrounding whitespace.
     ///
     /// # Examples
     ///
@@ -1204,12 +1205,14 @@ impl FrozenQualification {
                 self.evaluator_role.as_str()
             )));
         }
-        if self.evaluator_id == self.subject_actor_id {
+        if self.evaluator_id.trim() == self.subject_actor_id.trim() {
             return Err(PolicyError::SelfReviewRefused {
                 actor_id: self.evaluator_id.clone(),
             });
         }
-        if self.verdict == QualificationVerdict::Pass && self.evidence_paths.is_empty() {
+        if self.verdict == QualificationVerdict::Pass
+            && self.evidence_paths.iter().all(|p| p.trim().is_empty())
+        {
             return Err(PolicyError::InvalidArtifact(
                 "passing qualification requires at least one evidence_path".to_owned(),
             ));
@@ -1880,6 +1883,27 @@ mod tests {
 
     #[test]
     fn qualification_and_handoff_enforce_independent_gate_rules() {
+        let qualify = |evaluator: &str, evidence: &str| {
+            FrozenQualification::try_new(
+                "rev-1",
+                "worker-1",
+                evaluator,
+                ExecutionRole::Reviewer,
+                "abc123",
+                vec![evidence.into()],
+                QualificationVerdict::Pass,
+            )
+        };
+        assert!(qualify("reviewer-1", "test.log").is_ok());
+        assert!(matches!(
+            qualify(" worker-1", "test.log"),
+            Err(PolicyError::SelfReviewRefused { .. })
+        ));
+        assert!(matches!(
+            qualify("reviewer-1", " "),
+            Err(PolicyError::InvalidArtifact(_))
+        ));
+
         assert!(matches!(
             FrozenQualification::try_new(
                 "rev-1",

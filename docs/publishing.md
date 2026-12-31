@@ -46,9 +46,9 @@ Run from a clean, tagged checkout on `main`:
 ```sh
 git checkout main
 git pull --ff-only origin main
-git tag -a v1.7.3 -m "Allen v1.7.3"
-git push origin v1.7.3
-gh release create v1.7.3 --verify-tag --title "Allen v1.7.3" --notes "Release notes..."
+git tag -a v1.7.4 -m "Allen v1.7.4"
+git push origin v1.7.4
+gh release create v1.7.4 --verify-tag --title "Allen v1.7.4" --notes "Release notes..."
 bash scripts/publish-crates.sh --execute --verify-owner tacryt-socryp
 ```
 
@@ -108,9 +108,9 @@ for c in allen-types allen-http allen-policy allen-protocol allen-store \
          allen-model allen-store-sqlite allen-credentials allen-runtime \
          allen-harness allen-agent; do
   cargo owner --list "$c"
-  curl -sf -A "allen-release/verify" "https://crates.io/api/v1/crates/$c/1.7.3" >/dev/null
-  echo "OK: $c 1.7.3"
+  curl -sf -A "allen-release/verify" "https://crates.io/api/v1/crates/$c/1.7.4" >/dev/null
+  echo "OK: $c 1.7.4"
 done
 ```
 
-Also verify docs.rs builds once indexed (`https://docs.rs/crate/<name>/1.7.3`), which uses each crate's `[package.metadata.docs.rs]` (`all-features = true`).
+Also verify docs.rs builds once indexed (`https://docs.rs/crate/<name>/1.7.4`), which uses each crate's `[package.metadata.docs.rs]` (`all-features = true`).

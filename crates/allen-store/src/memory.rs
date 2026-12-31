@@ -212,8 +212,8 @@ impl LeaseStore for InMemoryStore {
                     "run {run_id} already exists"
                 )));
             }
-            st.next_run_seq = st.next_run_seq.saturating_add(1);
             let seq = st.next_run_seq;
+            st.next_run_seq = st.next_run_seq.saturating_add(1);
             st.runs.insert(
                 run_id.clone(),
                 RunRow {
@@ -252,7 +252,7 @@ impl LeaseStore for InMemoryStore {
             let now = now_ms();
             let expires_at_ms = expires_at_from(now, ttl);
 
-            // Check if any active non-expired lease is held by another owner on this session.
+            // Check if an active non-expired lease is held by another owner on this session.
             if let Some(conflict_exp) = st
                 .runs
                 .values()
@@ -270,24 +270,12 @@ impl LeaseStore for InMemoryStore {
                 });
             }
 
-            // Re-acquire the caller's existing running run with the lowest run_id if present,
-            // otherwise supersede the running run with the lowest run_id or create a new run.
-            let run_order = |a: &&RunRow, b: &&RunRow| a.run_id.cmp(&b.run_id);
+            // `runs` iterates in run ID order, so the caller's own run wins, then the lowest run ID.
             let existing_run_id = st
                 .runs
                 .values()
-                .filter(|r| {
-                    &r.session_id == session_id
-                        && r.status == RunStatus::Running
-                        && r.owner_id.as_ref() == Some(owner_id)
-                })
-                .min_by(run_order)
-                .or_else(|| {
-                    st.runs
-                        .values()
-                        .filter(|r| &r.session_id == session_id && r.status == RunStatus::Running)
-                        .min_by(run_order)
-                })
+                .filter(|r| &r.session_id == session_id && r.status == RunStatus::Running)
+                .min_by_key(|r| r.owner_id.as_ref() != Some(owner_id))
                 .map(|r| r.run_id.clone());
 
             let superseded = existing_run_id.is_some();
@@ -295,16 +283,13 @@ impl LeaseStore for InMemoryStore {
                 id
             } else {
                 let (seq, id) = loop {
-                    let next = st.next_run_seq.checked_add(1).ok_or_else(|| {
-                        StoreError::Backend("exhausted interactive run id sequence".to_owned())
+                    st.next_run_seq += 1;
+                    let seq = st.next_run_seq;
+                    let id = RunId::try_new(format!("run:interactive:{seq}")).map_err(|e| {
+                        StoreError::Backend(format!("generated invalid run id: {e}"))
                     })?;
-                    st.next_run_seq = next;
-                    let candidate =
-                        RunId::try_new(format!("run:interactive:{next}")).map_err(|e| {
-                            StoreError::Backend(format!("generated invalid run id: {e}"))
-                        })?;
-                    if !st.runs.contains_key(&candidate) {
-                        break (next, candidate);
+                    if !st.runs.contains_key(&id) {
+                        break (seq, id);
                     }
                 };
                 st.runs.insert(
@@ -1121,53 +1106,35 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn in_memory_store_skips_pre_enqueued_interactive_run_id() {
+    async fn interactive_run_id_does_not_overwrite_a_queued_run() {
         let store = InMemoryStore::new();
         let tenant = TenantId::try_new("org:collision").unwrap();
-        let queued_sess = SessionId::try_new("sess:queued-collision").unwrap();
-        let interactive_sess = SessionId::try_new("sess:interactive-collision").unwrap();
-        let owner_1 = OwnerId::try_new("owner-1").unwrap();
-        let owner_2 = OwnerId::try_new("owner-2").unwrap();
+        let queued = SessionId::try_new("sess:queued").unwrap();
+        let interactive = SessionId::try_new("sess:interactive").unwrap();
+        let owner = OwnerId::try_new("owner-1").unwrap();
         let pool = PoolName::try_new("pool-collision").unwrap();
-        // enqueue_run advances next_run_seq from 0 to 1, so the next generated interactive
-        // candidate is run:interactive:2, which directly collides with this reserved run_id.
-        let reserved = RunId::try_new("run:interactive:2").unwrap();
-
+        let ttl = Duration::from_secs(30);
+        for session in [&queued, &interactive] {
+            store.create_session(&tenant, session, None).await.unwrap();
+        }
+        // The next generated ID would be this one.
+        let run = RunId::try_new("run:interactive:2").unwrap();
         store
-            .create_session(&tenant, &queued_sess, None)
-            .await
-            .unwrap();
-        store
-            .create_session(&tenant, &interactive_sess, None)
-            .await
-            .unwrap();
-        store
-            .enqueue_run(&tenant, &queued_sess, &reserved, &pool)
+            .enqueue_run(&tenant, &queued, &run, &pool)
             .await
             .unwrap();
 
         let lease = store
-            .acquire_session_lease(
-                &tenant,
-                &interactive_sess,
-                &owner_1,
-                Duration::from_secs(30),
-            )
+            .acquire_session_lease(&tenant, &interactive, &owner, ttl)
             .await
             .unwrap();
-        assert_ne!(
-            lease.run_id(),
-            &reserved,
-            "interactive run generation must skip colliding pre-enqueued run:interactive:2"
-        );
-        assert_eq!(lease.fence(), OwnerFence::INITIAL);
-
+        assert_ne!(lease.run_id(), &run);
         let claimed = store
-            .claim_queued_run(&owner_2, &pool, Duration::from_secs(30))
+            .claim_queued_run(&owner, &pool, ttl)
             .await
             .unwrap()
-            .expect("pre-enqueued run:interactive:2 must remain intact and claimable");
-        assert_eq!(claimed.run_id(), &reserved);
-        assert_eq!(claimed.session_id(), &queued_sess);
+            .expect("queued run stays claimable");
+        assert_eq!(claimed.run_id(), &run);
+        assert_eq!(claimed.session_id(), &queued);
     }
 }

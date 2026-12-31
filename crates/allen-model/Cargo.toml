@@ -24,8 +24,8 @@ http = [
 ]
 
 [dependencies]
-allen-http = { version = "1.7.3", path = "../allen-http", optional = true }
-allen-types = { version = "1.7.3", path = "../allen-types" }
+allen-http = { version = "1.7.4", path = "../allen-http", optional = true }
+allen-types = { version = "1.7.4", path = "../allen-types" }
 base64 = { workspace = true, optional = true }
 futures-util = { workspace = true, optional = true }
 rust-fsm = { workspace = true, optional = true }
