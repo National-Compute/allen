@@ -137,6 +137,7 @@ struct SpendRow {
 #[derive(Default)]
 struct State {
     sessions: BTreeMap<SessionId, SessionRow>,
+    entry_ids: std::collections::HashSet<EntryId>,
     runs: BTreeMap<RunId, RunRow>,
     effects: BTreeMap<EffectId, EffectRecord>,
     effect_idempotency: BTreeMap<(TenantId, String), EffectId>,
@@ -211,8 +212,8 @@ impl LeaseStore for InMemoryStore {
                     "run {run_id} already exists"
                 )));
             }
-            let seq = st.next_run_seq;
             st.next_run_seq = st.next_run_seq.saturating_add(1);
+            let seq = st.next_run_seq;
             st.runs.insert(
                 run_id.clone(),
                 RunRow {
@@ -251,34 +252,61 @@ impl LeaseStore for InMemoryStore {
             let now = now_ms();
             let expires_at_ms = expires_at_from(now, ttl);
 
-            // Check if an active non-expired lease is held by another owner on this session.
-            for run in st.runs.values() {
-                if &run.session_id == session_id
-                    && run.status == RunStatus::Running
-                    && run.expires_at_ms > now
-                    && run.owner_id.as_ref() != Some(owner_id)
-                {
-                    return Err(StoreError::LeaseHeldByOther {
-                        expires_at_ms: run.expires_at_ms,
-                    });
-                }
+            // Check if any active non-expired lease is held by another owner on this session.
+            if let Some(conflict_exp) = st
+                .runs
+                .values()
+                .filter(|run| {
+                    &run.session_id == session_id
+                        && run.status == RunStatus::Running
+                        && run.expires_at_ms > now
+                        && run.owner_id.as_ref() != Some(owner_id)
+                })
+                .map(|run| run.expires_at_ms)
+                .max()
+            {
+                return Err(StoreError::LeaseHeldByOther {
+                    expires_at_ms: conflict_exp,
+                });
             }
 
-            // Re-acquire existing interactive run for this session if present, or create a new one.
+            // Re-acquire the caller's existing running run with the lowest run_id if present,
+            // otherwise supersede the running run with the lowest run_id or create a new run.
+            let run_order = |a: &&RunRow, b: &&RunRow| a.run_id.cmp(&b.run_id);
             let existing_run_id = st
                 .runs
                 .values()
-                .find(|r| &r.session_id == session_id && r.status == RunStatus::Running)
+                .filter(|r| {
+                    &r.session_id == session_id
+                        && r.status == RunStatus::Running
+                        && r.owner_id.as_ref() == Some(owner_id)
+                })
+                .min_by(run_order)
+                .or_else(|| {
+                    st.runs
+                        .values()
+                        .filter(|r| &r.session_id == session_id && r.status == RunStatus::Running)
+                        .min_by(run_order)
+                })
                 .map(|r| r.run_id.clone());
 
             let superseded = existing_run_id.is_some();
             let run_id = if let Some(id) = existing_run_id {
                 id
             } else {
-                st.next_run_seq = st.next_run_seq.saturating_add(1);
-                let seq = st.next_run_seq;
-                let id = RunId::try_new(format!("run:interactive:{seq}"))
-                    .map_err(|e| StoreError::Backend(format!("generated invalid run id: {e}")))?;
+                let (seq, id) = loop {
+                    let next = st.next_run_seq.checked_add(1).ok_or_else(|| {
+                        StoreError::Backend("exhausted interactive run id sequence".to_owned())
+                    })?;
+                    st.next_run_seq = next;
+                    let candidate =
+                        RunId::try_new(format!("run:interactive:{next}")).map_err(|e| {
+                            StoreError::Backend(format!("generated invalid run id: {e}"))
+                        })?;
+                    if !st.runs.contains_key(&candidate) {
+                        break (next, candidate);
+                    }
+                };
                 st.runs.insert(
                     id.clone(),
                     RunRow {
@@ -654,7 +682,7 @@ impl CommandStore for InMemoryStore {
                 {
                     return Err(StoreError::TenantMismatch);
                 }
-                if sess.entries.contains_key(&entry.entry_id)
+                if st.entry_ids.contains(&entry.entry_id)
                     || !batch_entry_ids.insert(&entry.entry_id)
                 {
                     return Err(StoreError::DuplicateIdempotencyKey(format!(
@@ -780,7 +808,12 @@ impl CommandStore for InMemoryStore {
                 );
             }
 
-            let sess_mut = st.sessions.get_mut(lease.session_id()).ok_or_else(|| {
+            let State {
+                sessions,
+                entry_ids,
+                ..
+            } = &mut *st;
+            let sess_mut = sessions.get_mut(lease.session_id()).ok_or_else(|| {
                 StoreError::Backend(format!("session {} disappeared", lease.session_id()))
             })?;
             sess_mut.revision = new_revision;
@@ -788,6 +821,7 @@ impl CommandStore for InMemoryStore {
             let mut last_appended = None;
             for entry in commit.entries {
                 last_appended = Some(entry.entry_id.clone());
+                entry_ids.insert(entry.entry_id.clone());
                 sess_mut.entries.insert(entry.entry_id.clone(), entry);
             }
             if let Some(leaf) = commit.new_leaf {
@@ -1084,5 +1118,56 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(claimed_first.run_id(), &r_z);
+    }
+
+    #[tokio::test]
+    async fn in_memory_store_skips_pre_enqueued_interactive_run_id() {
+        let store = InMemoryStore::new();
+        let tenant = TenantId::try_new("org:collision").unwrap();
+        let queued_sess = SessionId::try_new("sess:queued-collision").unwrap();
+        let interactive_sess = SessionId::try_new("sess:interactive-collision").unwrap();
+        let owner_1 = OwnerId::try_new("owner-1").unwrap();
+        let owner_2 = OwnerId::try_new("owner-2").unwrap();
+        let pool = PoolName::try_new("pool-collision").unwrap();
+        // enqueue_run advances next_run_seq from 0 to 1, so the next generated interactive
+        // candidate is run:interactive:2, which directly collides with this reserved run_id.
+        let reserved = RunId::try_new("run:interactive:2").unwrap();
+
+        store
+            .create_session(&tenant, &queued_sess, None)
+            .await
+            .unwrap();
+        store
+            .create_session(&tenant, &interactive_sess, None)
+            .await
+            .unwrap();
+        store
+            .enqueue_run(&tenant, &queued_sess, &reserved, &pool)
+            .await
+            .unwrap();
+
+        let lease = store
+            .acquire_session_lease(
+                &tenant,
+                &interactive_sess,
+                &owner_1,
+                Duration::from_secs(30),
+            )
+            .await
+            .unwrap();
+        assert_ne!(
+            lease.run_id(),
+            &reserved,
+            "interactive run generation must skip colliding pre-enqueued run:interactive:2"
+        );
+        assert_eq!(lease.fence(), OwnerFence::INITIAL);
+
+        let claimed = store
+            .claim_queued_run(&owner_2, &pool, Duration::from_secs(30))
+            .await
+            .unwrap()
+            .expect("pre-enqueued run:interactive:2 must remain intact and claimable");
+        assert_eq!(claimed.run_id(), &reserved);
+        assert_eq!(claimed.session_id(), &queued_sess);
     }
 }
