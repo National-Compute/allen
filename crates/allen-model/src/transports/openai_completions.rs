@@ -23,6 +23,17 @@ use tokio::sync::mpsc;
 /// OpenAI and OpenRouter report `prompt_tokens` inclusive of `prompt_tokens_details.cached_tokens`.
 /// Subtract cached reads so `TokenUsage::input_tokens` represents non-cached input tokens and
 /// `TokenUsage::total()` / `ModelPricing::estimate()` never double-count cached reads.
+// Unknown or missing upstream finish metadata is not a natural stop.
+// Preserve an explicit incomplete classification without changing the
+// public StopReason enum or discarding available text.
+fn completions_finish_reason(value: &str) -> StopReason {
+    match value {
+        "stop" => StopReason::Stop,
+        "tool_calls" | "function_call" => StopReason::ToolUse,
+        "length" => StopReason::Length,
+        _ => StopReason::Aborted,
+    }
+}
 fn parse_openai_completions_usage(u: &serde_json::Value, prev: TokenUsage) -> TokenUsage {
     let cache_read_tokens = u
         .pointer("/prompt_tokens_details/cached_tokens")
@@ -70,7 +81,7 @@ pub(super) async fn stream_openai_completions_live(
     let mut decoder = SseFrameDecoder::new();
     let mut text_acc = String::new();
     let mut tool_calls: BTreeMap<u32, (String, String, String)> = BTreeMap::new();
-    let mut stop_reason = StopReason::Stop;
+    let mut stop_reason = StopReason::Aborted;
     let mut usage = TokenUsage::default();
     let mut reported_cost = None;
     let mut answering_provider: Option<String> = None;
@@ -267,11 +278,7 @@ pub(super) async fn stream_openai_completions_live(
                     }
                 }
                 if let Some(fr) = choice.get("finish_reason").and_then(|v| v.as_str()) {
-                    stop_reason = match fr {
-                        "tool_calls" => StopReason::ToolUse,
-                        "length" => StopReason::Length,
-                        _ => StopReason::Stop,
-                    };
+                    stop_reason = completions_finish_reason(fr);
                 }
             }
         }
@@ -540,7 +547,7 @@ pub(crate) fn parse_openai_completions_sse(
     let mut events = vec![StreamEvent::Start];
     let mut text_acc = String::new();
     let mut tool_calls: BTreeMap<u32, (String, String, String)> = BTreeMap::new();
-    let mut stop_reason = StopReason::Stop;
+    let mut stop_reason = StopReason::Aborted;
     let mut usage = TokenUsage::default();
     let mut reported_cost = None;
     let mut answering_provider = None;
@@ -624,11 +631,7 @@ pub(crate) fn parse_openai_completions_sse(
                 }
             }
             if let Some(fr) = choice.get("finish_reason").and_then(|v| v.as_str()) {
-                stop_reason = match fr {
-                    "tool_calls" => StopReason::ToolUse,
-                    "length" => StopReason::Length,
-                    _ => StopReason::Stop,
-                };
+                stop_reason = completions_finish_reason(fr);
             }
         }
     }
@@ -678,7 +681,7 @@ pub(super) fn parse_openai_completions_json(
     }
     let mut content = Vec::new();
     let mut events = vec![StreamEvent::Start];
-    let mut stop_reason = StopReason::Stop;
+    let mut stop_reason = StopReason::Aborted;
     if let Some(choice) = val
         .get("choices")
         .and_then(|v| v.as_array())
@@ -723,14 +726,10 @@ pub(super) fn parse_openai_completions_json(
             }
         }
         if let Some(fr) = choice.get("finish_reason").and_then(|v| v.as_str()) {
-            stop_reason = match fr {
-                "tool_calls" => StopReason::ToolUse,
-                "length" => StopReason::Length,
-                _ => StopReason::Stop,
-            };
+            stop_reason = completions_finish_reason(fr);
         }
     }
-    if stop_reason != StopReason::Length
+    if matches!(stop_reason, StopReason::Stop | StopReason::ToolUse)
         && content
             .iter()
             .any(|b| matches!(b, ContentBlock::ToolCall { .. }))

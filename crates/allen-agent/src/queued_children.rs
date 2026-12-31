@@ -825,7 +825,8 @@ impl<S: AgentStore + ChildJobStore + 'static> ReadOnlyChildQueue<S> {
             })
             .with_external_spend(Arc::clone(&self.ledger))
             .with_lease_heartbeat(heartbeat)
-            .with_max_turns(NonZeroU32::MIN);
+            .with_max_turns(NonZeroU32::MIN)
+            .with_max_blank_first_restarts(0);
         let run = lease.run_id().clone();
         let outcome=runtime.run_once(lease,PromptPrefix::stable_only("Complete the bounded read-only assignment. Return only your result. No tools are authorized."),vec![ContentBlock::text(d.assignment.prompt)],options,rx).await;
         if let Err(e) = outcome {
@@ -904,24 +905,11 @@ impl<S: AgentStore + ChildJobStore + 'static> ReadOnlyChildQueue<S> {
         {
             return Err(err("child result revision or leaf changed"));
         }
-        let entry = branch
-            .entries
-            .iter()
-            .rev()
-            .find(|e| {
-                e.run_id.as_ref() == Some(run)
-                    && matches!(e.payload, SessionEntryPayload::AssistantTurn { .. })
-            })
-            .ok_or_else(|| err("child has no committed answer entry"))?;
+        let entry =
+            allen_store::children::complete_child_answer(&branch.entries, run).map_err(err)?;
         let SessionEntryPayload::AssistantTurn { blocks, .. } = &entry.payload else {
             return Err(err("invalid answer entry"));
         };
-        if blocks
-            .iter()
-            .any(|b| matches!(b, ContentBlock::ToolCall { .. }))
-        {
-            return Err(err("unresolved child tool call"));
-        }
         let text: String = blocks
             .iter()
             .filter_map(|b| {

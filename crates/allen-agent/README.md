@@ -96,7 +96,13 @@ Each job atomically receives an independent child session and queued native run.
 The host calls `run_next` in its service loop; concurrent calls dispatch
 rolling jobs fairly across available profiles without waiting for an entire
 batch. `status`, `list`, `result` and `events` are parent-scoped. Results
-contain a bounded preview and immutable native entry ID and digest. Register
+contain a bounded preview and immutable native entry ID and digest. A child
+that stops on output length, is interrupted, returns no visible answer or
+has unknown/incomplete finish metadata settles as a distinct failed event;
+budget, wall-clock or turn limits park it. Do not reserve a parent wake for
+an incomplete answer. The host may explicitly acknowledge the incomplete
+notification after retaining its reason and original transcript, then
+submit a new independently authorized job rather than replaying the old run. Register
 `result_tool` separately under a read ceiling if the parent needs the answer;
 its contents remain untrusted. The host may cancel queued jobs durably or
 request cancellation of a running job it owns. Only recorded settlement

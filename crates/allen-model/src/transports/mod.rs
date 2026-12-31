@@ -1569,6 +1569,179 @@ mod tests {
         h4.abort();
     }
 
+    #[tokio::test]
+    async fn explicit_unknown_and_incomplete_finish_metadata_is_not_natural_stop() {
+        // Compare the buffered parser and the actual HTTP streaming path for
+        // the local-compatible Completions dialect. A final [DONE] marker
+        // alone proves stream termination, not natural answer completion.
+        for (finish, expected) in [
+            (Some("stop"), StopReason::Stop),
+            (Some("length"), StopReason::Length),
+            (Some("content_filter"), StopReason::Aborted),
+            (Some("unknown_vendor_status"), StopReason::Aborted),
+            (None, StopReason::Aborted),
+        ] {
+            let frame = serde_json::json!({"choices":[{"delta":{"content":"Partial or complete"},"finish_reason":finish}]});
+            let sse = format!("data: {frame}\n\ndata: [DONE]\n\n");
+            let (_, buffered) = parse_openai_completions_sse(sse.as_bytes(), "gpt-4o").unwrap();
+            assert_eq!(buffered.stop_reason, expected);
+            let json_body = serde_json::json!({"choices":[{"message":{"content":"Partial or complete"},"finish_reason":finish}]});
+            let (_, json) =
+                parse_openai_completions_json(json_body.to_string().as_bytes(), "gpt-4o").unwrap();
+            assert_eq!(json.stop_reason, expected);
+            let (url, server) = spawn_mock_response("200 OK", "text/event-stream", sse).await;
+            let provider = MultiProtocolHttpProvider::new("openai", url, test_key("sk"));
+            let events: Vec<_> = provider
+                .stream(base_request(WireProtocol::OpenAiCompletions, "gpt-4o"))
+                .collect()
+                .await;
+            let answer = events
+                .iter()
+                .find_map(|e| {
+                    if let StreamEvent::Done(answer) = e {
+                        Some(answer)
+                    } else {
+                        None
+                    }
+                })
+                .expect("live reply");
+            assert_eq!(answer.stop_reason, expected);
+            assert_eq!(answer.text(), "Partial or complete");
+            server.abort();
+        }
+        // Anthropic explicit natural, length and unknown statuses.
+        for (finish, expected) in [
+            (Some("end_turn"), StopReason::Stop),
+            (Some("max_tokens"), StopReason::Length),
+            (Some("refusal"), StopReason::Aborted),
+            (None, StopReason::Aborted),
+        ] {
+            let delta = serde_json::json!({"type":"message_delta","delta":{"stop_reason":finish}});
+            let start =
+                serde_json::json!({"type":"message_start","message":{"model":"claude-sonnet-4-5"}});
+            let content = serde_json::json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":"Visible"}});
+            let end = serde_json::json!({"type":"message_stop"});
+            let sse = format!(
+                "event: message_start\ndata: {start}\n\nevent: content_block_start\ndata: {content}\n\nevent: message_delta\ndata: {delta}\n\nevent: message_stop\ndata: {end}\n\n"
+            );
+            assert_eq!(
+                parse_anthropic_sse(sse.as_bytes(), "claude-sonnet-4-5")
+                    .unwrap()
+                    .1
+                    .stop_reason,
+                expected
+            );
+            let (url, server) = spawn_mock_response("200 OK", "text/event-stream", sse).await;
+            let provider = MultiProtocolHttpProvider::new("anthropic", url, test_key("sk"));
+            let events: Vec<_> = provider
+                .stream(base_request(
+                    WireProtocol::AnthropicMessages,
+                    "claude-sonnet-4-5",
+                ))
+                .collect()
+                .await;
+            assert_eq!(
+                events.iter().find_map(|e| if let StreamEvent::Done(a) = e {
+                    Some(a.stop_reason)
+                } else {
+                    None
+                }),
+                Some(expected)
+            );
+            server.abort();
+        }
+        // Google JSON and both Responses dialects preserve incomplete status.
+        for (finish, expected) in [
+            (Some("STOP"), StopReason::Stop),
+            (Some("MAX_TOKENS"), StopReason::Length),
+            (Some("SAFETY"), StopReason::Aborted),
+            (None, StopReason::Aborted),
+        ] {
+            let body=serde_json::json!({"candidates":[{"content":{"parts":[{"text":"Visible"}]},"finishReason":finish}]}).to_string();
+            assert_eq!(
+                parse_google_genai_json(body.as_bytes(), "gemini-2.5-pro")
+                    .unwrap()
+                    .1
+                    .stop_reason,
+                expected
+            );
+            let (url, server) = spawn_mock_response("200 OK", "application/json", body).await;
+            let provider = MultiProtocolHttpProvider::new("google", url, test_key("sk"));
+            let events: Vec<_> = provider
+                .stream(base_request(
+                    WireProtocol::GoogleGenerativeAi,
+                    "gemini-2.5-pro",
+                ))
+                .collect()
+                .await;
+            assert_eq!(
+                events.iter().find_map(|e| if let StreamEvent::Done(a) = e {
+                    Some(a.stop_reason)
+                } else {
+                    None
+                }),
+                Some(expected)
+            );
+            server.abort();
+        }
+        for (event, status, reason, expected) in [
+            ("response.completed", "completed", None, StopReason::Stop),
+            (
+                "response.incomplete",
+                "incomplete",
+                Some("max_output_tokens"),
+                StopReason::Length,
+            ),
+            (
+                "response.incomplete",
+                "incomplete",
+                Some("content_filter"),
+                StopReason::Aborted,
+            ),
+            (
+                "response.done",
+                "unknown_vendor_status",
+                None,
+                StopReason::Aborted,
+            ),
+        ] {
+            let final_frame = serde_json::json!({"type":event,"response":{"status":status,"incomplete_details":{"reason":reason}}});
+            let delta = serde_json::json!({"type":"response.output_text.delta","delta":"Visible"});
+            let sse = format!(
+                "event: response.output_text.delta\ndata: {delta}\n\nevent: {event}\ndata: {final_frame}\n\n"
+            );
+            assert_eq!(
+                parse_openai_responses_sse(sse.as_bytes(), "gpt-5", "fixture")
+                    .unwrap()
+                    .1
+                    .stop_reason,
+                expected
+            );
+            for (name, protocol) in [
+                ("openai", WireProtocol::OpenAiResponses),
+                ("openai-codex", WireProtocol::OpenAiCodexResponses),
+            ] {
+                let (url, server) =
+                    spawn_mock_response("200 OK", "text/event-stream", sse.clone()).await;
+                let provider = MultiProtocolHttpProvider::new(name, url, test_key("sk"));
+                let events: Vec<_> = provider
+                    .stream(base_request(protocol, "gpt-5"))
+                    .collect()
+                    .await;
+                assert_eq!(
+                    events.iter().find_map(|e| if let StreamEvent::Done(a) = e {
+                        Some(a.stop_reason)
+                    } else {
+                        None
+                    }),
+                    Some(expected),
+                    "{name} {event}"
+                );
+                server.abort();
+            }
+        }
+    }
+
     #[test]
     fn premature_eof_http_error_classification_and_cache_warming_work() {
         // Premature EOF without [DONE] fails closed via ProviderStreamMachine

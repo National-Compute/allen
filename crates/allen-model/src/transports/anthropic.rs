@@ -18,6 +18,14 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 use tokio::sync::mpsc;
 
+fn anthropic_finish_reason(value: &str) -> StopReason {
+    match value {
+        "end_turn" | "stop_sequence" => StopReason::Stop,
+        "tool_use" => StopReason::ToolUse,
+        "max_tokens" => StopReason::Length,
+        _ => StopReason::Aborted,
+    }
+}
 pub(super) async fn stream_anthropic_live(
     provider_name: &str,
     residency_registry: &ProviderRegistry,
@@ -59,7 +67,7 @@ pub(super) async fn stream_anthropic_live(
     let mut decoder = SseFrameDecoder::new();
     let mut blocks: BTreeMap<u32, ActiveBlock> = BTreeMap::new();
     let mut usage = TokenUsage::default();
-    let mut stop_reason = StopReason::Stop;
+    let mut stop_reason = StopReason::Aborted;
     let mut model_id = request.model_id.clone();
     let mut done_seen = false;
 
@@ -249,11 +257,7 @@ pub(super) async fn stream_anthropic_live(
                 "message_delta" => {
                     let _ = fsm.consume(&ProviderStreamEvent::Chunk);
                     if let Some(sr) = val.pointer("/delta/stop_reason").and_then(|v| v.as_str()) {
-                        stop_reason = match sr {
-                            "tool_use" => StopReason::ToolUse,
-                            "max_tokens" => StopReason::Length,
-                            _ => StopReason::Stop,
-                        };
+                        stop_reason = anthropic_finish_reason(sr);
                     }
                     if let Some(out) = val.pointer("/usage/output_tokens").and_then(|v| v.as_u64())
                     {
@@ -506,7 +510,7 @@ pub(crate) fn parse_anthropic_sse(
     let mut events = vec![StreamEvent::Start];
     let mut blocks: BTreeMap<u32, ActiveBlock> = BTreeMap::new();
     let mut usage = TokenUsage::default();
-    let mut stop_reason = StopReason::Stop;
+    let mut stop_reason = StopReason::Aborted;
     let mut model_id = fallback_model.to_owned();
 
     for (ev_name, data) in parse_sse_frames(body) {
@@ -639,11 +643,7 @@ pub(crate) fn parse_anthropic_sse(
             "message_delta" => {
                 let _ = fsm.consume(&ProviderStreamEvent::Chunk);
                 if let Some(sr) = val.pointer("/delta/stop_reason").and_then(|v| v.as_str()) {
-                    stop_reason = match sr {
-                        "tool_use" => StopReason::ToolUse,
-                        "max_tokens" => StopReason::Length,
-                        _ => StopReason::Stop,
-                    };
+                    stop_reason = anthropic_finish_reason(sr);
                 }
                 if let Some(out) = val.pointer("/usage/output_tokens").and_then(|v| v.as_u64()) {
                     usage.output_tokens = out;

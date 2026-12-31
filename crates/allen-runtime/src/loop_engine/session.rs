@@ -707,16 +707,32 @@ impl<S: AgentStore + 'static> SessionRuntime<S> {
                         )
                         .map_err(|e| StoreError::Backend(e.to_string()))?;
                     }
-                    let final_status = state
-                        .last_outcome
-                        .as_ref()
-                        .map_or(TerminalRunStatus::Completed, |o| {
-                            terminal_status_for_stop_reason(o.stop_reason)
-                        });
-                    let summary_code = state
-                        .last_outcome
-                        .as_ref()
-                        .map(|outcome| outcome.stop_reason.as_str());
+                    let (mut final_status, mut summary_code) = state.last_outcome.as_ref().map_or(
+                        (TerminalRunStatus::Completed, None),
+                        |o| {
+                            (
+                                terminal_status_for_stop_reason(o.stop_reason),
+                                Some(o.stop_reason.as_str()),
+                            )
+                        },
+                    );
+                    // A managed child is a bounded independent result, not just
+                    // a successfully processed Submit command. Preserve the
+                    // exact final assistant entry and classify its terminal
+                    // event before the store atomically settles the lease.
+                    if state.branch.first().is_some_and(|e|matches!(&e.payload,SessionEntryPayload::Custom{custom_type,..} if custom_type==allen_store::children::CHILD_JOB_ENTRY)){
+                        match state.last_outcome.as_ref().map(|o|o.stop_reason){
+                            Some(TurnStopReason::Completed|TurnStopReason::CompletedAfterFinalTurn)=>{
+                                if let Err(reason)=allen_store::children::complete_child_answer(&state.branch,lease.run_id()){
+                                    final_status=TerminalRunStatus::Failed;
+                                    summary_code=Some(reason);
+                                }
+                            }
+                            Some(TurnStopReason::HardBudgetLimit|TurnStopReason::WallClockLimit|TurnStopReason::MaxTurns)=>final_status=TerminalRunStatus::Parked,
+                            None=>{final_status=TerminalRunStatus::Failed;summary_code=Some("child_output_missing");}
+                            _=>{}
+                        }
+                    }
                     self.store
                         .finish_run(&lease, final_status, summary_code)
                         .await?;

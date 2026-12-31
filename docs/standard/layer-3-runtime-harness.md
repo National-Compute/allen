@@ -31,3 +31,10 @@ Layer 3 separates durable turn orchestration (`allen-runtime`) from reusable cli
   human prompt. Parent heartbeat is opt-in. The host owns lifecycle, exclusive
   parent turn execution, and reconciliation; this unit neither starts a daemon
   nor gives children tools, write authority or recursive delegation.
+
+Managed child final settlement checks the exact persisted final substantive
+entry. Only natural provider stop with nonblank visible answer and no
+unresolved tool use is a successful result, including a soft-stop final turn.
+Length/abort/blank/unknown output fails; budget/time/turn limit parks.
+Incomplete terminal events are inspectable and may be acknowledged as
+notifications without creating a parent wake.

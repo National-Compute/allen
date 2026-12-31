@@ -24,3 +24,11 @@ Layer 3 headless interactive and batch agent runtime generic over `AgentStore`, 
 cargo test -p allen-runtime --all-features
 cargo test -p allen-runtime --no-default-features
 ```
+
+Managed native child sessions use the existing terminal run/outbox settlement
+boundary but require a final substantive assistant entry from that exact run
+with natural provider stop and nonblank visible output. Length, abort,
+unknown stop, blank or pending tools produce a failed terminal child event;
+hard budget, turn or wall-clock limitations park the child. The original
+assistant entry and spend remain persisted. Ordinary interactive parent
+terminal behavior is unchanged.

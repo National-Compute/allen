@@ -2,7 +2,7 @@
 //! This layer stores an opaque host-validated descriptor; policy belongs to the runtime.
 use crate::{PoolName, StoreError};
 use allen_types::ids::{CommandId, EntryId, RunId, SessionId, SessionRevision, TenantId};
-use allen_types::session::{RunStatus, SessionEntryPayload};
+use allen_types::session::{ContentBlock, RunStatus, SessionEntry, SessionEntryPayload};
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 
@@ -166,6 +166,62 @@ pub fn child_wake_command_id(
     ))
     .map_err(|e| StoreError::Backend(e.to_string()))
 }
+/// Verify the final substantive entry of a managed child run.
+/// A command's completed settlement is not evidence of a complete answer.
+/// # Errors
+/// Returns a stable explicit incomplete reason for a missing, interrupted,
+/// truncated, blank or tool-bearing final answer; never falls back to an
+/// earlier assistant entry.
+pub fn complete_child_answer<'a>(
+    branch: &'a [SessionEntry],
+    run: &RunId,
+) -> Result<&'a SessionEntry, &'static str> {
+    let entry = branch
+        .iter()
+        .rev()
+        .find(|entry| {
+            matches!(
+                entry.payload,
+                SessionEntryPayload::UserMessage { .. }
+                    | SessionEntryPayload::AssistantTurn { .. }
+                    | SessionEntryPayload::ToolResult { .. }
+                    | SessionEntryPayload::CompactionSummary { .. }
+            )
+        })
+        .ok_or("child_output_missing")?;
+    if entry.run_id.as_ref() != Some(run) {
+        return Err("child_output_wrong_run");
+    }
+    let SessionEntryPayload::AssistantTurn {
+        blocks,
+        stop_reason,
+        ..
+    } = &entry.payload
+    else {
+        return Err("child_output_missing");
+    };
+    match stop_reason.as_str() {
+        "Stop" => {}
+        "Length" => return Err("child_output_length"),
+        "Aborted" => return Err("child_output_aborted"),
+        "ToolUse" => return Err("child_output_tool_use"),
+        _ => return Err("child_output_unknown_stop"),
+    }
+    if blocks
+        .iter()
+        .any(|b| matches!(b, ContentBlock::ToolCall { .. }))
+    {
+        return Err("child_output_tool_use");
+    }
+    if !blocks
+        .iter()
+        .any(|b| matches!(b,ContentBlock::Text{text} if !text.trim().is_empty()))
+    {
+        return Err("child_output_blank");
+    }
+    Ok(entry)
+}
+
 /// Optional extension to the native store. No new method is required of
 /// existing custom AgentStore implementations.
 pub trait ChildJobStore: Send + Sync {

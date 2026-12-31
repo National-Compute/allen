@@ -53,6 +53,26 @@ pub(super) fn parse_openai_responses_usage(u: &serde_json::Value) -> TokenUsage 
     TokenUsage::from_inclusive_prompt(raw_input_tokens, output_tokens, cache_read_tokens, 0)
 }
 
+fn responses_terminal_override(event_type: &str, value: &serde_json::Value) -> Option<StopReason> {
+    let status = value.pointer("/response/status").and_then(|v| v.as_str());
+    if event_type == "response.incomplete" || status == Some("incomplete") {
+        return Some(
+            if value
+                .pointer("/response/incomplete_details/reason")
+                .and_then(|v| v.as_str())
+                == Some("max_output_tokens")
+            {
+                StopReason::Length
+            } else {
+                StopReason::Aborted
+            },
+        );
+    }
+    if status.is_some_and(|s| s != "completed") {
+        return Some(StopReason::Aborted);
+    }
+    None
+}
 pub(super) async fn stream_openai_responses_live(
     provider_name: &str,
     residency_registry: &ProviderRegistry,
@@ -310,13 +330,8 @@ pub(super) async fn stream_openai_responses_live(
                     if let Some(u) = val.pointer("/response/usage") {
                         usage = parse_openai_responses_usage(u);
                     }
-                    if event_type == "response.incomplete"
-                        && val
-                            .pointer("/response/incomplete_details/reason")
-                            .and_then(|v| v.as_str())
-                            == Some("max_output_tokens")
-                    {
-                        stop_reason_override = Some(StopReason::Length);
+                    if let Some(reason) = responses_terminal_override(event_type, &val) {
+                        stop_reason_override = Some(reason);
                     }
                     let _ = fsm.consume(&ProviderStreamEvent::Complete);
                     done_seen = true;
@@ -370,8 +385,8 @@ pub(super) async fn stream_openai_responses_live(
     let _ = tx
         .send(StreamEvent::Done(CompletionResponse {
             content,
-            stop_reason: if stop_reason_override == Some(StopReason::Length) {
-                StopReason::Length
+            stop_reason: if let Some(reason) = stop_reason_override {
+                reason
             } else if has_tools {
                 StopReason::ToolUse
             } else {
@@ -1122,13 +1137,8 @@ pub(crate) fn parse_openai_responses_sse(
                 if let Some(u) = val.pointer("/response/usage") {
                     usage = parse_openai_responses_usage(u);
                 }
-                if event_type == "response.incomplete"
-                    && val
-                        .pointer("/response/incomplete_details/reason")
-                        .and_then(|v| v.as_str())
-                        == Some("max_output_tokens")
-                {
-                    stop_reason_override = Some(StopReason::Length);
+                if let Some(reason) = responses_terminal_override(event_type, &val) {
+                    stop_reason_override = Some(reason);
                 }
                 let _ = fsm.consume(&ProviderStreamEvent::Complete);
             }
@@ -1168,8 +1178,8 @@ pub(crate) fn parse_openai_responses_sse(
         events,
         CompletionResponse {
             content,
-            stop_reason: if stop_reason_override == Some(StopReason::Length) {
-                StopReason::Length
+            stop_reason: if let Some(reason) = stop_reason_override {
+                reason
             } else if has_tools {
                 StopReason::ToolUse
             } else {

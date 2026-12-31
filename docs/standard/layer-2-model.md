@@ -13,3 +13,8 @@ Layer 2 builds model streaming and secret-safe credential resolution on top of [
 
 - **Layered resolution (`LayeredCredentialProvider`):** Resolves credentials in strict priority order across in-memory overrides, automatic OAuth expiry-skew refresh (`OAuthRefresher`), optional `0600` organization credential files, optional fallback files, and explicit environment variables.
 - **Safe expansion, grant loading & atomic profile stores (`profile_store`, `grants`):** Expands `$VAR` / `${VAR}` references while rejecting command substitution (`$(...)` and backticks), persists per-profile `auth.json` and `models-store.json` with atomic `0600` writes, loads `1 MiB`-capped non-symlink regular JSON bundles (`mode & 0o077 == 0` owner-only permissions such as `0o600`/`0o400` on Unix) into write-only `allen_http::grants::InMemoryGrantStore` instances (`grants::load_grant_store_from_json`, `load_grant_store_from_file`, `GrantFileError`), and redacts secret values in every `Debug` and `Display` representation.
+
+Provider completion metadata distinguishes natural stop, output length,
+tool use and aborted or unrecognized completion. A stream termination marker
+alone is not evidence of natural completion. Available partial content is
+retained; no incomplete response is coerced into a verified child result.

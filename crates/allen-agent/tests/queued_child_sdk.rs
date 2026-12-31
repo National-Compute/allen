@@ -1417,3 +1417,255 @@ async fn concurrent_committed_token_threshold_is_not_a_reservation() -> Result<(
     assert!(q.result(&third.spec.run_id).await.is_err());
     Ok(())
 }
+
+#[tokio::test]
+async fn native_length_blank_aborted_children_never_certified_or_woken() -> Result<()> {
+    use allen_types::session::SessionEntryPayload;
+    let dir = tempfile::tempdir()?;
+    let store = Arc::new(
+        SqliteAgentStore::connect_and_migrate(SqliteStoreConfig::try_new(
+            dir.path().join("short-output.sqlite"),
+        )?)
+        .await?,
+    );
+    let c = config()?;
+    store
+        .create_session(&c.tenant_id, &c.parent_session_id, None)
+        .await?;
+    let p = Arc::new(ScriptedProvider::new());
+    let q = ReadOnlyChildQueue::new(
+        store.clone(),
+        c.clone(),
+        p.clone(),
+        Arc::new(SharedSpendLedger::new()),
+        Arc::new(Semaphore::new(1)),
+    )?;
+    let owner = OwnerId::try_new("incomplete-holdout")?;
+    let (_tx, rx) = watch::channel(false);
+    for (key, blocks, stop, expected) in [
+        (
+            "length-partial",
+            vec![ContentBlock::text("{\"status\":")],
+            ModelStop::Length,
+            "child_output_length",
+        ),
+        (
+            "length-thinking",
+            vec![ContentBlock::Thinking {
+                thinking: "unfinished reasoning".into(),
+                signature: None,
+                redacted: false,
+            }],
+            ModelStop::Length,
+            "child_output_length",
+        ),
+        ("blank-stop", vec![], ModelStop::Stop, "child_output_blank"),
+        (
+            "interrupted",
+            vec![ContentBlock::text("partial")],
+            ModelStop::Aborted,
+            "child_output_aborted",
+        ),
+    ] {
+        p.push_response(response(blocks, stop));
+        let job = q.submit(assignment(key)).await?;
+        let snapshot = q.run_next(&owner, rx.clone()).await?.expect("job");
+        assert_eq!(snapshot.spec.run_id, job.spec.run_id);
+        assert_eq!(snapshot.status, RunStatus::Failed);
+        assert_eq!(snapshot.summary_code.as_deref(), Some(expected));
+        let event = store
+            .child_terminal_event(&c.tenant_id, &c.parent_session_id, &job.spec.run_id)
+            .await?;
+        assert_eq!(event.status, RunStatus::Failed);
+        assert_eq!(event.summary_code.as_deref(), Some(expected));
+        let branch = store
+            .load_branch(&c.tenant_id, &job.spec.child_session_id, None)
+            .await?;
+        assert!(branch.entries.iter().any(|e|matches!(&e.payload,SessionEntryPayload::AssistantTurn{stop_reason,..} if stop_reason==&format!("{stop:?}"))));
+        assert!(q.result(&job.spec.run_id).await.is_err());
+        assert!(q.prepare_wake(event.sequence, &event.run_id).await.is_err());
+        assert!(
+            !store
+                .child_terminal_event(&c.tenant_id, &c.parent_session_id, &event.run_id)
+                .await?
+                .wake_reserved
+        );
+        // Host explicitly records the incomplete receipt, then consumes the
+        // notification without asserting success or parent synthesis.
+        let acknowledged = q.acknowledge(event.sequence, &event.run_id).await?;
+        assert!(acknowledged.acknowledged && !acknowledged.wake_reserved);
+    }
+    assert_eq!(p.recorded_requests().len(), 4, "no silent blank retries");
+    p.push_response(response(
+        vec![ContentBlock::text("Complete independent answer")],
+        ModelStop::Stop,
+    ));
+    let valid = q.submit(assignment("valid-after-held")).await?;
+    assert_eq!(
+        q.run_next(&owner, rx).await?.expect("valid").status,
+        RunStatus::Completed
+    );
+    assert_eq!(
+        q.result(&valid.spec.run_id).await?.preview,
+        "Complete independent answer"
+    );
+    assert_eq!(
+        q.events(None, 10).await?.len(),
+        1,
+        "failed events do not reserve or block later success"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_completed_summary_and_unknown_stop_cannot_override_terminal_answer() -> Result<()> {
+    use allen_store::{CommandStore, LeaseStore, StepCommit};
+    use allen_types::money::CostBasis;
+    use allen_types::session::{SessionEntry, SessionEntryPayload};
+    let store = Arc::new(InMemoryStore::new());
+    let c = config()?;
+    store
+        .create_session(&c.tenant_id, &c.parent_session_id, None)
+        .await?;
+    let p = Arc::new(ScriptedProvider::new());
+    let q = ReadOnlyChildQueue::new(
+        store.clone(),
+        c.clone(),
+        p,
+        Arc::new(SharedSpendLedger::new()),
+        Arc::new(Semaphore::new(1)),
+    )?;
+    for (key, stop) in [
+        ("legacy-length", "Length"),
+        ("unknown", "Other"),
+        ("partial-final", "Aborted"),
+    ] {
+        let job = q.submit(assignment(key)).await?;
+        let lease = store
+            .claim_queued_run(
+                &OwnerId::try_new("legacy")?,
+                &job.spec.pool_name()?,
+                Duration::from_secs(60),
+            )
+            .await?
+            .expect("claim");
+        let branch = store
+            .load_branch(&c.tenant_id, &job.spec.child_session_id, None)
+            .await?;
+        let mut step = StepCommit::empty(branch.revision);
+        step.entries.push(SessionEntry {
+            tenant_id: c.tenant_id.clone(),
+            session_id: job.spec.child_session_id.clone(),
+            entry_id: EntryId::try_new(format!("assistant-{key}"))?,
+            parent_entry_id: branch.entries.last().map(|e| e.entry_id.clone()),
+            run_id: Some(job.spec.run_id.clone()),
+            created_at_ms: 0,
+            payload: SessionEntryPayload::AssistantTurn {
+                model_id: MODEL.into(),
+                provider: Some("anthropic".into()),
+                blocks: vec![ContentBlock::text("partial answer")],
+                stop_reason: stop.into(),
+                usage: TokenUsage::default(),
+                cost: MicroUsd::ZERO,
+                cost_basis: CostBasis::ProviderReported,
+            },
+        });
+        store.commit_step(&lease, step).await?;
+        store
+            .finish_run(
+                &lease,
+                TerminalRunStatus::Completed,
+                Some("completed_after_final_turn"),
+            )
+            .await?;
+        let event = store
+            .child_terminal_event(&c.tenant_id, &c.parent_session_id, &job.spec.run_id)
+            .await?;
+        assert!(q.result(&job.spec.run_id).await.is_err());
+        assert!(q.prepare_wake(event.sequence, &event.run_id).await.is_err());
+        assert!(
+            !store
+                .child_terminal_event(&c.tenant_id, &c.parent_session_id, &job.spec.run_id)
+                .await?
+                .wake_reserved
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn managed_final_synthesis_turn_only_certifies_natural_stop() -> Result<()> {
+    use allen_runtime::tools::StaticToolRegistry;
+    use allen_runtime::{PromptPrefix, RuntimeOptions, SessionRuntime, TurnStopReason};
+    use allen_store::LeaseStore;
+    let store = Arc::new(InMemoryStore::new());
+    let c = config()?;
+    store
+        .create_session(&c.tenant_id, &c.parent_session_id, None)
+        .await?;
+    let p = Arc::new(ScriptedProvider::new());
+    let q = ReadOnlyChildQueue::new(
+        store.clone(),
+        c.clone(),
+        p.clone(),
+        Arc::new(SharedSpendLedger::new()),
+        Arc::new(Semaphore::new(1)),
+    )?;
+    let ceiling = PolicyCeiling::try_new(
+        ExecutionRole::Reviewer,
+        vec![],
+        Allowlist::deny_all(),
+        Allowlist::deny_all(),
+        Allowlist::deny_all(),
+        Some(MicroUsd::try_from_micros(1000)?),
+        0,
+    )?;
+    for (key, stop) in [
+        ("final-success", ModelStop::Stop),
+        ("final-length", ModelStop::Length),
+    ] {
+        p.push_response(response(vec![ContentBlock::text("Final synthesis")], stop));
+        let job = q.submit(assignment(key)).await?;
+        let lease = store
+            .claim_queued_run(
+                &OwnerId::try_new("final-turn")?,
+                &job.spec.pool_name()?,
+                Duration::from_secs(60),
+            )
+            .await?
+            .expect("claim");
+        let runtime = SessionRuntime::builder(
+            store.clone(),
+            p.clone(),
+            Arc::new(StaticPolicyGate::new(ceiling.clone(), 1)),
+            Arc::new(StaticToolRegistry::try_new(vec![])?),
+        )
+        .build();
+        let (_soft_tx, soft_rx) = watch::channel(true);
+        let (_tx, rx) = watch::channel(false);
+        let options = RuntimeOptions::new(MODEL, WireProtocol::AnthropicMessages)
+            .with_external_soft_stop(soft_rx)
+            .with_final_turn_prompt("Finish now")
+            .with_max_blank_first_restarts(0);
+        let outcome = runtime
+            .run_once(
+                lease,
+                PromptPrefix::stable_only("Read-only task"),
+                vec![ContentBlock::text("Synthetic bounded assignment")],
+                options,
+                rx,
+            )
+            .await?;
+        assert_eq!(outcome.stop_reason, TurnStopReason::CompletedAfterFinalTurn);
+        let snap = q.status(&job.spec.run_id).await?;
+        if stop == ModelStop::Stop {
+            assert_eq!(snap.status, RunStatus::Completed);
+            assert_eq!(q.result(&job.spec.run_id).await?.preview, "Final synthesis");
+        } else {
+            assert_eq!(snap.status, RunStatus::Failed);
+            assert_eq!(snap.summary_code.as_deref(), Some("child_output_length"));
+            assert!(q.result(&job.spec.run_id).await.is_err());
+        }
+    }
+    Ok(())
+}
